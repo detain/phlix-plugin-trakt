@@ -25,6 +25,33 @@ Connects a Phlix server to your Trakt.tv account:
 It subscribes to `phlix.playback.started`, `phlix.playback.paused`,
 `phlix.playback.resumed`, and `phlix.playback.stopped`.
 
+## Requirements
+
+Requires a Phlix server at version 1.2.4 or newer. The floor is set by the
+newest of three host-side pieces this plugin depends on:
+
+- **Per-user OAuth state** — every OAuth state INSERT in
+  `src/DbTraktOAuthStateStore.php` writes the `user_id` column of
+  `oauth_state_store`, added by server migration
+  `110_oauth_state_store_user_id.sql`. As measured 2026-12-01 that
+  migration is in **no released server tag**, so the floor sits beyond the
+  last release (1.2.3) at the first server version that can carry it.
+- **Settings metadata** — the manifest's `tier`, `link` and `link_text`
+  keys validate only against the host manifest schema from the
+  `phlix-shared` v0.19.0 line (server tags 1.2.1+); server 1.2.0's older
+  schema rejects them outright.
+- **Host tick wiring** — the playback-cadence hooks resolve the entry
+  instance through `PluginLoader::getEntryInstance`, first shipped in
+  server 1.2.3.
+
+`plugin.json.phlix_min_server_version` carries the same floor and
+`tests/Unit/TraktManifestTest.php` pins the two surfaces together. Because
+the host enforces the floor with `version_compare(Version::STRING, …)` and
+server releases currently report `1.2.3`, installs from this repository's
+master are refused on every tagged host until a >= 1.2.4 server is
+released — that is the honest state of this dependency set, not a bug in
+the version check.
+
 ## Install
 
 From the Phlix admin **Plugins** section, paste this repo's URL:
