@@ -30,9 +30,6 @@ parameters:
             message: '#Phlix\\Admin\\SettingsRepository#'
         -
             identifier: class.notFound
-            message: '#Phlix\\Common\\Uuid#'
-        -
-            identifier: class.notFound
             message: '#Workerman\\MySQL\\Connection#'
         -
             identifier: class.notFound

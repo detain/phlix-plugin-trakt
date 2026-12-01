@@ -20,6 +20,16 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * Construct via {@see SodiumTokenCipher::fromConfig()} which accepts the key as
  * base64, hex, or raw 32 bytes.
  *
+ * DECRYPT LAW (S-trakt-11 adjudication of finding phlix-trakt-029): a stored
+ * value that carries our own "v1:" marker but fails to decode or open is a
+ * hard custody failure and MUST throw {@see TokenDecryptionFailedException} —
+ * this cipher never returns a marked envelope verbatim. A value WITHOUT the
+ * marker stays legacy plaintext and passes through unchanged by design. The
+ * host-side copy (Phlix\Server\Integrations\Trakt\SodiumTokenCipher) still
+ * answers corrupt envelopes with the verbatim string; the routed SRV-SEC host
+ * row converges it onto THIS law. Anything rewiring token custody follows the
+ * throw branch, not the host's legacy pass-through branch.
+ *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
  */
