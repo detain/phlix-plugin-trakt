@@ -19,10 +19,13 @@ use PHPUnit\Framework\TestCase;
  *    110_oauth_state_store_user_id.sql — present in NO released server tag
  *    (the newest tag, v1.2.3, carries migrations up to 076-era only;
  *    re-measured 2026-12-01);
- *  - settings metadata: the manifest's `tier` / `link` / `link_text` keys
- *    validate only against the host manifest schema from the phlix-shared
- *    v0.19.0 line, i.e. server tags >= v1.2.1 (server v1.2.0 pinned shared
- *    ^0.18.0, whose closed schema rejects those keys outright);
+ *  - settings metadata: the manifest's `link` / `link_text` keys validate
+ *    only against the host manifest schema from the phlix-shared v0.19.0
+ *    line, i.e. server tags >= v1.2.1 (server v1.2.0 pinned shared ^0.18.0,
+ *    whose closed schema rejects those keys outright); the `tier` key needs
+ *    the phlix-shared v0.43.0 line (commit ce6c60b), vendored by NO released
+ *    server tag (v1.2.3 pins shared ^0.20.0), so its admission likewise
+ *    rides on the first future release >= 1.2.4, as with migration 110;
  *  - host tick wiring: the playback-cadence hooks resolve the entry through
  *    PluginLoader::getEntryInstance, first shipped in server tag v1.2.3.
  *
@@ -57,10 +60,11 @@ final class TraktManifestTest extends TestCase
             $manifest['phlix_min_server_version'],
             'phlix_min_server_version moved. Per [phlix-trakt-005]/S-trakt-10 this is the floor that '
             . 'carries the user_id OAuth-state column (migration 110 — measured 2026-12-01: absent '
-            . 'from every released tag), the phlix-shared v0.19.0+ manifest schema (tier/link keys) '
-            . 'and PluginLoader::getEntryInstance (server 1.2.3+). Raise it only to the first server '
-            . 'tag that actually ships migration 110, updating this class docblock, the manifest and '
-            . 'the README Requirements paragraph in the same commit.'
+            . 'from every released tag), the phlix-shared manifest schema that admits link/link_text '
+            . '(v0.19.0 line, server tags >= 1.2.1) and tier (v0.43.0 line — vendored by no released '
+            . 'server tag), and PluginLoader::getEntryInstance (server 1.2.3+). Raise it only to the '
+            . 'first server tag that actually ships migration 110, updating this class docblock, the '
+            . 'manifest and the README Requirements paragraph in the same commit.'
         );
     }
 

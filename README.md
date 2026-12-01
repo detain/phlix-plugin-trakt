@@ -36,10 +36,13 @@ newest of three host-side pieces this plugin depends on:
   `110_oauth_state_store_user_id.sql`. As measured 2026-12-01 that
   migration is in **no released server tag**, so the floor sits beyond the
   last release (1.2.3) at the first server version that can carry it.
-- **Settings metadata** — the manifest's `tier`, `link` and `link_text`
-  keys validate only against the host manifest schema from the
-  `phlix-shared` v0.19.0 line (server tags 1.2.1+); server 1.2.0's older
-  schema rejects them outright.
+- **Settings metadata** — the manifest's `link` and `link_text` keys
+  validate only against the host manifest schema from the `phlix-shared`
+  v0.19.0 line (server tags 1.2.1+); server 1.2.0's older schema rejects
+  them outright. The `tier` key needs the `phlix-shared` v0.43.0 line
+  (commit ce6c60b), which no released server tag vendors — server v1.2.3
+  still pins shared ^0.20.0 — so `tier` admission also rides on the first
+  future release (>= 1.2.4), as with migration 110.
 - **Host tick wiring** — the playback-cadence hooks resolve the entry
   instance through `PluginLoader::getEntryInstance`, first shipped in
   server 1.2.3.
