@@ -899,55 +899,10 @@ final class TraktApiTest extends TestCase
     }
 }
 
-/**
- * Minimal stand-in for the host-supplied Phlix\Media\Library\MediaItem.
- *
- * The real class lives in the Phlix server and is not part of this plugin's
- * dependency closure, so the header tests register this stub under the
- * canonical FQCN when the real class is unavailable. Only the public
- * properties TraktApi reads (type/metadata/name) plus the named-argument
- * constructor signature matter here.
- */
-final class MediaItemStub
-{
-    /**
-     * @param array<string, mixed> $metadata
-     */
-    public function __construct(
-        public string $id,
-        public string $name,
-        public string $type,
-        public string $path,
-        public array $metadata = [],
-    ) {
-    }
-
-    /**
-     * Build a stub MediaItem from a DB-style row.
-     *
-     * Mirrors the host MediaItem::fromRow() factory so plugin code that
-     * resolves an item via the repository (e.g. TraktPlugin::findMediaItem())
-     * works against this shared canonical stub. Unused by the API tests.
-     *
-     * @param array<string, mixed> $row
-     */
-    public static function fromRow(array $row): self
-    {
-        $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
-
-        return new self(
-            id: is_string($row['id'] ?? null) ? $row['id'] : '',
-            name: is_string($row['name'] ?? null) ? $row['name'] : '',
-            type: is_string($row['type'] ?? null) ? $row['type'] : 'movie',
-            path: is_string($row['path'] ?? null) ? $row['path'] : '',
-            metadata: $metadata,
-        );
-    }
-}
-
-if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
-    \class_alias(MediaItemStub::class, \Phlix\Media\Library\MediaItem::class);
-}
+// The canonical MediaItem stub (with a host-faithful fromRow()) is defined
+// once in tests/bootstrap.php; the duplicate MediaItemStub that used to
+// live here carried a fabricated 'movie' type default and read the wrong
+// row key (review trakt__srphp finding phlix-trakt-022) and is removed.
 
 final class MockHttpClient implements HttpClientInterface
 {

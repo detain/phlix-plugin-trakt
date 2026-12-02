@@ -617,22 +617,29 @@ final class StubContainerWithAdd implements ContainerInterface
 
 /**
  * Fake ItemRepository for testing.
+ *
+ * Host-hydrated row shape (phlix-server ItemRepository hydrateItem): the
+ * faithful MediaItem::fromRow() consumes `metadata_json`, so the row must
+ * carry it (finding phlix-trakt-022).
  */
 final class FakeItemRepositoryForCoverageTest
 {
     public function findById(string $id): ?array
     {
+        $metadata = [
+            'trakt_id' => 1,
+            'imdb_id' => 'tt0000001',
+            'tmdb_id' => 42,
+            'duration_seconds' => 7200,
+        ];
+
         return [
             'id' => $id,
             'name' => 'Test Movie',
             'type' => 'movie',
             'path' => '/movies/test.mkv',
-            'metadata' => [
-                'trakt_id' => 1,
-                'imdb_id' => 'tt0000001',
-                'tmdb_id' => 42,
-                'duration_seconds' => 7200,
-            ],
+            'metadata_json' => json_encode($metadata),
+            'metadata' => $metadata,
         ];
     }
 }

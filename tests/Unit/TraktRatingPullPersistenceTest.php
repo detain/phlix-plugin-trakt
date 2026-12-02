@@ -88,15 +88,19 @@ final class TraktRatingPullPersistenceTest extends TestCase
     }
 
     /**
+     * A mid-watch history row: the host has no 'in_progress' status, a row
+     * that is neither completed nor stopped is STATUS_PLAYING on the wire
+     * (phlix-server src/Auth/WatchHistory.php, finding phlix-trakt-022).
+     *
      * @return array<string, mixed>
      */
-    private function inProgressHistoryRow(): array
+    private function playingHistoryRow(): array
     {
         return [
             'progress_percent' => 45.0,
             'position_ticks' => 45 * WatchHistory::TICKS_PER_SECOND,
             'duration_ticks' => 100 * WatchHistory::TICKS_PER_SECOND,
-            'playback_status' => WatchHistory::STATUS_IN_PROGRESS,
+            'playback_status' => WatchHistory::STATUS_PLAYING,
         ];
     }
 
@@ -156,7 +160,7 @@ final class TraktRatingPullPersistenceTest extends TestCase
             ->getMock();
         // A mid-watch row is precisely what the pre-fix code zeroed by
         // writing position=0/duration=0/status=completed.
-        $watchHistory->method('getForMediaItem')->willReturn($this->inProgressHistoryRow());
+        $watchHistory->method('getForMediaItem')->willReturn($this->playingHistoryRow());
         $watchHistory->expects($this->never())->method('updateProgress');
 
         $sync = $this->createSync($api, $watchHistory, $db);
@@ -237,7 +241,7 @@ final class TraktRatingPullPersistenceTest extends TestCase
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-        $watchHistory->method('getForMediaItem')->willReturn($this->inProgressHistoryRow());
+        $watchHistory->method('getForMediaItem')->willReturn($this->playingHistoryRow());
         $watchHistory->expects($this->once())->method('updateProgress')->with(
             self::PROFILE_ID,
             self::MEDIA_ITEM_ID,
@@ -400,7 +404,7 @@ final class TraktRatingPullPersistenceTest extends TestCase
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-        $watchHistory->method('getForMediaItem')->willReturn($this->inProgressHistoryRow());
+        $watchHistory->method('getForMediaItem')->willReturn($this->playingHistoryRow());
         // The trusted local duration (100 s in ticks), never 0 and never a
         // wrapped cast of the corrupt remote field.
         $watchHistory->expects($this->once())->method('updateProgress')->with(

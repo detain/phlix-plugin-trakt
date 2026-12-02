@@ -87,10 +87,17 @@ if (!class_exists(\Phlix\Common\Http\EventLoopTls::class)) {
 if (!class_exists(\Phlix\Auth\WatchHistory::class)) {
     class WatchHistoryStub
     {
+        // Mirrors the HOST's status vocabulary exactly (phlix-server
+        // src/Auth/WatchHistory.php: STATUS_PLAYING/Paused/Stopped/Completed,
+        // review trakt__srphp finding phlix-trakt-022). The old stub fabricated
+        // a fifth constant STATUS_IN_PROGRESS = 'in_progress' that the host
+        // never had; nothing in src/ ever read it. Host-constant parity is now
+        // pinned by tests/Unit/HostStubFidelityTest.
         public const COMPLETED_THRESHOLD = 90.0;
         public const STATUS_PLAYING = 'playing';
+        public const STATUS_PAUSED = 'paused';
+        public const STATUS_STOPPED = 'stopped';
         public const STATUS_COMPLETED = 'completed';
-        public const STATUS_IN_PROGRESS = 'in_progress';
         // Mirrors the HOST's arithmetic constant (phlix-server
         // src/Auth/WatchHistory.php `public const TICKS_PER_SECOND = 10000`),
         // which every tick computation in this plugin resolves through
@@ -127,11 +134,6 @@ if (!class_exists(\Phlix\Auth\WatchHistory::class)) {
     class_alias(WatchHistoryStub::class, \Phlix\Auth\WatchHistory::class);
 }
 
-/**
- * Stub for host-supplied Phlix\Media\Library\MediaItem class.
- *
- * Mirrors the pattern used in TraktApiTest for MediaItemStub.
- */
 /**
  * Stub for host-supplied Phlix\Common\Uuid.
  *
@@ -198,26 +200,49 @@ if (!class_exists(\Phlix\Admin\SettingsRepository::class)) {
     class_alias(SettingsRepositoryStub::class, \Phlix\Admin\SettingsRepository::class);
 }
 
+/**
+ * Stub for host-supplied Phlix\Media\Library\MediaItem.
+ *
+ * Faithful mirror of the host class (phlix-server
+ * src/Media/Library/MediaItem.php, review trakt__srphp finding
+ * phlix-trakt-022): final, readonly promoted properties, and fromRow()
+ * that reads metadata ONLY from the `metadata_json` string column —
+ * the host never reads a pre-decoded `metadata` array key, and it has
+ * no 'movie' default for a missing type. The is_string() ternaries are
+ * byte-equal to the host's RowMap::str($row, $key) helper (default '').
+ * Shape pins live in tests/Unit/HostStubFidelityTest.
+ */
 if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
     final class MediaItemStubForHistory
     {
         public function __construct(
-            public string $id,
-            public string $name,
-            public string $type,
-            public string $path,
-            public array $metadata = [],
+            public readonly string $id,
+            public readonly string $name,
+            public readonly string $type,
+            public readonly string $path,
+            public readonly array $metadata = [],
         ) {
         }
 
         public static function fromRow(array $row): self
         {
-            $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+            $metadata = [];
+            $raw = $row['metadata_json'] ?? null;
+            if (is_string($raw)) {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    foreach ($decoded as $key => $value) {
+                        if (is_string($key)) {
+                            $metadata[$key] = $value;
+                        }
+                    }
+                }
+            }
 
             return new self(
                 id: is_string($row['id'] ?? null) ? $row['id'] : '',
                 name: is_string($row['name'] ?? null) ? $row['name'] : '',
-                type: is_string($row['type'] ?? null) ? $row['type'] : 'movie',
+                type: is_string($row['type'] ?? null) ? $row['type'] : '',
                 path: is_string($row['path'] ?? null) ? $row['path'] : '',
                 metadata: $metadata,
             );

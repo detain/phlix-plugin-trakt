@@ -2463,18 +2463,27 @@ final class NullHttpClient implements HttpClientInterface
 /**
  * Stub ItemRepository: findById() returns a fixed row so findMediaItem()
  * resolves to a MediaItem (via the canonical MediaItem stub's fromRow()).
+ *
+ * The row carries the host-hydrated shape (phlix-server ItemRepository
+ * hydrateItem): BOTH the raw `metadata_json` string column and the decoded
+ * `metadata` array. The faithful fromRow() reads only metadata_json, so the
+ * external-id flow must survive through that key (review trakt__srphp
+ * finding phlix-trakt-022).
  */
 class FakeItemRepository
 {
     /** @return array<string, mixed>|null */
     public function findById(string $id): ?array
     {
+        $metadata = ['trakt_id' => 1, 'imdb_id' => 'tt0000001', 'tmdb_id' => 42];
+
         return [
             'id' => $id,
             'name' => 'Test Movie',
             'type' => 'movie',
             'path' => '/movies/test.mkv',
-            'metadata' => ['trakt_id' => 1, 'imdb_id' => 'tt0000001', 'tmdb_id' => 42],
+            'metadata_json' => json_encode($metadata),
+            'metadata' => $metadata,
         ];
     }
 }
@@ -2483,56 +2492,14 @@ if (!class_exists(\Phlix\Media\Library\ItemRepository::class)) {
     \class_alias(FakeItemRepository::class, \Phlix\Media\Library\ItemRepository::class);
 }
 
-// MediaItemStub is also defined in TraktApiTest.php - only declare if not already loaded.
-if (!class_exists(MediaItemStub::class)) {
-    /**
-     * Minimal stand-in for the host-supplied Phlix\Media\Library\MediaItem.
-     *
-     * The real class lives in the Phlix server and is not part of this plugin's
-     * dependency closure, so tests register this stub under the canonical FQCN
-     * when the real class is unavailable.
-     */
-    final class MediaItemStub
-    {
-        /**
-         * @param array<string, mixed> $metadata
-         */
-        public function __construct(
-            public string $id,
-            public string $name,
-            public string $type,
-            public string $path,
-            public array $metadata = [],
-        ) {
-        }
-
-        /**
-         * Build a stub MediaItem from a DB-style row.
-         *
-         * @param array<string, mixed> $row
-         */
-        public static function fromRow(array $row): self
-        {
-            $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
-
-            return new self(
-                id: is_string($row['id'] ?? null) ? $row['id'] : '',
-                name: is_string($row['name'] ?? null) ? $row['name'] : '',
-                type: is_string($row['type'] ?? null) ? $row['type'] : 'movie',
-                path: is_string($row['path'] ?? null) ? $row['path'] : '',
-                metadata: $metadata,
-            );
-        }
-    }
-}
-
-if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
-    \class_alias(MediaItemStub::class, \Phlix\Media\Library\MediaItem::class);
-}
+// The canonical MediaItem stub lives once in tests/bootstrap.php; the
+// duplicate MediaItemStub declaration that used to sit here (fabricating a
+// 'movie' type default and reading the wrong row key) is removed.
 
 /**
  * ItemRepository stub whose findById() carries a duration (seconds) in the
  * media metadata, so progress-percent computation has a real denominator.
+ * Host-hydrated row shape: metadata_json is the key fromRow() consumes.
  */
 final class DurationItemRepository extends FakeItemRepository
 {
@@ -2543,17 +2510,20 @@ final class DurationItemRepository extends FakeItemRepository
     /** @return array<string, mixed>|null */
     public function findById(string $id): ?array
     {
+        $metadata = [
+            'trakt_id' => 1,
+            'imdb_id' => 'tt0000001',
+            'tmdb_id' => 42,
+            'duration_seconds' => $this->durationSeconds,
+        ];
+
         return [
             'id' => $id,
             'name' => 'Test Movie',
             'type' => 'movie',
             'path' => '/movies/test.mkv',
-            'metadata' => [
-                'trakt_id' => 1,
-                'imdb_id' => 'tt0000001',
-                'tmdb_id' => 42,
-                'duration_seconds' => $this->durationSeconds,
-            ],
+            'metadata_json' => json_encode($metadata),
+            'metadata' => $metadata,
         ];
     }
 }
