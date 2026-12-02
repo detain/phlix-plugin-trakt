@@ -133,10 +133,20 @@ informational value for hosts that choose to consume it.
 
 History pulling also has **two independent schedulers**: the plugin's own
 periodic timer (armed from `sync_interval_minutes` on enable) and the
-host server's scheduled watch-history sweep. Nothing inside this plugin
-coordinates the two, so a linked account can see pulls on both cadences;
-deduplication is a host-layer responsibility, not something this
-repository can promise.
+host server's scheduled watch-history sweep. They now coordinate through a
+shared completion ledger, the host-persisted `trakt.sync_last_run_at`
+setting: when this plugin enables in a resident process it reads that stamp
+first, and a pull completed inside the interval suppresses its own arm (the
+active scheduler keeps the cadence). Ticks that did arm re-check the same
+stamp before pulling, and a completed scheduled pull refreshes it — so
+across the host's many resident processes the first scheduled pull of an
+interval wins and the rest self-silence instead of multiplying full pulls.
+If the store cannot be resolved — or it offers no write leg, so nothing
+could refresh the ledger — the plugin falls back to arming ungated exactly
+as before. On-demand paths (the admin sync, `syncHistoryFromTrakt`) stay
+ungated, and the host stamps those around its own sweep. One residual
+remains: a process that skipped arming at enable only re-checks the ledger
+at its next enable, so it stays quiet while the host sweep is healthy.
 
 ## Development
 

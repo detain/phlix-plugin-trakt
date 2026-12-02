@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
+use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
@@ -255,6 +257,304 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
             $this->assertNull($prop->getValue($plugin), $name);
         }
     }
+
+    // ------------------------------------------------------- shared-ledger coordination (phlix-trakt-002)
+
+    /**
+     * The plugin-owned due decision must match the host sweep's
+     * TraktSyncBoot::isDue branch for branch: never-ran and clock-backwards
+     * stamps are always due; elapsed shortens the wait to nothing.
+     */
+    public function testScheduledPullDueMirrorsTheHostDecision(): void
+    {
+        $now = 1_700_000_000;
+
+        $this->assertTrue(TraktPlugin::scheduledPullDue(null, 1800, $now), 'never-ran is due');
+        $this->assertTrue(TraktPlugin::scheduledPullDue($now + 60, 1800, $now), 'clock-backwards is due');
+        $this->assertFalse(TraktPlugin::scheduledPullDue($now - 1799, 1800, $now), 'inside the interval is not due');
+        $this->assertTrue(TraktPlugin::scheduledPullDue($now - 1800, 1800, $now), 'exactly at the interval is due');
+        $this->assertTrue(TraktPlugin::scheduledPullDue($now - 99_999, 1800, $now), 'long-stale is due');
+        $this->assertTrue(TraktPlugin::scheduledPullDue($now - 5, 0, $now), 'zero cadence with a past stamp is due');
+    }
+
+    /**
+     * THE FIX (finding phlix-trakt-002): a resident process whose enable
+     * lands while the shared ledger shows a pull completed inside the
+     * interval must NOT arm — the host sweep (worker 0, same ledger) owns
+     * the cadence. Red at parent: every boot process armed regardless.
+     */
+    public function testOnEnableDoesNotArmWhenSharedLedgerShowsFreshPull(): void
+    {
+        \Workerman\Timer::reset();
+
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())->method('info')->with($this->stringContains('not armed'));
+
+        $plugin = new TraktPlugin($settings, $logger);
+        $prop = new \ReflectionProperty(TraktPlugin::class, 'enabled');
+        $prop->setAccessible(true);
+        $prop->setValue($plugin, true);
+
+        $container = new StubContainerWithAdd([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+            \Phlix\Auth\WatchHistory::class => null,
+            \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+            \Phlix\Admin\SettingsRepository::class => new FakeSyncStateStore(time()),
+        ]);
+
+        $plugin->onEnable($container);
+
+        $this->assertSame([], \Workerman\Timer::$arms, 'a fresh shared stamp must suppress the arm');
+    }
+
+    /**
+     * A stale ledger (older than one interval) still arms: the gate throttles
+     * duplicate pulls, it never disables the plugin on a host that stopped
+     * sweeping.
+     */
+    public function testOnEnableArmsWhenSharedLedgerIsStale(): void
+    {
+        \Workerman\Timer::reset();
+
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger());
+        $prop = new \ReflectionProperty(TraktPlugin::class, 'enabled');
+        $prop->setAccessible(true);
+        $prop->setValue($plugin, true);
+
+        $container = new StubContainerWithAdd([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+            \Phlix\Auth\WatchHistory::class => null,
+            \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+            \Phlix\Admin\SettingsRepository::class => new FakeSyncStateStore(time() - 200_000),
+        ]);
+
+        $plugin->onEnable($container);
+
+        $this->assertCount(1, \Workerman\Timer::$arms);
+        $this->assertTrue(\Workerman\Timer::$arms[0]['persistent']);
+    }
+
+    /**
+     * Never-ran (no row) and garbage rows (non-int, zero, negative) all read
+     * as never-ran and arm: a corrupt or absent ledger must not silence the
+     * plugin's own cadence.
+     */
+    public function testOnEnableArmsWhenSharedLedgerIsAbsentOrGarbage(): void
+    {
+        foreach ([null, 'yesterday', 0, -5] as $stamp) {
+            \Workerman\Timer::reset();
+
+            $settings = new TraktSettings(
+                accessToken: 'test-access',
+                refreshToken: 'test-refresh',
+                username: 'testuser',
+                syncEnabled: true,
+            );
+
+            $plugin = new TraktPlugin($settings, new NullLogger());
+            $prop = new \ReflectionProperty(TraktPlugin::class, 'enabled');
+            $prop->setAccessible(true);
+            $prop->setValue($plugin, true);
+
+            $container = new StubContainerWithAdd([
+                \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+                \Phlix\Auth\WatchHistory::class => null,
+                \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+                \Phlix\Admin\SettingsRepository::class => new FakeSyncStateStore($stamp),
+            ]);
+
+            $plugin->onEnable($container);
+
+            $this->assertCount(1, \Workerman\Timer::$arms, 'ledger stamp ' . var_export($stamp, true) . ' must arm');
+        }
+    }
+
+    /**
+     * A store that cannot write the completion stamp (the bootstrap stub
+     * has getOverride but no set) is refused by the resolver: arming stays
+     * legacy-ungated rather than suppressing every arm with no one left to
+     * refresh the ledger.
+     */
+    public function testOnEnableArmsWhenSharedStoreCannotWriteLedger(): void
+    {
+        \Workerman\Timer::reset();
+
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger());
+        $prop = new \ReflectionProperty(TraktPlugin::class, 'enabled');
+        $prop->setAccessible(true);
+        $prop->setValue($plugin, true);
+
+        $container = new StubContainerWithAdd([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+            \Phlix\Auth\WatchHistory::class => null,
+            \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+            \Phlix\Admin\SettingsRepository::class => new \Phlix\Admin\SettingsRepository(),
+        ]);
+
+        $plugin->onEnable($container);
+
+        $this->assertCount(1, \Workerman\Timer::$arms, 'a read-only store must not suppress the arm');
+
+        $storeProp = new \ReflectionProperty(TraktPlugin::class, 'syncStateStore');
+        $storeProp->setAccessible(true);
+        $this->assertNull($storeProp->getValue($plugin), 'the resolver refuses a store without a write leg');
+    }
+
+    /**
+     * THE TICK GATE: when the shared ledger is fresh at tick time the pull
+     * never runs (the host sweep owns this interval) and nothing stamps —
+     * no process claims completion for work it did not do. Red at parent:
+     * the shared-state property does not exist yet.
+     */
+    public function testScheduledTickSkipsPullWhenSharedLedgerIsFresh(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $plugin = $this->buildGatedTickPlugin($settings, $seam);
+
+        $store = new FakeSyncStateStore(time());
+        $ref = new \ReflectionClass($plugin);
+        $storeProp = $ref->getParentClass()->getProperty('syncStateStore');
+        $storeProp->setAccessible(true);
+        $storeProp->setValue($plugin, $store);
+
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(0, $seam->pullCalls, 'a fresh shared ledger must skip the pull');
+        $this->assertSame([], $store->writes, 'a skipped tick must not stamp completion');
+    }
+
+    /**
+     * A due tick pulls (default profile) and then stamps the shared ledger
+     * with an int completion time under the host's key — this is what
+     * silences the other processes' ticks and re-arms suppressions on later
+     * enables.
+     */
+    public function testScheduledTickPullsAndStampsLedgerWhenDue(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $plugin = $this->buildGatedTickPlugin($settings, $seam);
+
+        $store = new FakeSyncStateStore(time() - 200_000);
+        $ref = new \ReflectionClass($plugin);
+        $storeProp = $ref->getParentClass()->getProperty('syncStateStore');
+        $storeProp->setAccessible(true);
+        $storeProp->setValue($plugin, $store);
+
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(1, $seam->pullCalls);
+        $this->assertSame(TraktPlugin::DEFAULT_PROFILE_ID, $seam->lastProfileId);
+        $this->assertCount(1, $store->writes);
+        $this->assertSame(TraktPlugin::SYNC_STATE_KEY, $store->writes[0][0]);
+        $this->assertIsInt($store->writes[0][1]);
+        $this->assertSame('int', $store->writes[0][2]);
+    }
+
+    /**
+     * Without a resolvable store (standalone hosts) the tick behaves exactly
+     * as before this finding: the pull runs and nothing stamps. Green at
+     * parent too — this pins the ungated legacy path stays intact.
+     */
+    public function testScheduledTickWithoutStoreStillPulls(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $plugin = $this->buildGatedTickPlugin($settings, $seam);
+
+        $ref = new \ReflectionClass($plugin);
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(1, $seam->pullCalls, 'no store means the legacy ungated tick still pulls');
+    }
+
+    /**
+     * Tick-capable seam plugin with runScheduledSync's preconditions met
+     * (master ON, configured, collaborators set); the shared-ledger property
+     * is left unset for each test to install its own store.
+     */
+    private function buildGatedTickPlugin(TraktSettings $settings, GatedRecordingSync $seam): GatedSeamPlugin
+    {
+        $plugin = new GatedSeamPlugin($settings, new NullLogger(), new TickProbeApi());
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->historySyncSeam = $seam;
+
+        $ref = new \ReflectionClass($plugin);
+
+        $watchHistoryProp = $ref->getParentClass()->getProperty('watchHistory');
+        $watchHistoryProp->setAccessible(true);
+        $watchHistoryProp->setValue($plugin, new \Phlix\Auth\WatchHistory());
+
+        $dbProp = $ref->getParentClass()->getProperty('db');
+        $dbProp->setAccessible(true);
+        $dbProp->setValue($plugin, new \Workerman\MySQL\TestableConnection());
+
+        return $plugin;
+    }
 }
 
 /**
@@ -345,5 +645,85 @@ final class FakeDbConnection
     public function query(string $sql, array $params = []): array
     {
         return [];
+    }
+}
+
+/**
+ * Shared sync-state store double for the phlix-trakt-002 pins: extends the
+ * bootstrap alias of the host's settings repository and adds the write leg
+ * the real host class has (the stub's missing set() is itself the
+ * half-conformed shape the resolver must refuse). Records every set() call
+ * so stamping is observable.
+ */
+final class FakeSyncStateStore extends \Phlix\Admin\SettingsRepository
+{
+    /** @var list<array{0: string, 1: mixed, 2: string}> */
+    public array $writes = [];
+
+    public function __construct(private readonly mixed $lastRunAt)
+    {
+        parent::__construct([]);
+    }
+
+    public function getOverride(string $key): ?array
+    {
+        if ($key !== TraktPlugin::SYNC_STATE_KEY || $this->lastRunAt === null) {
+            return null;
+        }
+
+        return ['value' => $this->lastRunAt, 'value_type' => 'int'];
+    }
+
+    public function set(string $key, mixed $value, string $valueType): void
+    {
+        $this->writes[] = [$key, $value, $valueType];
+    }
+}
+
+/**
+ * Zero-I/O TraktApi double for the tick pins (FakeTraktApi lives in
+ * TraktPluginTest.php; direct-path runs of this file must not depend on
+ * cross-file class definitions).
+ */
+final class TickProbeApi extends TraktApi
+{
+    public function __construct()
+    {
+    }
+}
+
+/**
+ * Seam plugin for the phlix-trakt-002 tick pins — mirrors SeamTraktPlugin
+ * from TraktPluginTest without the cross-file class dependency.
+ */
+final class GatedSeamPlugin extends TraktPlugin
+{
+    public ?TraktHistorySync $historySyncSeam = null;
+
+    protected function makeHistorySync(): TraktHistorySync
+    {
+        /** @var TraktHistorySync $seam */
+        $seam = $this->historySyncSeam;
+
+        return $seam;
+    }
+}
+
+/**
+ * Records every syncTraktToPhlix() call so tick gating (pull ran or not)
+ * is observable without touching the network or history stores.
+ */
+final class GatedRecordingSync extends TraktHistorySync
+{
+    public string $lastProfileId = '';
+    public int $returnValue = 0;
+    public int $pullCalls = 0;
+
+    public function syncTraktToPhlix(string $profileId): int
+    {
+        $this->lastProfileId = $profileId;
+        $this->pullCalls++;
+
+        return $this->returnValue;
     }
 }

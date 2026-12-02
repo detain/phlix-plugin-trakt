@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
 
+use Phlix\Admin\SettingsRepository;
 use Phlix\Auth\WatchHistory;
 use Phlix\Media\Library\ItemRepository;
 use Phlix\Media\Library\MediaItem;
@@ -76,6 +77,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const SYNC_INTERVAL_SEC = 1800;
 
     /**
+     * Shared wire-contract key for the last COMPLETED scheduled pull (unix
+     * timestamp, persisted in the host's server_settings by both the host
+     * sweep and this plugin).
+     *
+     * The key name and int shape are the coordination contract with
+     * phlix-server src/Server/Integrations/Trakt/TraktSyncBoot.php: the host
+     * sweep stamps it after each completed pull; this plugin reads it before
+     * arming and before pulling, and stamps it after its own completed pulls
+     * (finding phlix-trakt-002).
+     */
+    public const SYNC_STATE_KEY = 'trakt.sync_last_run_at';
+
+    /**
      * Always an instance: the constructor coerces a null argument to
      * NullLogger (PG-002, review trakt srphp #16 — the nullable declaration
      * forced 37 dead `?->` call sites onto a property that can never be null).
@@ -125,6 +139,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * the pull load and a disabled plugin kept pulling).
      */
     private ?int $periodicSyncTimerId = null;
+
+    /**
+     * Shared scheduled-pull state store (the host's settings repository),
+     * resolved once per arm by {@see self::resolveSyncStateStore()}. Null
+     * when no usable store resolves: the plugin then keeps pulling on its
+     * own cadence ungated — the standalone-install posture it always had.
+     */
+    private ?SettingsRepository $syncStateStore = null;
 
     /**
      * Single-flight gate around the OAuth refresh (step B4).
@@ -1708,6 +1730,135 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Pure due decision for scheduled pulls.
+     *
+     * Deliberately mirrors the host sweep's decision function in phlix-server
+     * src/Server/Integrations/Trakt/TraktSyncBoot.php::isDue() — the packages
+     * share the persisted wire contract ({@see self::SYNC_STATE_KEY}: key name
+     * plus int unix-timestamp shape), not a code dependency. A pull is due
+     * when nothing has ever completed, when the recorded stamp sits in the
+     * future (clock moved backwards — trust the pull, never suppress sync on
+     * a broken stamp), or when a full interval has elapsed.
+     *
+     * @param int|null $lastRunAt Last completed pull (unix seconds; null = never).
+     * @param int $intervalSeconds Sync cadence the decision is gated against.
+     * @param int $now Reference unix seconds.
+     *
+     * @return bool True when a scheduled pull should run.
+     */
+    public static function scheduledPullDue(?int $lastRunAt, int $intervalSeconds, int $now): bool
+    {
+        if ($lastRunAt === null) {
+            return true;
+        }
+
+        if ($lastRunAt > $now) {
+            return true;
+        }
+
+        return ($now - $lastRunAt) >= max(0, $intervalSeconds);
+    }
+
+    /**
+     * Resolve the optional shared-sync-state store from the container.
+     *
+     * Same optional-service posture as the settings repository and token
+     * cipher: a missing, foreign-typed, half-conformed (read-only) or
+     * throwing binding degrades to null — ungated legacy behavior — and never
+     * fails the enable. A store counts as usable only when it carries BOTH
+     * legs of the shared contract, getOverride (read) and set (write):
+     * gating on reads alone could suppress every scheduler while nobody ever
+     * stamps — bookkeeping trouble must never starve the sync.
+     *
+     * @param ContainerInterface $container Host PSR-11 container
+     *
+     * @return SettingsRepository|null The shared settings store, if usable.
+     */
+    private function resolveSyncStateStore(ContainerInterface $container): ?SettingsRepository
+    {
+        try {
+            if (!$container->has(SettingsRepository::class)) {
+                return null;
+            }
+
+            $repo = $container->get(SettingsRepository::class);
+
+            if (!$repo instanceof SettingsRepository) {
+                return null;
+            }
+
+            if (!method_exists($repo, 'getOverride') || !method_exists($repo, 'set')) {
+                return null;
+            }
+
+            return $repo;
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'Trakt plugin: shared sync state store unavailable; periodic pulls run ungated',
+                ['error' => $e->getMessage()]
+            );
+
+            return null;
+        }
+    }
+
+    /**
+     * Read the shared last-COMPLETED-pull stamp.
+     *
+     * Every unusable shape — no store, no row, missing/non-int/non-positive
+     * value, throwing read — is null, which the due decision reads as
+     * "due". The stale-row posture mirrors the host's own ledger reader.
+     *
+     * @return int|null Unix seconds of the last completed pull, if recorded.
+     */
+    private function sharedLastRunAt(): ?int
+    {
+        if ($this->syncStateStore === null) {
+            return null;
+        }
+
+        try {
+            $row = $this->syncStateStore->getOverride(self::SYNC_STATE_KEY);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if (!is_array($row)) {
+            return null;
+        }
+
+        $value = $row['value'] ?? null;
+
+        return is_int($value) && $value > 0 ? $value : null;
+    }
+
+    /**
+     * Stamp the shared ledger after this process' scheduled pull completed.
+     *
+     * Host-law mirror (TraktSyncBoot::runIfDue): persist the completion time
+     * only when the pull returned normally — a failed pull is never recorded
+     * as done, so the next tick retries. A write failure warns and is
+     * swallowed: the pull already happened, and a lost stamp merely lets one
+     * more scheduler run inside the interval (the safe direction).
+     *
+     * @return void
+     */
+    private function recordScheduledPullCompletion(): void
+    {
+        if ($this->syncStateStore === null) {
+            return;
+        }
+
+        try {
+            $this->syncStateStore->set(self::SYNC_STATE_KEY, time(), 'int');
+        } catch (\Throwable $e) {
+            $this->logger->warning('Trakt plugin: could not persist scheduled-sync bookkeeping', [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
      * B8: Schedule periodic Trakt→Phlix history sync.
      *
      * Uses Workerman\Timer::add() to run the sync every
@@ -1722,11 +1873,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * plugin.json/README document as the "Turns Trakt scrobbling
      * and sync on or off". A master-off boot arms nothing.
      *
-     * Host-interaction note (M-TRAKT-13): this timer runs INDEPENDENTLY of
-     * the host server's own watch-history sweep. Nothing in this plugin
-     * coordinates the two schedules, so a linked account may pull at both
-     * cadences; deduplication belongs to the host layer. README "Rate Limits
-     * and Scheduling" states the same law where operators will read it.
+     * Shared-state coordination (finding phlix-trakt-002): the plugin now
+     * honors the host-persisted pull ledger {@see self::SYNC_STATE_KEY} —
+     * the same stamp the host server's own worker-0 sweep reads and writes.
+     * A store that resolves and reports a completed pull inside the last
+     * interval suppresses arming here entirely: an active scheduler already
+     * owns the cadence, and arming in every resident process (×14 HTTP
+     * workers plus the library-scan and metadata-write siblings) is exactly
+     * what used to multiply full pulls alongside the sweep. When no store
+     * resolves — standalone installs, half-conformed bindings — the timer
+     * arms as before, and every tick re-checks the shared stamp before
+     * pulling, so processes that booted together no longer all pull: the
+     * first completed pull inside an interval wins and the rest self-
+     * silence. A process that skipped arming re-checks at the next enable;
+     * while the store stays readable the host sweep keeps the cadence.
      *
      * @param ContainerInterface $container Host PSR-11 container
      *
@@ -1739,8 +1899,24 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $this->cancelPeriodicSyncTimer();
+        $this->syncStateStore = $this->resolveSyncStateStore($container);
+
+        if (
+            $this->syncStateStore !== null
+            && !self::scheduledPullDue($this->sharedLastRunAt(), $this->syncIntervalSeconds(), time())
+        ) {
+            $this->logger->info(
+                'Trakt plugin: periodic timer not armed — a scheduled pull completed within the last'
+                . ' interval (shared ' . self::SYNC_STATE_KEY . '); the active scheduler keeps the cadence'
+            );
+
+            return;
+        }
 
         try {
+            // syncIntervalSeconds() is pure over the readonly settings, so the
+            // due-gate read above and this arm read yield the same cadence;
+            // the inline call shape is pinned by the source census tests.
             $this->periodicSyncTimerId = \Workerman\Timer::add($this->syncIntervalSeconds(), function (): void {
                 $this->runScheduledSync();
             });
@@ -1789,6 +1965,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * all and a dead credential meant silent sync death (review
      * trakt__secaudit Major-2 / trakt__srphp M6).
      *
+     * A tick whose due re-check ({@see self::scheduledPullDue()} against the
+     * shared ledger) finds a completed pull inside the interval skips the
+     * pull entirely; a normally returned pull stamps the ledger via
+     * {@see self::recordScheduledPullCompletion()} — the host
+     * TraktSyncBoot::runIfDue() law: record completion, never failure.
+     *
      * @return void
      */
     private function runScheduledSync(): void
@@ -1807,9 +1989,25 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        // Shared-ledger due gate (finding phlix-trakt-002): consult the same
+        // persisted completion stamp the host sweep maintains before doing
+        // pull work. Unresolved store => ungated legacy tick (standalone).
+        if (
+            $this->syncStateStore !== null
+            && !self::scheduledPullDue($this->sharedLastRunAt(), $this->syncIntervalSeconds(), time())
+        ) {
+            $this->logger->debug(
+                'Trakt plugin: scheduled sync tick skipped — a pull completed within the last interval (shared '
+                . self::SYNC_STATE_KEY . ')'
+            );
+
+            return;
+        }
+
         try {
             // Use the default profile for now (per-profile sync is future work).
             $this->pullHistoryWithAuthRecovery(self::DEFAULT_PROFILE_ID);
+            $this->recordScheduledPullCompletion();
         } catch (\Throwable $e) {
             $this->logger->warning('Trakt plugin: periodic sync failed', [
                 'error' => $e->getMessage(),
