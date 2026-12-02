@@ -163,15 +163,52 @@ final class HostStubFidelityTest extends TestCase
     }
 
     /**
-     * Single-definition law: the duplicate MediaItemStub classes that used to
-     * live in TraktApiTest.php and TraktPluginTest.php (with divergent fromRow
-     * bodies) are gone suite-wide; bootstrap's alias is the only definition.
+     * Single-definition law as an order-independent SOURCE scan: no file
+     * under tests/ may declare a MediaItemStub (the duplicates that used to
+     * live in TraktApiTest.php and TraktPluginTest.php had divergent fromRow
+     * bodies), and exactly one file — tests/bootstrap.php — may alias the
+     * canonical stub to the host class name. A class_exists() probe could
+     * not enforce this: string class names are fully qualified, so namespaced
+     * re-introductions were invisible to it, and autoload=false made the
+     * check load-order-dependent by construction.
      */
     public function testDuplicateMediaItemStubIsGone(): void
     {
-        self::assertFalse(
-            class_exists('MediaItemStub', false),
-            'The duplicate MediaItemStub must not be re-introduced by any test file.'
+        $testsDir = \dirname(__DIR__);
+        self::assertDirectoryExists($testsDir);
+
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($testsDir, \FilesystemIterator::SKIP_DOTS)
+        );
+
+        $declarations = [];
+        $aliases = [];
+        foreach ($iterator as $file) {
+            if (!$file->isFile() || $file->getExtension() !== 'php') {
+                continue;
+            }
+
+            $path = $file->getPathname();
+            $contents = file_get_contents($path);
+            self::assertIsString($contents, "Readable source for {$path}.");
+
+            if (preg_match('/\b(?:final\s+)?class\s+MediaItemStub\b/', $contents) === 1) {
+                $declarations[] = $path;
+            }
+            if (preg_match('/class_alias\(\s*MediaItemStubForHistory::class/', $contents) === 1) {
+                $aliases[] = $path;
+            }
+        }
+
+        self::assertSame(
+            [],
+            $declarations,
+            'No test file may declare a MediaItemStub; the one canonical stub is MediaItemStubForHistory in tests/bootstrap.php.'
+        );
+        self::assertSame(
+            [$testsDir . '/bootstrap.php'],
+            $aliases,
+            'Exactly tests/bootstrap.php may alias the canonical stub to the host MediaItem class name.'
         );
     }
 }
