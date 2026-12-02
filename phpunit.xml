@@ -12,8 +12,19 @@
         intermittently answers 5xx or times out. It turned master red on its own
         schedule, so it is deliberately NOT part of the default run. It is not
         deleted (it still covers the live cURL round trip); run it on demand by
-        selecting the Network testsuite on the phpunit command line. See the
-        header of tests/Network/HttpClientNetworkTest.php.
+        selecting the Network testsuite on the phpunit command line, or let the
+        dedicated CI 'network' job (test.yml) select it with bounded retries.
+        See the header of tests/Network/HttpClientNetworkTest.php.
+
+        phlix-trakt-001: the former "real-wire" tests lived inside this default
+        scan and enabled swoole coroutine hooks in-process. On a swoole+pcov
+        host the php process died mid-run ('Premature end of PHP process'),
+        silently truncating every Unit file after them; and the round trips
+        themselves were structurally unpassable because both HttpClient
+        transports enforce HTTPS-only (no plain-HTTP local server can be
+        reached). They are retired: the live-transport intent now lives in the
+        Network suite over real TLS, and the default Unit scan touches neither
+        network nor swoole.
     -->
     <testsuites>
         <testsuite name="Unit">

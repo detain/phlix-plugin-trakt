@@ -55,6 +55,56 @@ jobs:
       - name: Run PHPCS
         run: vendor/bin/phpcs src --standard=PSR12
 
+      # phlix-trakt-023 (static half): extending phpstan/phpcs over the test
+      # tree was measured at this commit — 13 of the 18 Unit files carry
+      # pre-existing level-9 errors (217 total: stub-typed static properties
+      # the config deliberately does not scan, untyped httpbin payloads) and
+      # 14 files carry 50 PSR12 errors. The intersection of both gates being
+      # clean is a 3-file token subset, so entering the tests through it would
+      # be theatre. The real gate extension belongs to S-trakt-17 (test-rot
+      # cleanup), exactly as the plan's rationale note prescribes; this step
+      # delivers the Network CI-selection half below and leaves the static
+      # half's scope decision (fix files vs enumerate ignores) to its owner.
+      # Widening the glob or silencing errors here would redden CI on foreign
+      # debt / break the ceiling-silence law — both refused.
+
+  # phlix-trakt-023: select the quarantined Network suite in CI so the
+  # live-transport laws (strict TLS context, status -> exception mapping over
+  # a genuine HTTPS session — see tests/Network/HttpClientNetworkTest.php)
+  # stop being locally-only. httpbin.org is the flaky third party S250
+  # documents, so up to three attempts are made against transient 5xx/timeouts;
+  # a deterministic assertion failure fails EVERY attempt and still reddens
+  # this job, so the gate keeps its teeth. Deliberately no continue-on-error
+  # and no conditional: a green run means live HTTPS genuinely worked.
+  network:
+    name: Network suite (live transport)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60
+        with:
+          php-version: '8.3'
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run Network suite
+        run: |
+          status=1
+          for attempt in 1 2 3; do
+            if vendor/bin/phpunit --no-coverage --testsuite Network --colors=always; then
+              status=0
+              break
+            fi
+            echo "::warning::Network suite failed attempt ${attempt} of 3 - transient httpbin.org failures are expected; a real regression fails all three"
+          done
+          exit ${status}
+
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)
   # landed against squizlabs/php_codesniffer and nothing here would ever have

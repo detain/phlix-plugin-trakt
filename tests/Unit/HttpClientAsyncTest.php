@@ -18,9 +18,16 @@ use Workerman\Http\Client;
  *
  * The Workerman classes are host-supplied by phlix-server, so the stubs under
  * tests/stubs/Workerman/ drive the branch deterministically (no network, no
- * swoole needed) and, in real-IO mode, perform a genuine HTTP round trip
- * against a real local server so headers like Retry-After come from actual
- * wire bytes rather than hand-built fixtures.
+ * swoole needed).
+ *
+ * phlix-trakt-001 retired the former "real-wire" pair (a local swoole socket
+ * server + Client::$realIo round trip) from this file: both transports in
+ * src/HttpClient.php enforce HTTPS-only (requestAsync refuses http:// URLs;
+ * the cURL path pins CURLOPT_PROTOCOLS=CURLPROTO_HTTPS), so a plain-HTTP
+ * local round trip was structurally unpassable, and enabling swoole
+ * coroutines inside the default Unit scan killed the php process outright on
+ * swoole hosts ('Premature end of PHP process'). Genuine over-the-wire
+ * coverage lives in tests/Network (live HTTPS against httpbin.org).
  *
  * PG-125 reworked the branch gate: the async transport is chosen only when
  * the host helpers report a running event loop INSIDE a coroutine and the URL
@@ -31,9 +38,6 @@ use Workerman\Http\Client;
  */
 final class HttpClientAsyncTest extends TestCase
 {
-    /** @var int|null Swoole hook flags to restore in tearDown. */
-    private ?int $savedHookFlags = null;
-
     protected function setUp(): void
     {
         // Force the async branch: the gate (asyncTransportUsable) requires a
@@ -52,11 +56,6 @@ final class HttpClientAsyncTest extends TestCase
         WorkerContext::$inCoroutine = false;
         EventLoopTls::$swooleLoopActive = false;
         Client::reset();
-
-        if ($this->savedHookFlags !== null && \extension_loaded('swoole')) {
-            \Swoole\Runtime::enableCoroutine($this->savedHookFlags);
-            $this->savedHookFlags = null;
-        }
     }
 
     // --- PG-125: the gate itself -----------------------------------------------
@@ -411,146 +410,5 @@ final class HttpClientAsyncTest extends TestCase
 
         $this->assertTrue($reflection->hasMethod('requestAsync'), 'requestAsync must exist');
         $this->assertTrue($reflection->getMethod('requestAsync')->isPrivate());
-    }
-
-    // --- real-wire: genuine HTTP round trip against a real local server -------
-
-    public function testRealWire429RetryAfterComesFromTheWire(): void
-    {
-        if (!\extension_loaded('swoole')) {
-            $this->markTestSkipped('ext-swoole not available');
-        }
-
-        $this->savedHookFlags = \Swoole\Runtime::getHookFlags();
-        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
-        Client::$realIo = true;
-
-        \Swoole\Coroutine\run(function (): void {
-            $server = $this->startHttpServer(
-                'HTTP/1.1 429 Too Many Requests',
-                ['Retry-After' => '42'],
-                '{"error":"rate limited"}'
-            );
-
-            try {
-                $client = new HttpClient(timeout: 2);
-
-                try {
-                    $client->get('http://127.0.0.1:' . $server['port'] . '/rate');
-                    $this->fail('Expected TraktRateLimitException');
-                } catch (TraktRateLimitException $e) {
-                    $this->assertSame(429, $e->getCode());
-                    $this->assertSame(42, $e->retryAfter, 'Retry-After read from real wire bytes');
-                    $this->assertSame('rate limited', $e->getMessage());
-                }
-            } finally {
-                // Close the listening socket: this wakes the blocked accept()
-                // in the server coroutine, which then exits and lets the
-                // Co\run container terminate.
-                $server['socket']->close();
-            }
-        });
-    }
-
-    public function testRealWire200ResponseDecodesJsonBody(): void
-    {
-        if (!\extension_loaded('swoole')) {
-            $this->markTestSkipped('ext-swoole not available');
-        }
-
-        $this->savedHookFlags = \Swoole\Runtime::getHookFlags();
-        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
-        Client::$realIo = true;
-
-        \Swoole\Coroutine\run(function (): void {
-            $server = $this->startHttpServer(
-                'HTTP/1.1 200 OK',
-                ['Content-Type' => 'application/json'],
-                '{"id":7,"title":"Arrival"}'
-            );
-
-            try {
-                $client = new HttpClient(timeout: 2);
-                $result = $client->get('http://127.0.0.1:' . $server['port'] . '/movie');
-
-                $this->assertSame(['id' => 7, 'title' => 'Arrival'], $result);
-            } finally {
-                // Close the listening socket so the server coroutine exits and
-                // the Co\run container can terminate (see the 429 test above).
-                $server['socket']->close();
-            }
-        });
-    }
-
-    /**
-     * Start a real plain-HTTP server on an ephemeral local port.
-     *
-     * Must be called from inside a Swoole coroutine: the accept loop runs as a
-     * child coroutine, so the caller MUST close the returned socket once the
-     * round trip is done (a finally block is the natural place). Closing the
-     * listening socket wakes the blocked accept(), the loop exits, and the
-     * enclosing Co\run container can terminate — without the close it would
-     * wait on the accept loop forever (Co\run waits for every child coroutine).
-     *
-     * @param string $statusLine Status line, e.g. "HTTP/1.1 200 OK"
-     * @param array<string, string> $headers Extra headers (Content-Length and
-     *        Connection: close are appended automatically)
-     * @param string $body Response body
-     *
-     * @return array{port: int, socket: \Swoole\Coroutine\Socket} The ephemeral
-     *         port and the live listening socket the caller must close.
-     */
-    private function startHttpServer(string $statusLine, array $headers, string $body): array
-    {
-        $server = new \Swoole\Coroutine\Socket(AF_INET, SOCK_STREAM, 0);
-        if (!$server->bind('127.0.0.1', 0) || !$server->listen()) {
-            throw new \RuntimeException('Failed to bind/listen the test HTTP server');
-        }
-
-        $info = $server->getsockname();
-        $port = (int) $info['port'];
-
-        $response = $statusLine . "\r\n";
-        foreach ($headers as $name => $value) {
-            $response .= $name . ': ' . $value . "\r\n";
-        }
-        $response .= 'Content-Length: ' . strlen($body) . "\r\n";
-        $response .= "Connection: close\r\n";
-        $response .= "\r\n" . $body;
-
-        \Swoole\Coroutine\go(static function () use ($server, $response): void {
-            while (true) {
-                // Accept with a 1s timeout: closing the listening socket (from
-                // the test's finally block) wakes accept() to return false on
-                // most Swoole builds. The timeout is belt-and-suspenders for
-                // builds where that wake-up does not happen — the loop then
-                // self-terminates within a second instead of hanging the Co\run
-                // container forever.
-                $conn = $server->accept(1.0);
-                if ($conn === false) {
-                    // Listening socket closed by the test -> nothing to serve.
-                    break;
-                }
-
-                \Swoole\Coroutine\go(static function () use ($conn, $response): void {
-                    $data = '';
-                    while (true) {
-                        $chunk = $conn->recv(8192, 1.0);
-                        if ($chunk === '' || $chunk === false) {
-                            break;
-                        }
-                        $data .= $chunk;
-                        if (str_contains($data, "\r\n\r\n")) {
-                            break;
-                        }
-                    }
-
-                    $conn->send($response);
-                    $conn->close();
-                });
-            }
-        });
-
-        return ['port' => $port, 'socket' => $server];
     }
 }

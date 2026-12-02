@@ -7,6 +7,7 @@ namespace Phlix\Tests\Network\Plugins\Scrobbler\Trakt;
 use Phlix\Plugins\Scrobbler\Trakt\HttpClient;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
+use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -32,9 +33,54 @@ use PHPUnit\Framework\TestCase;
  * query string built by get() over the wire, and that a real 2xx/4xx round trip
  * decodes end to end. The status -> exception mapping itself is fully covered
  * deterministically in tests/Unit/HttpClientTest.php.
+ *
+ * phlix-trakt-001: this suite also inherits the retired Unit "real-wire"
+ * intent (genuine wire bytes, not hand-built fixtures). The original pair ran
+ * a local plain-HTTP swoole socket server from inside the Unit scan — both
+ * src/HttpClient.php transports enforce HTTPS-only (the async branch refuses
+ * http:// URLs; cURL pins CURLOPT_PROTOCOLS=CURLPROTO_HTTPS), so the local
+ * round trip was structurally unpassable, and its coroutine hooks crashed the
+ * php process on swoole hosts. Below, the same laws are exercised over REAL
+ * TLS against httpbin.org: a genuine 429 surfacing as
+ * TraktRateLimitException, and a genuine 200 JSON body decoding end to end.
+ * The Retry-After numeric parse itself is pinned deterministically in
+ * tests/Unit/HttpClientAsyncTest.php; httpbin's /status/429 sends no
+ * Retry-After header, which is exactly the documented 0-fallback arm.
  */
 final class HttpClientNetworkTest extends TestCase
 {
+    /**
+     * A live 429 over a real TLS session must arrive as TraktRateLimitException
+     * with the HTTP code intact and the headerless Retry-After fallback (0) —
+     * the wire-bytes counterpart of the deterministic Unit pin (phlix-trakt-001).
+     */
+    public function testRealWire429SurfacesAsRateLimitException(): void
+    {
+        $client = new HttpClient(timeout: 10);
+
+        try {
+            $client->get('https://httpbin.org/status/429');
+            $this->fail('Expected TraktRateLimitException from a live 429');
+        } catch (TraktRateLimitException $e) {
+            $this->assertSame(429, $e->getCode());
+            $this->assertSame(0, $e->retryAfter, 'httpbin sends no Retry-After; documented fallback is 0');
+        }
+    }
+
+    /**
+     * A genuine 200 JSON round trip over TLS must decode to the echoed array —
+     * the real-server counterpart of the retired real-wire 200 decode test.
+     */
+    public function testRealWire200JsonBodyDecodesEndToEnd(): void
+    {
+        $client = new HttpClient(timeout: 10);
+
+        $response = $client->get('https://httpbin.org/json');
+
+        $this->assertIsArray($response);
+        $this->assertArrayHasKey('slideshow', $response, 'real wire bytes must decode to httpbin\'s known JSON shape');
+    }
+
     public function testGetWithoutParams(): void
     {
         // Test that get() without params doesn't append ? to URL
