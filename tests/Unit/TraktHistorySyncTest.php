@@ -12,6 +12,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
@@ -687,6 +688,80 @@ final class TraktHistorySyncTest extends TestCase
         $result = $method->invoke($sync, ['action' => 'watch']);
 
         $this->assertSame(0, $result);
+    }
+
+    /**
+     * phlix-trakt-034: numeric shapes `is_numeric()` admits but an int-tick
+     * cast cannot survive — scientific notation saturating to INF, the INF
+     * string and float, integer strings wider than PHP_INT_MAX, finite
+     * floats whose minutes×60×TICKS product passes the int ceiling. None
+     * is a duration; every one must read as UNKNOWN (0).
+     *
+     * @return array<string, array{0: mixed}>
+     */
+    public static function untrustedRuntimeShapeProvider(): array
+    {
+        return [
+            'scientific-inf-string' => ['1e400'],
+            'scientific-inf-upper' => ['1E400'],
+            'inf-string' => ['INF'],
+            'inf-float' => [INF],
+            'huge-int-string' => ['99999999999999999999999999'],
+            'huge-finite-float' => [1.0e18],
+        ];
+    }
+
+    #[DataProvider('untrustedRuntimeShapeProvider')]
+    public function testExtractDurationTicksRejectsUntrustedRuntimeShapes(mixed $runtime): void
+    {
+        $db = new TraktHistorySyncTestDbDouble();
+        $sync = $this->createSync($db);
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('extractDurationTicks');
+        $method->setAccessible(true);
+
+        $this->assertSame(0, $method->invoke($sync, ['runtime' => $runtime]), 'top-level arm');
+        $this->assertSame(0, $method->invoke($sync, ['movie' => ['runtime' => $runtime]]), 'movie arm');
+        $this->assertSame(0, $method->invoke($sync, ['episode' => ['runtime' => $runtime]]), 'episode arm');
+    }
+
+    /**
+     * phlix-trakt-034: the local sizing arm answers the same call with the
+     * same law — an out-of-int-range shape yields 0.0 (unknown) on either
+     * arm. (The minutes×60 overflow of an in-range giant is pinned by
+     * {@see self::testSecondsFromMetadataRejectsMinutesOverflow()}.)
+     *
+     * @return array<string, array{0: mixed}>
+     */
+    public static function untrustedSecondsShapeProvider(): array
+    {
+        return [
+            'scientific-inf-string' => ['1e400'],
+            'scientific-inf-upper' => ['1E400'],
+            'inf-string' => ['INF'],
+            'inf-float' => [INF],
+            'huge-int-string' => ['99999999999999999999999999'],
+        ];
+    }
+
+    #[DataProvider('untrustedSecondsShapeProvider')]
+    public function testSecondsFromMetadataRejectsUntrustedShapes(mixed $value): void
+    {
+        $this->assertSame(0.0, DurationSizing::secondsFromMetadata(['duration_seconds' => $value]), 'seconds arm');
+        $this->assertSame(0.0, DurationSizing::secondsFromMetadata(['runtime' => $value]), 'minutes arm');
+        $this->assertSame(0.0, DurationSizing::secondsFromMetadata([
+            'duration_seconds' => $value,
+            'runtime' => $value,
+        ]), 'both arms');
+    }
+
+    public function testSecondsFromMetadataRejectsMinutesOverflow(): void
+    {
+        // 1e18 minutes survives the candidate gate (an int can hold it as
+        // seconds) but its minutes×60 product cannot — sizing it would
+        // wrap on the int cast downstream, so it reads as unknown.
+        $this->assertSame(0.0, DurationSizing::secondsFromMetadata(['runtime' => 1.0e18]));
     }
 
     public function testBuildMediaItemCreatesCorrectInstance(): void

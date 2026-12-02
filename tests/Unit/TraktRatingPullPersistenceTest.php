@@ -9,6 +9,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\TestableConnection;
@@ -25,9 +26,10 @@ use Workerman\MySQL\TestableConnection;
  * rated item, and no rating ever persisted.
  *
  * Post-fix law pinned here:
- *  1. The rating lands in the host's canonical rating column — the exact
- *     UserItemDataRepository::setRating() upsert into user_item_data, whose
- *     ON DUPLICATE arm touches ONLY the rating column, so companion
+ *  1. The rating lands in the host's canonical rating column — the
+ *     user_item_data upsert carrying UserItemDataRepository::setRating()
+ *     semantics (8.0.19+ row-alias arm, phlix-trakt-040), whose ON
+ *     DUPLICATE arm touches ONLY the rating column, so companion
  *     per-item data (favorite, like_level, watched) on an existing row
  *     survives.
  *  2. The rating path performs NO watch_history write at all — an in-progress
@@ -36,8 +38,9 @@ use Workerman\MySQL\TestableConnection;
  *     written and the item is not counted (no invented identity, no
  *     destructive fallback).
  *  4. The sibling defect from the same review section — the history pull
- *     writing 0/0 when Trakt supplies no runtime — preserves local progress
- *     instead.
+ *     writing 0/0 when Trakt supplies no usable runtime — preserves or
+ *     re-sizes from local truth instead (phlix-trakt-034 extends "no
+ *     runtime" to "no numeric shape that survives an int-tick cast").
  */
 #[AllowMockObjectsWithoutExpectations]
 final class TraktRatingPullPersistenceTest extends TestCase
@@ -120,13 +123,14 @@ final class TraktRatingPullPersistenceTest extends TestCase
         $this->assertStringContainsString('FROM user_profiles', $calls[1]['sql']);
         $this->assertSame([self::PROFILE_ID], $calls[1]['params']);
 
-        // The write mirrors the host's UserItemDataRepository::setRating().
+        // The write carries the host's UserItemDataRepository::setRating()
+        // semantics (row-alias arm, phlix-trakt-040).
         $this->assertStringContainsString(
             'INSERT INTO user_item_data (user_id, profile_id, item_id, rating)',
             $calls[2]['sql']
         );
         $this->assertStringContainsString(
-            'ON DUPLICATE KEY UPDATE rating = VALUES(rating)',
+            'ON DUPLICATE KEY UPDATE rating = new_row.rating',
             $calls[2]['sql']
         );
         $this->assertSame(
@@ -169,7 +173,7 @@ final class TraktRatingPullPersistenceTest extends TestCase
         // UserItemDataRepository::setRating()).
         $upsertSql = $db->getCalls()[2]['sql'];
         $this->assertMatchesRegularExpression(
-            '/ON DUPLICATE KEY UPDATE\s+rating\s*=\s*VALUES\(rating\)\s*$/i',
+            '/AS new_row\s+ON DUPLICATE KEY UPDATE\s+rating\s*=\s*new_row\.rating\s*$/i',
             $upsertSql
         );
     }
@@ -323,5 +327,95 @@ final class TraktRatingPullPersistenceTest extends TestCase
         $calls = $db->getCalls();
         $this->assertCount(3, $calls);
         $this->assertStringContainsString('INSERT INTO user_item_data', $calls[2]['sql']);
+    }
+
+    /**
+     * phlix-trakt-040: MySQL deprecated the VALUES(col) reference inside
+     * ON DUPLICATE KEY UPDATE arms in 8.0.20 — every execution raises
+     * Warning 1287 and its removal is announced. The arm must speak the
+     * 8.0.19+ row-alias form, and the statement must never carry the bare
+     * `VALUES(` token: the insert clause is written `VALUES (` with a
+     * space, so any `VALUES(` hit can only be the deprecated reference.
+     */
+    public function testRatingUpsertSpeaksRowAliasSyntaxNotDeprecatedValues(): void
+    {
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getRatings')->willReturn([$this->ratingEntry(5)]);
+
+        $db = new TestableConnection();
+        $db->setResults([
+            [['id' => self::MEDIA_ITEM_ID]],  // media_items external-id lookup
+            [['user_id' => self::USER_ID]],   // user_profiles owner resolution
+            [],                               // user_item_data upsert
+        ]);
+
+        $sync = $this->createSync($api, $this->createMock(WatchHistory::class), $db);
+
+        $this->assertSame(1, $sync->syncRatingsTraktToPhlix(self::PROFILE_ID));
+
+        $upsertSql = $db->getCalls()[2]['sql'];
+        $this->assertStringNotContainsStringIgnoringCase('VALUES(', $upsertSql);
+        $this->assertMatchesRegularExpression(
+            '/AS new_row\s+ON DUPLICATE KEY UPDATE\s+rating\s*=\s*new_row\.rating\s*$/i',
+            $upsertSql
+        );
+    }
+
+    /**
+     * phlix-trakt-034 end-to-end: a Trakt history entry whose runtime is a
+     * corrupt numeric shape must never complete the local row at 0 ticks
+     * or at a wrapped duration. The shape reads as UNKNOWN, and the PG-127
+     * fallback sizes the completed row from the local row's own trusted
+     * duration instead.
+     *
+     * @return array<string, array{0: mixed}>
+     */
+    public static function untrustedRuntimeShapeProvider(): array
+    {
+        return [
+            'scientific-inf-string' => ['1e400'],
+            'inf-string' => ['INF'],
+            'inf-float' => [INF],
+            'huge-int-string' => ['99999999999999999999999999'],
+            'huge-finite-float' => [1.0e18],
+        ];
+    }
+
+    #[DataProvider('untrustedRuntimeShapeProvider')]
+    public function testCorruptTraktRuntimeCompletesFromLocalDurationNotZeroTicks(mixed $runtime): void
+    {
+        $traktHistory = [[
+            'movie' => ['ids' => ['tmdb' => 123], 'runtime' => $runtime],
+            'watched_at' => '2024-01-15T10:30:00Z',
+        ]];
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+        $db = new TestableConnection();
+        $db->setResults([
+            [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],  // external-id lookup
+        ]);
+
+        $watchHistory = $this->getMockBuilder(WatchHistory::class)
+            ->onlyMethods(['getForMediaItem', 'updateProgress'])
+            ->getMock();
+        $watchHistory->method('getForMediaItem')->willReturn($this->inProgressHistoryRow());
+        // The trusted local duration (100 s in ticks), never 0 and never a
+        // wrapped cast of the corrupt remote field.
+        $watchHistory->expects($this->once())->method('updateProgress')->with(
+            self::PROFILE_ID,
+            self::MEDIA_ITEM_ID,
+            100 * WatchHistory::TICKS_PER_SECOND,
+            100 * WatchHistory::TICKS_PER_SECOND,
+            WatchHistory::STATUS_COMPLETED,
+        );
+
+        $sync = $this->createSync($api, $watchHistory, $db);
+
+        $this->assertSame(1, $sync->syncTraktToPhlix(self::PROFILE_ID));
+
+        // Local row duration was trusted: no metadata query may follow.
+        $this->assertCount(1, $db->getCalls());
     }
 }

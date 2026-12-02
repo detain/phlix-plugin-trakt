@@ -812,6 +812,12 @@ class TraktHistorySync
      * two minutes, so both arms now agree to the tick. A non-positive
      * runtime is "unknown" (0), letting the caller fall back to local truth.
      *
+     * phlix-trakt-034: a runtime that cannot survive an int-tick cast —
+     * scientific notation saturating to INF, an infinity, or a magnitude
+     * beyond int range — reads as unknown through the same 0 return, so a
+     * corrupt payload field can never land 0 ticks or a wrapped duration
+     * and always routes the caller to its local-truth fallback.
+     *
      * Honest scope: {@see TraktApi::getWatchedHistory()} does not request
      * `extended=full`, so a real pull's default payload carries no runtime
      * and this arm returns 0; it fires only when an entry does supply one.
@@ -835,11 +841,37 @@ class TraktHistorySync
             }
         }
 
-        if (is_numeric($runtime) && (float) $runtime > 0.0) {
-            $seconds = (float) $runtime * 60.0;
-            return (int) round($seconds * WatchHistory::TICKS_PER_SECOND);
+        $minutes = DurationSizing::positiveFiniteDuration($runtime);
+        if ($minutes === null) {
+            return 0;
         }
-        return 0;
+
+        return self::ticksFromSeconds($minutes * 60.0);
+    }
+
+    /**
+     * Scale seconds to host ticks, reading overflow as unknown.
+     *
+     * phlix-trakt-034: `(int)` of a float beyond PHP_INT_MAX wraps to
+     * garbage and `(int) INF` truncates to 0 on x86-64, so the seconds ×
+     * TICKS_PER_SECOND product is gated BEFORE the cast. A product at or
+     * past the int ceiling is not a duration, it is a corrupt field:
+     * return 0 so callers take their local-truth fallback instead of
+     * persisting a wrapped timestamp.
+     *
+     * @param float $seconds Duration in seconds (finite, positive)
+     *
+     * @return int Duration in ticks (0 if beyond int range)
+     */
+    private static function ticksFromSeconds(float $seconds): int
+    {
+        $ticks = $seconds * WatchHistory::TICKS_PER_SECOND;
+
+        if (!is_finite($ticks) || $ticks >= (float) PHP_INT_MAX) {
+            return 0;
+        }
+
+        return (int) round($ticks);
     }
 
     /**
@@ -901,7 +933,7 @@ class TraktHistorySync
             return 0;
         }
 
-        return (int) round($seconds * WatchHistory::TICKS_PER_SECOND);
+        return self::ticksFromSeconds($seconds);
     }
 
     /**
@@ -1104,10 +1136,13 @@ class TraktHistorySync
      * resume position, duration and progress on every sync — user data loss
      * for every rated item (review trakt__srphp row 42, C2).
      *
-     * The write mirrors the host's UserItemDataRepository::setRating()
-     * statement exactly: its ON DUPLICATE arm touches ONLY the rating
-     * column, so an existing row's favorite / like_level / watched
-     * companions survive. The rating path never writes watch_history.
+     * The write carries the host's UserItemDataRepository::setRating()
+     * semantics: its ON DUPLICATE arm touches ONLY the rating column, so
+     * an existing row's favorite / like_level / watched companions survive.
+     * The arm speaks MySQL 8.0.19+ row-alias syntax rather than the
+     * VALUES(col) reference, which is deprecated since 8.0.20 — every
+     * execution raises Warning 1287 and its removal is announced
+     * (phlix-trakt-040). The rating path never writes watch_history.
      *
      * @param string $profileId Profile ID the sync runs for
      * @param string $mediaItemId Local media item ID
@@ -1135,7 +1170,8 @@ class TraktHistorySync
         $result = $this->db->query(
             'INSERT INTO user_item_data (user_id, profile_id, item_id, rating)
              VALUES (?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE rating = VALUES(rating)',
+             AS new_row
+             ON DUPLICATE KEY UPDATE rating = new_row.rating',
             [$userId, $profileId, $mediaItemId, $rating]
         );
 
