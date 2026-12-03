@@ -22,18 +22,22 @@ Folds the 52 commits after `v1.5.0`: the estate review-campaign fix waves
 
 ### Added
 
-- Manifest metadata for the host settings UI: `label`/`description` on
-  every settings entry, `tier` (`standard`/`advanced`) and
-  `link`/`link_text` on `access_token` pointing at the Trakt API-app page;
-  the copy states plainly that self-hosted API credentials are configured
-  host-side (`TRAKT_*` env / `trakt.*` admin settings), never in the token
-  fields (`af55efa` TRK-S12, `9ffdce0` TRK-S11, `4788f2f`, `3dbf59b` TRK-S14,
-  `7cd2698` TRK-S13 PKCE attestation docs).
+- Settings copy refinement for the host settings UI: plain labels
+  (`4788f2f`), guidance stating plainly that self-hosted API credentials
+  are configured host-side (`TRAKT_*` env / `trakt.*` admin settings),
+  never in the token fields (`af55efa` TRK-S12, `9ffdce0` TRK-S11),
+  expanded `sync_enabled`/`sync_interval_minutes` descriptions, and the
+  redirect_uri install docs + PKCE attestation notes (`3dbf59b` TRK-S14,
+  `7cd2698` TRK-S13). The structural UI metadata itself —
+  `label`/`description` on every entry, `tier`, and `link`/`link_text` on
+  `access_token` — was carried in from the v1.5.0 line (introduced
+  pre-tag by `6dc5225` and `7dee544`), not added by this release.
 - PHP-extension contract declared and documented for operators:
-  `ext-curl`, `ext-mbstring` and `ext-sodium` are hard `require` entries
-  (`f745185` PG-005) and the README Requirements section explains what each
-  one backs (curl: the blocking HTTP fallback; mbstring: UTF-8-safe bounding
-  of remote-sourced log text; sodium: the at-rest OAuth token cipher).
+  `ext-curl` and `ext-sodium` became hard `require` entries in `f745185`
+  (PG-005) and `ext-mbstring` joined them in `e4a67b1` (PG-142..144);
+  the README Requirements section explains what each one backs (curl: the
+  blocking HTTP fallback; mbstring: UTF-8-safe bounding of remote-sourced
+  log text; sodium: the at-rest OAuth token cipher).
 - OAuth hardening: PKCE pinned end to end, the authorize host is
   `trakt.tv`, the ceremony base URL is a seam, the redirect URI has exactly
   one normalized source, and OAuth state rows bind to their requesting
