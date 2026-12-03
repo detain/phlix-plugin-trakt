@@ -748,8 +748,11 @@ class TraktHistorySync
 
         $mediaItemId = $this->parseIdColumnFromQueryResult($result);
         if ($mediaItemId !== null) {
+            // Finding 032: $title is remote text (it lifted out of a Trakt
+            // payload upstream of this fallback) — bound it on the way into
+            // the log; year/type/id are locally-shaped values, not remote.
             $this->logger->debug('Trakt history sync: resolved media item via title/year fallback', [
-                'title' => $title,
+                'title' => RemoteText::bound($title),
                 'year' => $year,
                 'type' => $type,
                 'id' => $mediaItemId,
@@ -793,9 +796,13 @@ class TraktHistorySync
             try {
                 return new \DateTimeImmutable($watchedAt);
             } catch (\Exception $e) {
+                // Finding 032: both arms here are remote-derived text — the
+                // unparsable watched_at value itself, and a DateTimeImmutable
+                // message that embeds it — so both cross the RemoteText
+                // boundary before reaching the log.
                 $this->logger->warning('Trakt history sync: failed to parse watched_at timestamp', [
-                    'watched_at' => $watchedAt,
-                    'error' => $e->getMessage(),
+                    'watched_at' => RemoteText::bound($watchedAt),
+                    'error' => RemoteText::bound($e->getMessage()),
                 ]);
             }
         }

@@ -30,6 +30,18 @@ class TraktApi
     private const BASE_URL = 'https://api.trakt.tv';
 
     /**
+     * Public web host that owns the OAuth authorize page (phlix-trakt-030).
+     *
+     * The authorize flow used to ride the API host and rely on an
+     * UNDOCUMENTED 301 from api.trakt.tv to trakt.tv. That redirect is a
+     * browser-facing page, not API surface, so the authorize URL is now
+     * built from this site host directly. It is deliberately independent of
+     * {@see self::$baseUrl}: a sandbox/proxy seam (finding 038) must never
+     * redirect a real user's browser at a sandbox.
+     */
+    private const AUTHORIZE_URL = 'https://trakt.tv';
+
+    /**
      * Historic literal OAuth callback default. PG-128 promoted it to a
      * public constant so the value has exactly one home: the composition
      * root (TraktPlugin::initApi) normalizes the operator config and passes
@@ -44,6 +56,15 @@ class TraktApi
     private readonly string $redirectUri;
 
     /**
+     * Resolved API base for every request this client makes.
+     *
+     * Defaults to the public {@see self::BASE_URL} host; a non-null
+     * constructor argument redirects only the API surface (the OAuth
+     * authorize page host stays public — see {@see self::AUTHORIZE_URL}).
+     */
+    private readonly string $baseUrl;
+
+    /**
      * @param HttpClientInterface $http HTTP client for API requests
      * @param string $clientId Trakt.tv application client ID
      * @param string $clientSecret Trakt.tv application client secret
@@ -53,6 +74,13 @@ class TraktApi
      *                                 resolved by the composition root; null
      *                                 keeps the historic default for
      *                                 programmatic/test constructions)
+     * @param string|null $baseUrl Optional API base-URL override (finding
+     *                             038): previously the private BASE_URL
+     *                             const left no seam at all for a proxy,
+     *                             sandbox or test double to redirect the
+     *                             plugin's wire traffic. Null keeps the
+     *                             public host; the authorize page host is
+     *                             NOT affected by this value.
      */
     public function __construct(
         private readonly HttpClientInterface $http,
@@ -60,9 +88,11 @@ class TraktApi
         private readonly string $clientSecret,
         ?LoggerInterface $logger = null,
         ?string $redirectUri = null,
+        ?string $baseUrl = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
         $this->redirectUri = $redirectUri ?? self::DEFAULT_REDIRECT_URI;
+        $this->baseUrl = $baseUrl ?? self::BASE_URL;
     }
 
     /**
@@ -95,6 +125,13 @@ class TraktApi
     /**
      * Build the OAuth2 PKCE authorization URL.
      *
+     * The challenge is derived per RFC 7636 S256 —
+     * `base64url(sha256(verifier))` — and the URL leads with the PUBLIC
+     * site host {@see self::AUTHORIZE_URL}, never the API host: the historic
+     * build rode api.trakt.tv and an undocumented 301 (finding 030), and it
+     * deliberately ignores the {@see self::$baseUrl} seam so a sandbox can
+     * never hijack a real user's browser redirect (finding 038's boundary).
+     *
      * @param string $state CSRF protection state token
      * @param string $codeVerifier PKCE code verifier (will be hashed to code_challenge)
      *
@@ -114,7 +151,7 @@ class TraktApi
             'code_challenge_method' => 'S256',
         ];
 
-        return self::BASE_URL . '/oauth/authorize?' . http_build_query($params);
+        return self::AUTHORIZE_URL . '/oauth/authorize?' . http_build_query($params);
     }
 
     /**
@@ -139,7 +176,7 @@ class TraktApi
             'code_verifier' => $codeVerifier,
         ];
 
-        $response = $this->http->post(self::BASE_URL . '/oauth/token', $params, $this->apiHeaders());
+        $response = $this->http->post($this->baseUrl . '/oauth/token', $params, $this->apiHeaders());
 
         if (isset($response['error'])) {
             $message = is_string($response['error_description'] ?? null)
@@ -188,7 +225,7 @@ class TraktApi
             'grant_type' => 'refresh_token',
         ];
 
-        $response = $this->http->post(self::BASE_URL . '/oauth/token', $params, $this->apiHeaders());
+        $response = $this->http->post($this->baseUrl . '/oauth/token', $params, $this->apiHeaders());
 
         if (isset($response['error'])) {
             $message = is_string($response['error_description'] ?? null)
@@ -302,6 +339,13 @@ class TraktApi
      * resolvableId() first, so both coalesce chains (and the payload
      * itself) see null for null-or-'' alike.
      *
+     * The episode `season`/`number` keys are emitted only when the library
+     * actually carries the value (finding 039): the historic `?? 1`
+     * fabricated S01E01 for every unnumbered episode and Trakt credited
+     * the wrong episode. Unknown now means ABSENT — Trakt resolves the
+     * episode from its ids alone, and an omitted key is honest where an
+     * invented 1 is a lie. Same null-or-'' dialect as the id gate.
+     *
      * @param MediaItem $item Media item to address
      *
      * @return non-empty-array<'movie'|'episode', array<string, mixed>>|null
@@ -331,9 +375,21 @@ class TraktApi
                     'imdb' => self::resolvableId($item->metadata['imdb_id'] ?? null),
                     'tmdb' => self::resolvableId($item->metadata['tmdb_id'] ?? null),
                 ],
-                'season' => $item->metadata['season_number'] ?? 1,
-                'number' => $item->metadata['episode_number'] ?? 1,
             ];
+
+            // Finding 039: season/number were fabricated to 1 whenever the
+            // library carried neither, so every unnumbered episode shipped a
+            // confidently wrong S01E01. Emit the keys only when a value
+            // exists; null and '' are both "unknown" (resolvableId dialect).
+            $season = self::resolvableId($item->metadata['season_number'] ?? null);
+            if ($season !== null) {
+                $episode['season'] = $season;
+            }
+
+            $number = self::resolvableId($item->metadata['episode_number'] ?? null);
+            if ($number !== null) {
+                $episode['number'] = $number;
+            }
         }
 
         $movieIds = $movie['ids'] ?? [];
@@ -379,6 +435,28 @@ class TraktApi
     }
 
     /**
+     * Render a remote response body for a debug log line through the
+     * RemoteText boundary (finding 032).
+     *
+     * A decoded response body is remote text end-to-end: the upstream (or
+     * anything masquerading as it on the wire) chooses its size, its nesting
+     * and its bytes, and the historic `'response' => $response` debug echoes
+     * handed the logger the whole thing. Serialization is best-effort —
+     * `JSON_INVALID_UTF8_SUBSTITUTE` keeps malformed UTF-8 from failing the
+     * encode, `JSON_PARTIAL_OUTPUT_ON_ERROR` keeps a lone unencodable value
+     * from discarding the rest — and the rendered string is then control-
+     * stripped and length-capped exactly like every other remote surface.
+     *
+     * @param array<array-key, mixed> $response Decoded response body
+     */
+    private static function boundResponse(array $response): string
+    {
+        $json = json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+
+        return RemoteText::bound($json === false ? '' : $json);
+    }
+
+    /**
      * Internal scrobble dispatcher for all three actions.
      *
      * @param string $action Scrobble action (start|pause|stop)
@@ -415,7 +493,7 @@ class TraktApi
         $payload = ['progress' => $progress] + $media;
 
         $response = $this->http->post(
-            self::BASE_URL . '/scrobble/' . $action,
+            $this->baseUrl . '/scrobble/' . $action,
             $payload,
             $this->apiHeaders($accessToken)
         );
@@ -423,12 +501,19 @@ class TraktApi
         $this->logger->debug('Trakt API: scrobble response', [
             'action' => $action,
             'item' => $item->name,
-            'response' => $response,
+            'response' => self::boundResponse($response),
         ]);
 
         return [
             'action' => is_string($response['action'] ?? null) ? $response['action'] : $action,
-            'watched_at' => is_string($response['watched_at'] ?? null) ? $response['watched_at'] : date('c'),
+            // Finding 032: a remote watched_at is remote text — bound it on
+            // the way out too. Callers treat this value as an opaque
+            // display/log string; the normal ISO shape passes through
+            // RemoteText::bound() byte-identical, so honest values are
+            // untouched while oversized ones can no longer flood a log line.
+            'watched_at' => is_string($response['watched_at'] ?? null)
+                ? RemoteText::bound($response['watched_at'])
+                : date('c'),
         ];
     }
 
@@ -483,7 +568,7 @@ class TraktApi
         ];
 
         $response = $this->http->get(
-            self::BASE_URL . '/users/' . urlencode($username) . '/history',
+            $this->baseUrl . '/users/' . urlencode($username) . '/history',
             $params,
             $this->apiHeaders($accessToken)
         );
@@ -542,7 +627,7 @@ class TraktApi
         $payload = [$key === 'movie' ? 'movies' : 'episodes' => [$media[$key]]];
 
         $response = $this->http->post(
-            self::BASE_URL . '/sync/history',
+            $this->baseUrl . '/sync/history',
             $payload,
             $this->apiHeaders($accessToken)
         );
@@ -550,7 +635,7 @@ class TraktApi
         $this->logger->debug('Trakt API: add to history response', [
             'item' => $item->name,
             'watched_at' => $watchedAt->format('c'),
-            'response' => $response,
+            'response' => self::boundResponse($response),
         ]);
 
         /** @var array<string, mixed> */
@@ -595,7 +680,7 @@ class TraktApi
         }
 
         $response = $this->http->get(
-            self::BASE_URL . '/users/' . urlencode($username) . '/ratings',
+            $this->baseUrl . '/users/' . urlencode($username) . '/ratings',
             $params,
             $this->apiHeaders($accessToken)
         );
@@ -641,7 +726,7 @@ class TraktApi
         $payload = ['ratings' => [['rating' => $rating] + $media]];
 
         $response = $this->http->post(
-            self::BASE_URL . '/sync/ratings',
+            $this->baseUrl . '/sync/ratings',
             $payload,
             $this->apiHeaders($accessToken)
         );
@@ -649,7 +734,7 @@ class TraktApi
         $this->logger->debug('Trakt API: add rating response', [
             'item' => $item->name,
             'rating' => $rating,
-            'response' => $response,
+            'response' => self::boundResponse($response),
         ]);
 
         /** @var array<string, mixed> */
@@ -690,14 +775,14 @@ class TraktApi
         $removePayload = [$key === 'movie' ? 'movies' : 'episodes' => [$media[$key]]];
 
         $response = $this->http->post(
-            self::BASE_URL . '/sync/ratings/remove',
+            $this->baseUrl . '/sync/ratings/remove',
             $removePayload,
             $this->apiHeaders($accessToken)
         );
 
         $this->logger->debug('Trakt API: remove rating response', [
             'item' => $item->name,
-            'response' => $response,
+            'response' => self::boundResponse($response),
         ]);
 
         /** @var array<string, mixed> */

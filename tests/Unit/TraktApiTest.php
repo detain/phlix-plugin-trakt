@@ -10,6 +10,7 @@ use Phlix\Plugins\Scrobbler\Trakt\RemoteText;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
 final class TraktApiTest extends TestCase
@@ -31,7 +32,41 @@ final class TraktApiTest extends TestCase
         $this->assertStringContainsString('response_type=code', $authUrl);
         $this->assertStringContainsString('state=test-state-12345', $authUrl);
         $this->assertStringContainsString('code_challenge_method=S256', $authUrl);
-        $this->assertStringContainsString('https://api.trakt.tv/oauth/authorize?', $authUrl);
+        // Finding 030: the authorize page lives on the public site host,
+        // not the API host. The historic URL rode api.trakt.tv and relied
+        // on an undocumented 301; the law now pins the direct host and
+        // forbids the old API-host form of the authorize route.
+        $this->assertStringContainsString('https://trakt.tv/oauth/authorize?', $authUrl);
+        $this->assertStringNotContainsString('api.trakt.tv/oauth/authorize', $authUrl);
+    }
+
+    public function testGetAuthUrlDerivesPkceChallengeFromVerifierWithKnownVector(): void
+    {
+        // Finding 008: the challenge VALUE was never pinned against the
+        // verifier — a swapped or constant challenge would have passed the
+        // old suite. RFC 7636 Appendix B.1 provides the canonical test
+        // vector for the S256 method we claim on the wire.
+        $verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+        $expectedChallenge = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
+
+        $http = new MockHttpClient();
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $authUrl = $api->getAuthUrl('state-xyz', $verifier);
+
+        $query = parse_url($authUrl, PHP_URL_QUERY);
+        $this->assertIsString($query);
+        parse_str($query, $params);
+
+        $this->assertSame($expectedChallenge, $params['code_challenge']);
+        $this->assertSame('S256', $params['code_challenge_method']);
+        $this->assertNotSame($verifier, $params['code_challenge']);
+
+        // Re-derive independently so the pin names the formula, not just a
+        // literal: base64url(sha256(verifier)) with unpadded URL alphabet.
+        $recomputed = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+        $this->assertSame($expectedChallenge, $recomputed);
+        $this->assertSame($recomputed, $params['code_challenge']);
     }
 
     public function testExchangeCodeReturnsTokens(): void
@@ -896,6 +931,358 @@ final class TraktApiTest extends TestCase
 
         $this->assertStringContainsString('type=movies', $http->lastUrl);
         $this->assertStringContainsString('page=2', $http->lastUrl);
+    }
+
+    /**
+     * Finding 039: an episode whose library row carries NEITHER season nor
+     * episode number must ship only its ids. The historic `?? 1` defaults
+     * fabricated a confidently wrong S01E01 on every unnumbered episode.
+     */
+    public function testScrobbleOmitsSeasonAndNumberWhenEpisodeCarriesNeither(): void
+    {
+        $http = new MockHttpClient([['action' => 'start', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-unknown',
+            name: 'Unnumbered Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99],
+        );
+
+        $api->scrobbleStart($item, 10.0, 'scrobble-token');
+
+        // Gate still passes — tvdb alone is resolvable.
+        $this->assertArrayHasKey('episode', $http->lastData);
+        $this->assertSame(99, $http->lastData['episode']['ids']['tvdb'] ?? null);
+        // ...but NO fabricated season/number keys leave the wire.
+        $this->assertArrayNotHasKey('season', $http->lastData['episode']);
+        $this->assertArrayNotHasKey('number', $http->lastData['episode']);
+    }
+
+    /**
+     * Finding 039 in the TRK-8 dialect: '' is "unknown" just like a missing
+     * key, so empty-string season/number must be omitted rather than sent.
+     */
+    public function testScrobbleOmitsSeasonAndNumberWhenCarriedValuesAreEmptyStrings(): void
+    {
+        $http = new MockHttpClient([['action' => 'start', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-empty',
+            name: 'Empty-Numbered Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99, 'season_number' => '', 'episode_number' => ''],
+        );
+
+        $api->scrobbleStart($item, 10.0, 'scrobble-token');
+
+        $this->assertArrayHasKey('episode', $http->lastData);
+        $this->assertArrayNotHasKey('season', $http->lastData['episode']);
+        $this->assertArrayNotHasKey('number', $http->lastData['episode']);
+    }
+
+    /**
+     * Honesty is per-key, not all-or-nothing: a known season with an
+     * unknown episode number ships season alone.
+     */
+    public function testScrobbleEmitsSeasonWithoutNumberWhenOnlySeasonIsKnown(): void
+    {
+        $http = new MockHttpClient([['action' => 'start', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-half',
+            name: 'Half-Numbered Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99, 'season_number' => 3],
+        );
+
+        $api->scrobbleStart($item, 10.0, 'scrobble-token');
+
+        $this->assertSame(3, $http->lastData['episode']['season'] ?? null);
+        $this->assertArrayNotHasKey('number', $http->lastData['episode']);
+    }
+
+    public function testAddToHistoryOmitsSeasonAndNumberWhenEpisodeCarriesNeither(): void
+    {
+        $http = new MockHttpClient([['added' => ['episodes' => 1]]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-hist-unknown',
+            name: 'Unnumbered History Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99],
+        );
+
+        $api->addToHistory($item, new \DateTimeImmutable('2026-06-28T12:34:56+00:00'), 'history-token');
+
+        $this->assertArrayHasKey('episodes', $http->lastData);
+        $episode = $http->lastData['episodes'][0];
+        $this->assertSame(99, $episode['ids']['tvdb'] ?? null);
+        $this->assertArrayHasKey('watched_at', $episode);
+        $this->assertArrayNotHasKey('season', $episode);
+        $this->assertArrayNotHasKey('number', $episode);
+    }
+
+    public function testAddRatingOmitsSeasonAndNumberWhenEpisodeCarriesNeither(): void
+    {
+        $http = new MockHttpClient([['added' => 1]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-rate-unknown',
+            name: 'Unnumbered Rated Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99],
+        );
+
+        $api->addRating($item, 7, 'rating-token');
+
+        $this->assertArrayHasKey('ratings', $http->lastData);
+        $episode = $http->lastData['ratings'][0]['episode'] ?? [];
+        $this->assertSame(99, $episode['ids']['tvdb'] ?? null);
+        $this->assertArrayNotHasKey('season', $episode);
+        $this->assertArrayNotHasKey('number', $episode);
+    }
+
+    public function testRemoveRatingOmitsSeasonAndNumberWhenEpisodeCarriesNeither(): void
+    {
+        $http = new MockHttpClient([['deleted' => 1]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-unrate-unknown',
+            name: 'Unnumbered Unrated Episode',
+            type: 'episode',
+            path: '/tv/show/episode.mkv',
+            metadata: ['tvdb_id' => 99],
+        );
+
+        $api->removeRating($item, 'rating-token');
+
+        $this->assertArrayHasKey('episodes', $http->lastData);
+        $episode = $http->lastData['episodes'][0];
+        $this->assertSame(99, $episode['ids']['tvdb'] ?? null);
+        $this->assertArrayNotHasKey('season', $episode);
+        $this->assertArrayNotHasKey('number', $episode);
+    }
+
+    /**
+     * Finding 038: the base-URL seam redirects the API surface (every token,
+     * scrobble, history and ratings call) while the OAuth authorize PAGE
+     * host stays public — a sandbox must never capture a browser redirect.
+     */
+    public function testBaseUrlSeamRedirectsApiSurfaceButNeverAuthorize(): void
+    {
+        $http = new MockHttpClient([
+            ['action' => 'stop', 'watched_at' => '2026-06-28T00:00:00Z'],
+            ['added' => ['movies' => 1]],
+            [['id' => 1]],
+            [['id' => 2]],
+            ['access_token' => 'a', 'refresh_token' => 'r', 'expires_in' => 3600],
+        ]);
+        $api = new TraktApi(
+            $http,
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            baseUrl: 'https://sandbox.example'
+        );
+
+        $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+        $this->assertSame('https://sandbox.example/scrobble/stop', $http->lastUrl);
+
+        $api->addToHistory($this->makeMovieItem(), new \DateTimeImmutable('2026-06-28T12:34:56+00:00'), 'tok');
+        $this->assertSame('https://sandbox.example/sync/history', $http->lastUrl);
+
+        $api->getWatchedHistory('testuser', 'tok');
+        $this->assertStringStartsWith('https://sandbox.example/users/testuser/history', $http->lastUrl);
+
+        $api->getRatings('testuser', 'tok');
+        $this->assertStringStartsWith('https://sandbox.example/users/testuser/ratings', $http->lastUrl);
+
+        $api->exchangeCode('code-123', 'verifier-abc');
+        $this->assertSame('https://sandbox.example/oauth/token', $http->lastUrl);
+
+        $authUrl = $api->getAuthUrl('state-1', 'verifier-1');
+        $this->assertStringContainsString('https://trakt.tv/oauth/authorize?', $authUrl);
+        $this->assertStringNotContainsString('sandbox.example', $authUrl);
+    }
+
+    /**
+     * The seam is a default, not a global: omitting baseUrl keeps every
+     * historic api.trakt.tv wire shape byte-identical (existing exact-URL
+     * assertions stay green), and authorize was already host-independent.
+     */
+    public function testDefaultBaseUrlKeepsHistoricApiHost(): void
+    {
+        $http = new MockHttpClient([['action' => 'stop', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+        $this->assertSame('https://api.trakt.tv/scrobble/stop', $http->lastUrl);
+    }
+
+    /**
+     * Finding 032: a scrobble debug echo used to hand the logger the whole
+     * decoded response body. A remote-chosen 5000-byte body must now arrive
+     * as ONE bounded string — serialized, control-stripped, capped.
+     */
+    public function testScrobbleResponseDebugLogIsBounded(): void
+    {
+        $giant = str_repeat('A', 5000);
+        $logs = [];
+        $http = new MockHttpClient([['notes' => $giant]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, $this->recordingLogger($logs));
+
+        $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+
+        $context = self::contextOf($logs, 'debug', 'Trakt API: scrobble response');
+        $logged = $context['response'] ?? null;
+        $this->assertIsString($logged);
+        $this->assertStringNotContainsString($giant, $logged);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged));
+        $this->assertStringEndsWith(' [truncated]', $logged);
+    }
+
+    /**
+     * The bound is remote-text hygiene, not information loss for honest
+     * bodies: a small response still renders to its exact JSON, byte-
+     * identical (pins the render contract as well as the passthrough).
+     */
+    public function testScrobbleResponseDebugLogKeepsHonestBodyByteIdentical(): void
+    {
+        $logs = [];
+        $http = new MockHttpClient([['action' => 'stop']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, $this->recordingLogger($logs));
+
+        $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+
+        $context = self::contextOf($logs, 'debug', 'Trakt API: scrobble response');
+        $this->assertSame('{"action":"stop"}', $context['response'] ?? null);
+    }
+
+    /**
+     * Finding 032 on the return path: scrobble's watched_at is remote text.
+     * Control bytes are stripped from the normal ISO shape (byte-clean
+     * value passes through untouched), and an oversized remote value is
+     * capped instead of flooding whatever logs the result.
+     */
+    public function testScrobbleReturnsBoundedWatchedAtAndStripsControlChars(): void
+    {
+        $http = new MockHttpClient([['action' => 'stop', 'watched_at' => "2026\x1b-06-28T00:00:00Z\n"]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+        $this->assertSame('2026-06-28T00:00:00Z', $result['watched_at']);
+
+        $giant = str_repeat('B', 5000);
+        $http2 = new MockHttpClient([['action' => 'stop', 'watched_at' => $giant]]);
+        $api2 = new TraktApi($http2, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result2 = $api2->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+        $this->assertNotSame($giant, $result2['watched_at']);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen((string) $result2['watched_at']));
+        $this->assertStringEndsWith(' [truncated]', (string) $result2['watched_at']);
+    }
+
+    public function testAddToHistoryResponseDebugLogIsBounded(): void
+    {
+        $giant = str_repeat('C', 5000);
+        $logs = [];
+        $http = new MockHttpClient([['notes' => $giant]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, $this->recordingLogger($logs));
+
+        $api->addToHistory($this->makeMovieItem(), new \DateTimeImmutable('2026-06-28T12:34:56+00:00'), 'tok');
+
+        $context = self::contextOf($logs, 'debug', 'Trakt API: add to history response');
+        $logged = $context['response'] ?? null;
+        $this->assertIsString($logged);
+        $this->assertStringNotContainsString($giant, $logged);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged));
+    }
+
+    public function testAddRatingResponseDebugLogIsBounded(): void
+    {
+        $giant = str_repeat('D', 5000);
+        $logs = [];
+        $http = new MockHttpClient([['notes' => $giant]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, $this->recordingLogger($logs));
+
+        $api->addRating($this->makeMovieItem(), 7, 'tok');
+
+        $context = self::contextOf($logs, 'debug', 'Trakt API: add rating response');
+        $logged = $context['response'] ?? null;
+        $this->assertIsString($logged);
+        $this->assertStringNotContainsString($giant, $logged);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged));
+    }
+
+    public function testRemoveRatingResponseDebugLogIsBounded(): void
+    {
+        $giant = str_repeat('E', 5000);
+        $logs = [];
+        $http = new MockHttpClient([['notes' => $giant]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, $this->recordingLogger($logs));
+
+        $api->removeRating($this->makeMovieItem(), 'tok');
+
+        $context = self::contextOf($logs, 'debug', 'Trakt API: remove rating response');
+        $logged = $context['response'] ?? null;
+        $this->assertIsString($logged);
+        $this->assertStringNotContainsString($giant, $logged);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged));
+    }
+
+    /**
+     * PSR-3 capture double: records debug/warning calls by reference so a
+     * test can assert on exactly what reached the log pipeline.
+     *
+     * @param list<array{level: string, message: string, context: array<array-key, mixed>}> $logs
+     */
+    private function recordingLogger(array &$logs): LoggerInterface
+    {
+        $logger = $this->createStub(LoggerInterface::class);
+        $logger
+            ->method('debug')
+            ->willReturnCallback(
+                static function (string|\Stringable $message, array $context = []) use (&$logs): void {
+                    $logs[] = ['level' => 'debug', 'message' => (string) $message, 'context' => $context];
+                }
+            );
+        $logger
+            ->method('warning')
+            ->willReturnCallback(
+                static function (string|\Stringable $message, array $context = []) use (&$logs): void {
+                    $logs[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+                }
+            );
+
+        return $logger;
+    }
+
+    /**
+     * @param list<array{level: string, message: string, context: array<array-key, mixed>}> $logs
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function contextOf(array $logs, string $level, string $message): array
+    {
+        foreach ($logs as $log) {
+            if ($log['level'] === $level && $log['message'] === $message) {
+                return $log['context'];
+            }
+        }
+
+        self::fail('no ' . $level . ' log captured for message: ' . $message);
     }
 }
 

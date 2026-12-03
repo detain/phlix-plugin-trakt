@@ -14,6 +14,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
 
@@ -25,7 +26,7 @@ use Workerman\MySQL\Connection;
 #[AllowMockObjectsWithoutExpectations]
 final class TraktHistorySyncTest extends TestCase
 {
-    private function createSync(Connection $db): TraktHistorySync
+    private function createSync(Connection $db, ?LoggerInterface $logger = null): TraktHistorySync
     {
         $api = $this->createStub(TraktApi::class);
         $watchHistory = $this->createStub(WatchHistory::class);
@@ -40,7 +41,7 @@ final class TraktHistorySyncTest extends TestCase
             $watchHistory,
             $settings,
             $db,
-            new NullLogger()
+            $logger ?? new NullLogger()
         );
     }
 
@@ -578,6 +579,122 @@ final class TraktHistorySyncTest extends TestCase
 
         $before = new \DateTimeImmutable();
         $this->assertGreaterThanOrEqual($before->modify('-1 second'), $result);
+    }
+
+    /**
+     * Finding 032: the title/year fallback logs the matched title, which is
+     * remote text (it lifted out of a Trakt payload upstream). A giant
+     * remote title must reach the debug log bounded, while the locally
+     * shaped year/type/id pass through untouched.
+     */
+    public function testFindMediaItemIdByTitleYearBoundsRemoteTitleInSuccessLog(): void
+    {
+        $giant = str_repeat('F', 5000);
+        $logs = [];
+        $db = new TraktHistorySyncTestDbDouble();
+        $db->setResults([[['id' => 'found-by-title']]]);
+        $sync = $this->createSync($db, $this->recordingLogger($logs));
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('findMediaItemIdByTitleYear');
+        $method->setAccessible(true);
+
+        $result = $method->invoke($sync, $giant, 2024, 'movie');
+
+        $this->assertSame('found-by-title', $result);
+
+        $context = self::contextOf(
+            $logs,
+            'debug',
+            'Trakt history sync: resolved media item via title/year fallback'
+        );
+        $logged = $context['title'] ?? null;
+        $this->assertIsString($logged);
+        $this->assertStringNotContainsString($giant, $logged);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged));
+        $this->assertStringEndsWith(' [truncated]', $logged);
+        $this->assertSame(2024, $context['year'] ?? null);
+        $this->assertSame('movie', $context['type'] ?? null);
+        $this->assertSame('found-by-title', $context['id'] ?? null);
+    }
+
+    /**
+     * Finding 032: the parseWatchedAt failure warning logged the raw remote
+     * value and a DateTimeImmutable message that EMBEDS it — both remote
+     * text, both unbounded. Now each crosses the RemoteText boundary:
+     * control bytes stripped, length capped, giant payload never in full.
+     */
+    public function testParseWatchedAtBoundsRemoteValueAndErrorInFailureLog(): void
+    {
+        $giant = str_repeat('G', 5000) . "\n\x1b";
+        $logs = [];
+        $db = new TraktHistorySyncTestDbDouble();
+        $sync = $this->createSync($db, $this->recordingLogger($logs));
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('parseWatchedAt');
+        $method->setAccessible(true);
+
+        $result = $method->invoke($sync, ['watched_at' => $giant]);
+
+        // Fallback-to-now behavior is unchanged by the hygiene fix.
+        $this->assertInstanceOf(\DateTimeImmutable::class, $result);
+
+        $context = self::contextOf(
+            $logs,
+            'warning',
+            'Trakt history sync: failed to parse watched_at timestamp'
+        );
+        foreach (['watched_at', 'error'] as $key) {
+            $logged = $context[$key] ?? null;
+            $this->assertIsString($logged);
+            $this->assertLessThanOrEqual(512 + 12, mb_strlen($logged), $key . ' must be bounded');
+            $this->assertStringNotContainsString(str_repeat('G', 5000), $logged, $key . ' must not carry the giant');
+            $this->assertStringNotContainsString("\n", $logged, $key . ' must have control bytes stripped');
+            $this->assertStringNotContainsString(chr(27), $logged, $key . ' must have control bytes stripped');
+        }
+    }
+
+    /**
+     * PSR-3 capture double shared by the bounded-log tests in this file.
+     *
+     * @param list<array{level: string, message: string, context: array<array-key, mixed>}> $logs
+     */
+    private function recordingLogger(array &$logs): LoggerInterface
+    {
+        $logger = $this->createStub(LoggerInterface::class);
+        $logger
+            ->method('debug')
+            ->willReturnCallback(
+                static function (string|\Stringable $message, array $context = []) use (&$logs): void {
+                    $logs[] = ['level' => 'debug', 'message' => (string) $message, 'context' => $context];
+                }
+            );
+        $logger
+            ->method('warning')
+            ->willReturnCallback(
+                static function (string|\Stringable $message, array $context = []) use (&$logs): void {
+                    $logs[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+                }
+            );
+
+        return $logger;
+    }
+
+    /**
+     * @param list<array{level: string, message: string, context: array<array-key, mixed>}> $logs
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function contextOf(array $logs, string $level, string $message): array
+    {
+        foreach ($logs as $log) {
+            if ($log['level'] === $level && $log['message'] === $message) {
+                return $log['context'];
+            }
+        }
+
+        self::fail('no ' . $level . ' log captured for message: ' . $message);
     }
 
     public function testExtractDurationTicksFromTopLevel(): void
