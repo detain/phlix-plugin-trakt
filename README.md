@@ -10,8 +10,8 @@
 
 Connects a Phlix server to your Trakt.tv account:
 
-- **Scrobbles** playback (start / pause / stop) so Trakt shows what you're
-  watching in real time and marks items watched at the end.
+- **Scrobbles** playback (start / pause / resume / stop) so Trakt shows what
+  you're watching in real time and marks items watched at the end.
 - **Two-way history sync** — PULLS your Trakt watch history into Phlix on the
   configurable `sync_interval_minutes` interval; PUSHES Phlix completions back
   to Trakt event-driven (on playback stop at ≥ 90%), never on the interval.
@@ -95,6 +95,14 @@ https://github.com/detain/phlix-plugin-trakt
 php bin/phlix plugin:install https://github.com/detain/phlix-plugin-trakt
 ```
 
+> **Installs resolve through the host's catalog trust model.** A catalog
+> entry pins the artifact (a 40-hex commit ref plus its sha256) and the
+> server verifies both before loading anything. A repository URL that is not
+> in the catalog is un-pinned: the host refuses it by default, and installs
+> it only when the server runs with `PHLIX_PLUGINS_ALLOW_UNVERIFIED=1` — a
+> deliberate opt-out for operators who vouch for the source themselves.
+> Release-line commits reach installs through the catalog's dev channel.
+
 > **Set `redirect_uri` before you authorize.** The redirect URI you register
 > on your Trakt API app must match the one Phlix sends, byte for byte. If no
 > `redirect_uri` is configured, the plugin falls back to the historic built-in
@@ -105,18 +113,43 @@ php bin/phlix plugin:install https://github.com/detain/phlix-plugin-trakt
 > server's real callback URL and register the same URL with Trakt. See
 > **Settings** below.
 
+### Authorizing Trakt
+
+The OAuth ceremony runs **host-side**: the Phlix server performs the
+authorization redirect, exchanges the code and stores the resulting tokens;
+the plugin never shows an authorize button — it reads back what the server
+stored. In order:
+
+1. **Install** the plugin (above). Leave it disabled until step 3 — with no
+   account connected the toggles have nothing to gate.
+2. **Set the API credentials host-side.** On the admin **Services** page
+   (`/app/admin/services`, Trakt.tv section) enter your Trakt `client_id`
+   and `client_secret` — they save as the `trakt.client_id` /
+   `trakt.client_secret` admin keys, which take precedence over the
+   `TRAKT_CLIENT_ID` / `TRAKT_CLIENT_SECRET` environment variables. Create a
+   Trakt API application at
+   <https://app.trakt.tv/settings/apps/api/new> only if you self-host your
+   own Trakt credentials. Set `redirect_uri` first (warning above).
+3. **Press "Connect to Trakt"** on that same page. Your browser is sent to
+   `https://trakt.tv/oauth/authorize`, Trakt returns to the server callback
+   (`/api/v1/oauth/trakt/callback`), and the server exchanges the code. The
+   `username` / `access_token` / `refresh_token` / `expires_at` settings then
+   appear filled — you never type them.
+4. **Enable the plugin** (the `enabled` master switch) and choose the
+   behavior toggles (`scrobble_enabled`, `sync_enabled`).
+
 ## Settings
 
 | Setting | Type | Required | Secret | Tier | Default | Description |
 |---|---|---|---|---|---|---|
-| `enabled` | boolean | No | No | `standard` | `false` | Turns Trakt scrobbling and sync on or off. Optional; default off. |
-| `username` | string | No | No | `advanced` | `""` | The Trakt account Phlix is linked to; set automatically during authorization. The plugin stays idle until it is present. |
-| `access_token` | string | No | Yes | `advanced` | `null` | Obtained automatically when you authorize Phlix with Trakt — you do not enter this by hand. Create an [API app](https://app.trakt.tv/settings/apps/api/new) only if you self-host credentials. |
-| `refresh_token` | string | No | Yes | `advanced` | `null` | Set automatically during authorization; used to renew the access token. Not entered by hand. |
+| `enabled` | boolean | No | No | `standard` | `false` | Master switch for the integration: turns Trakt scrobbling and history sync on or off — every other Trakt setting does nothing while this is off. Optional; default off. |
+| `username` | string | No | No | `advanced` | `""` | The Trakt account Phlix is connected to; set automatically when the Trakt authorization (OAuth) flow completes. The plugin stays idle until it is present. |
+| `access_token` | string | No | Yes | `advanced` | `null` | Obtained automatically when the Trakt authorization (OAuth) flow completes — you do not enter this by hand. Self-host API credentials (client id/secret/redirect URI) are set host-side on the Phlix server (TRAKT_* environment variables or admin Settings), not in this field; see the README. |
+| `refresh_token` | string | No | Yes | `advanced` | `null` | Set automatically when the Trakt authorization (OAuth) flow completes; used to renew the access token. Not entered by hand. |
 | `expires_at` | integer | No | Yes | `advanced` | `null` | Unix timestamp when the access token expires. Managed automatically. |
-| `sync_enabled` | boolean | No | No | `advanced` | `true` | Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on. |
-| `sync_interval_minutes` | integer | No | No | `advanced` | `30` | How often the scheduled Trakt→Phlix history pull runs. Bounds: 1–10080 (7 days); below 1 falls back to the default, above the ceiling is clamped — both logged. A change saved while enabled re-arms the timer live. Optional; default 30. |
-| `scrobble_enabled` | boolean | No | No | `advanced` | `true` | Report play/pause/stop to Trakt as you watch. Optional; default on. |
+| `sync_enabled` | boolean | No | No | `advanced` | `true` | Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt; like every Trakt behavior, this is gated by the master switch above. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on. |
+| `sync_interval_minutes` | integer | No | No | `advanced` | `30` | How often this plugin's own scheduled Trakt→Phlix history pull runs (minutes), and the window the shared `trakt.sync_last_run_at` completion stamp is gated against: an enable, or a tick, that finds a scheduled pull completed more recently than this interval stays quiet while the other scheduler keeps the cadence. The host server may also run its own watch-history sweep on a separate cadence; both coordinate through that stamp. Bounds: values below 1 fall back to the default 30 and values above 10080 (7 days) are clamped to it — both substitutions are logged. Saving a change while the plugin is enabled re-arms the timer live, no restart needed. Optional; default 30. |
+| `scrobble_enabled` | boolean | No | No | `advanced` | `true` | Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Optional; default on. |
 
 Which toggles gate which behavior (all three rows also require the master
 `enabled` switch and completed authorization — tokens plus username, which
@@ -128,9 +161,11 @@ together are the plugin's configured state):
 | Scheduled and on-demand history pull (Trakt→Phlix) | — | Yes |
 | Completion push on stop at ≥ 90% (Phlix→Trakt) | **Yes** | **Yes** |
 
-> **`access_token` / `refresh_token` / `expires_at` are set automatically via the
-> Trakt authorization (OAuth) flow — you never enter them by hand.** Create an API
-> application at <https://app.trakt.tv/settings/apps/api/new> only if you self-host your own
+> **`access_token` / `refresh_token` / `expires_at` are written by the Trakt
+> authorization (OAuth) flow.** There is nothing to fill in here — press
+> **Connect to Trakt** on the admin Services page (see **Authorizing Trakt**
+> under Install). Create a Trakt API application at
+> <https://app.trakt.tv/settings/apps/api/new> only if you self-host your own
 > Trakt credentials.
 
 > **Self-host credentials are configured host-side, not in this table.** Your
@@ -177,6 +212,53 @@ ungated, and the host stamps those around its own sweep. One residual
 remains: a process that skipped arming at enable only re-checks the ledger
 at its next enable, so it stays quiet while the host sweep is healthy.
 
+## Troubleshooting
+
+Every failure the plugin cannot recover from by itself is logged with the
+`Trakt plugin:` prefix. The exact phrases, and what to do about them:
+
+- **`expired access token and refresh failed (manual re-authorization
+  required)`** — warnings on `scrobble start skipped` / `scrobble pause
+  skipped` / `scrobble stop skipped` / `history push dropped` / `history
+  pull skipped` (a resume rides the `scrobble start` message) — or the error
+  form **`still unauthorized after refresh; manual re-authorization
+  required`** on a history push/pull. The refresh grant is dead; the usual
+  causes are a password change or a revoke on Trakt, which end it. Scrobbles
+  are skipped and the history legs stay unauthorized until you re-authorize:
+  press **Connect to Trakt** again on the admin Services page. One completed
+  OAuth flow replaces the whole token set.
+- **`stored tokens could not be decrypted (key rotation or corruption);
+  re-link required`** — the server's `token_encryption_key` changed (or a
+  stored envelope was damaged), so the plugin cannot read its own token
+  store, and it will never fall back to plaintext. Re-authorize once; the
+  tokens are re-encrypted under the current key.
+- **`refusing to persist a newly linked account unencrypted; no token cipher
+  (configure token_encryption_key or bind
+  Phlix\Plugins\Scrobbler\Trakt\TokenCipher, then re-link)`** — the first
+  ever link on a host with no token cipher fails closed: the fresh tokens
+  are dropped rather than written in plaintext (your other settings are
+  kept). Configure `token_encryption_key` (the server's
+  `config/scrobblers/trakt.php` documents that layer) and re-authorize. A
+  pre-existing link on a cipher-less host degrades instead, warning
+  **`no token cipher available; storing OAuth tokens unencrypted`**.
+- **`operator config is missing client_id, client_secret; Trakt OAuth API
+  client was not initialized`** — the plugin process has no API credentials,
+  so every Trakt leg stays inert. Because the Services page reads the
+  *stored tokens*, the account can still show **Connected** while no traffic
+  flows (estate finding phlix-trakt-003; its host-side half is tracked
+  there). Save the credentials as the `trakt.client_id` /
+  `trakt.client_secret` admin keys (they take precedence) or set the
+  `TRAKT_CLIENT_ID` / `TRAKT_CLIENT_SECRET` environment variables, then
+  restart the host or re-toggle the plugin.
+- **`operator config has no redirect_uri; falling back to the built-in
+  default`** — the callback is the historic `https://localhost/...`
+  placeholder, which cannot match a real Trakt app registration on any other
+  host; the exchange fails at Trakt, not here. See the `redirect_uri`
+  warning under **Install**.
+- **HTTP 429** responses are logged with the parsed `Retry-After` hint and
+  dropped by design — the next scheduled tick resumes normally (see **Rate
+  Limits and Scheduling**).
+
 ## Development
 
 ```bash
@@ -189,22 +271,39 @@ php scripts/security-audit-check.php     # audit composer.lock (runtime + dev)
 ```
 
 These deterministic gates run in CI on PHP 8.3, 8.4 and 8.5. The phpstan config
-(`phpstan.neon`) carries ten broad `ignoreErrors` families — every
-"unknown class"/"invalid type" shape, silenced because the host classes they
-refer to are not available in plugin scope. The plugin's own typed code is
-analysed at level 9 with no per-line suppressions.
+(`phpstan.neon`) carries seven `class.notFound` baseline entries — one per
+concrete host class `src/` names that is absent from this package's dependency
+closure: `Phlix\Auth\WatchHistory`, `Phlix\Media\Library\MediaItem`,
+`Phlix\Media\Library\ItemRepository`, `Phlix\Admin\SettingsRepository`,
+`Workerman\MySQL\Connection`, `Workerman\Timer`, `Workerman\Http\Client`. Per the
+PG-138 rule the baseline enumerates one concrete message per class and never
+widens to a wildcard or a category (the older nine-wildcard config was retired
+precisely because new type errors slipped through it unnoticed);
+`Workerman\Http\Response` is deliberately not listed, because `src/` never
+names it. The plugin's own typed code is analysed at level 9 with no per-line
+suppressions.
 
 The entry class is `Phlix\Plugins\Scrobbler\Trakt\TraktPlugin` (implements
 `Phlix\Shared\Plugin\LifecycleInterface` and
 `Phlix\Shared\Plugin\ConfigurableInterface`). It runs inside a Phlix server
 host, which provides the playback/library services at runtime. Host-supplied
-classes (`Phlix\Auth\WatchHistory`, `Phlix\Common\Uuid`,
-`Phlix\Media\Library\MediaItem`, `Phlix\Admin\SettingsRepository`,
-`Workerman\MySQL\Connection`, `Workerman\Worker`, `Workerman\Http\Client`,
-`Workerman\Http\Response`, `Workerman\Timer`) are stubbed from
-`tests/bootstrap.php` so the unit suite runs standalone. `phpunit.xml` sets the
-default suite to `Unit` and excludes `tests/Network/HttpClientNetworkTest.php`,
-which talks to a third-party service.
+names (`Phlix\Auth\WatchHistory`, `Phlix\Admin\SettingsRepository`,
+`Phlix\Common\Http\EventLoopTls`, `Phlix\Common\Runtime\WorkerContext`,
+`Phlix\Common\Uuid`, `Phlix\Media\Library\MediaItem`, `Workerman\Http\Client`,
+`Workerman\Http\Response`, `Workerman\MySQL\Connection`, `Workerman\Timer`)
+are provided by the test harness so the unit suite runs standalone: the four
+`Workerman\*` names are class stubs in files under `tests/stubs/` that
+`tests/bootstrap.php` requires, and the six `Phlix\*` names are `class_alias`
+bindings defined inline in that bootstrap. Two names you may grep for are
+deliberately **not** in the harness list: `Workerman\Worker` survives only in
+a historical-approach docblock in `src/HttpClient.php` and nothing stubs it,
+and `Phlix\Media\Library\ItemRepository` is the one host class `src/` names
+without a stub — it is covered by the phpstan baseline above, and the tests
+that need it alias a local fake inside `tests/Unit/TraktPluginTest.php`.
+`tests/Unit/TraktManifestTest.php` re-censuses this list on every run.
+`phpunit.xml` sets the default suite to `Unit` and excludes
+`tests/Network/HttpClientNetworkTest.php`, which talks to a third-party
+service.
 
 ## License
 

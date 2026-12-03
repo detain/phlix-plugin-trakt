@@ -16,8 +16,8 @@
             "default": false,
             "required": false,
             "tier": "standard",
-            "label": "Enable Trakt sync",
-            "description": "Turns Trakt scrobbling and sync on or off. Optional; default off."
+            "label": "Enable Trakt",
+            "description": "Master switch for the integration: turns Trakt scrobbling and history sync on or off — every other Trakt setting does nothing while this is off. Optional; default off."
         },
         "username": {
             "type": "string",
@@ -25,7 +25,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Trakt username",
-            "description": "The Trakt account Phlix is linked to; set automatically during authorization. The plugin stays idle until it is present."
+            "description": "The Trakt account Phlix is connected to; set automatically when the Trakt authorization (OAuth) flow completes. The plugin stays idle until it is present."
         },
         "access_token": {
             "type": "string",
@@ -34,7 +34,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Access token",
-            "description": "Obtained automatically when you authorize Phlix with Trakt — you do not enter this by hand. Self-host API credentials (client id/secret/redirect URI) are set host-side on the Phlix server (TRAKT_* environment variables or admin Settings), not in this field; see the README.",
+            "description": "Obtained automatically when the Trakt authorization (OAuth) flow completes — you do not enter this by hand. Self-host API credentials (client id/secret/redirect URI) are set host-side on the Phlix server (TRAKT_* environment variables or admin Settings), not in this field; see the README.",
             "link": "https://app.trakt.tv/settings/apps/api/new",
             "link_text": "Trakt API applications"
         },
@@ -45,7 +45,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Refresh token",
-            "description": "Set automatically during authorization; used to renew the access token. Not entered by hand."
+            "description": "Set automatically when the Trakt authorization (OAuth) flow completes; used to renew the access token. Not entered by hand."
         },
         "expires_at": {
             "type": "integer",
@@ -62,7 +62,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable history sync",
-            "description": "Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on."
+            "description": "Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt; like every Trakt behavior, this is gated by the master switch above. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on."
         },
         "sync_interval_minutes": {
             "type": "integer",
@@ -78,7 +78,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable scrobbling",
-            "description": "Report play/pause/stop to Trakt as you watch. Optional; default on."
+            "description": "Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Optional; default on."
         }
     }
 }
