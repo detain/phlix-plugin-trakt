@@ -67,8 +67,6 @@
         "sync_interval_minutes": {
             "type": "integer",
             "default": 30,
-            "minimum": 1,
-            "maximum": 10080,
             "required": false,
             "tier": "advanced",
             "label": "Sync interval (minutes)",

@@ -50,6 +50,23 @@ final class TraktManifestTest extends TestCase
     /** Tier values the host settings UI renders. */
     private const KNOWN_TIERS = ['standard', 'advanced'];
 
+    /**
+     * Every key the host's closed settings-entry schema admits.
+     *
+     * The bundled manifest.schema.json declares `additionalProperties: false`
+     * on the settings-entry subschema and admits exactly this set (measured in
+     * the S-trakt-14 r1 review against both the vendored phlix-shared schema
+     * and phlix-server's copy). Any other key makes Manifest::validate()
+     * return [additionalProp] errors, and HttpInstaller throws
+     * PluginInstallException on any non-empty error list — the plugin becomes
+     * uninstallable/non-updatable on the host. Bounds documentation therefore
+     * belongs in the `description` string, never in extra JSON keys.
+     */
+    private const ADMITTED_ENTRY_KEYS = [
+        'type', 'required', 'secret', 'default', 'label',
+        'description', 'link', 'link_text', 'tier',
+    ];
+
     public function testMinimumServerVersionIsPinnedWithJustification(): void
     {
         $manifest = $this->manifest();
@@ -142,6 +159,17 @@ final class TraktManifestTest extends TestCase
                 self::KNOWN_TIERS,
                 "Manifest setting {$key} carries an unknown tier — extend this guard deliberately when the vocabulary grows."
             );
+            foreach (array_keys($entry) as $entryKey) {
+                $this->assertContains(
+                    $entryKey,
+                    self::ADMITTED_ENTRY_KEYS,
+                    "Manifest setting {$key} carries '{$entryKey}' — a key the host's closed"
+                    . ' settings-entry schema does not admit (additionalProperties:false).'
+                    . ' The plugin would hard-fail host install validation; document bounds'
+                    . ' and behavior in the description string instead (S-trakt-14 r1 lesson:'
+                    . ' minimum/maximum are NOT schema-admitted).'
+                );
+            }
         }
 
         // link/link_text on the token field are exactly the keys a pre-1.2.1
