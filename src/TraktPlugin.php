@@ -77,6 +77,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const SYNC_INTERVAL_SEC = 1800;
 
     /**
+     * Upper bound for the admin-facing `sync_interval_minutes` setting (7 days).
+     *
+     * The setting reaches us as a raw admin int, and an unbounded value would
+     * arm a Workerman timer for effectively forever (and, at PHP_INT_MAX, would
+     * overflow the `* 60` seconds conversion into a float). Anything above this
+     * ceiling is clamped — loudly — by {@see self::syncIntervalSeconds()}.
+     */
+    private const MAX_SYNC_INTERVAL_MINUTES = 10080;
+
+    /**
      * Shared wire-contract key for the last COMPLETED scheduled pull (unix
      * timestamp, persisted in the host's server_settings by both the host
      * sweep and this plugin).
@@ -147,6 +157,18 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * own cadence ungated — the standalone-install posture it always had.
      */
     private ?SettingsRepository $syncStateStore = null;
+
+    /**
+     * Host container cached by onEnable() so a live settings re-save can
+     * re-arm the periodic timer without a process restart (finding
+     * phlix-trakt-033).
+     *
+     * Set ONLY on the host-lifecycle onEnable() path — never by the lazy
+     * wireServices() self-wire (TRK-1). Null before onEnable(): the host
+     * boot order is configure()-before-onEnable(), so the first configure()
+     * must not (and structurally cannot) attempt a re-arm.
+     */
+    private ?ContainerInterface $armContainer = null;
 
     /**
      * Single-flight gate around the OAuth refresh (step B4).
@@ -232,6 +254,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * BEFORE onEnable(), so this first pass may run cipher-less; see
      * {@see self::onEnable()}).
      *
+     * When the host re-delivers settings to a resident (already-enabled)
+     * plugin and the `sync_interval_minutes` cadence moved, the periodic
+     * timer is cancelled and re-armed here so the new interval takes
+     * effect live, without a restart (finding phlix-trakt-033). Before
+     * onEnable() has run there is no cached container and nothing to
+     * re-arm — the boot pass just stages settings for onEnable().
+     *
      * @param array<string, mixed> $settings Key-value settings from plugins.settings_json
      *
      * @return void
@@ -240,9 +269,42 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function configure(array $settings): void
     {
+        // Capture the pre-hydration arming state — cadence AND the three-field
+        // gate schedulePeriodicSync() checks — so a live re-save below can
+        // detect what actually moved (phlix-trakt-033).
+        $previousMinutes = $this->settings->syncIntervalMinutes;
+        $previousGate = $this->enabled
+            && $this->settings->isConfigured()
+            && $this->settings->syncEnabled;
+
         $this->configuredSettings = $settings;
         $this->hydrateSettings($settings);
         $this->enabled = ($settings['enabled'] ?? false) === true;
+
+        $gate = $this->enabled
+            && $this->settings->isConfigured()
+            && $this->settings->syncEnabled;
+
+        // Local capture so the null-guard survives phpstan's property-
+        // narrowing invalidation across the cancel/schedule calls below.
+        $armContainer = $this->armContainer;
+
+        // Live re-arm: a settings save while the plugin is resident must make
+        // the new state real without waiting for a restart. Guarded on
+        // armContainer (null before onEnable(), so the PG-126 boot-order pass
+        // arms nothing early) and on the cadence or the arming gate actually
+        // moving, so an unrelated field save never churns a live timer.
+        // Cancel-first: a gate-off save tears the old timer down (fixing the
+        // pre-existing "disabled keeps pulling" half that relied on per-tick
+        // self-gating), a gate-on save can bring it back without a restart,
+        // and a cadence change takes effect immediately.
+        if (
+            $armContainer !== null
+            && ($this->settings->syncIntervalMinutes !== $previousMinutes || $gate !== $previousGate)
+        ) {
+            $this->cancelPeriodicSyncTimer();
+            $this->schedulePeriodicSync($armContainer);
+        }
     }
 
     /**
@@ -321,7 +383,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // schedules the tick; the CONNECT work (token refresh + HTTP pull) runs
         // later, inside runScheduledSync(), never here at boot. Arming is
         // host-lifecycle-only: the lazy self-wire in syncHistoryFromTrakt()
-        // uses wireServices() and never reaches this line (TRK-1).
+        // uses wireServices() and never reaches this line (TRK-1) — which is
+        // also why armContainer is cached HERE and nowhere else (phlix-trakt-033).
+        $this->armContainer = $container;
         $this->schedulePeriodicSync($container);
     }
 
@@ -504,7 +568,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * Stop background work on disable.
      *
      * Cancels the periodic-sync Workerman timer (the one resource this plugin
-     * arms) and drops the lazily-built repository collaborators. The
+     * arms) and drops the lazily-built repository collaborators. The cached
+     * arm container is dropped too: re-arming from configure() is only ever
+     * legitimate after a fresh onEnable(), never against a stale disabled
+     * lifecycle (phlix-trakt-033). The
      * constructor-injected services ({@see self::$api}, {@see self::$db},
      * {@see self::$settings}, the token cipher and settings repository)
      * intentionally SURVIVE: they are stateless per call and hold no
@@ -518,6 +585,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public function onDisable(): void
     {
         $this->cancelPeriodicSyncTimer();
+        $this->armContainer = null;
         $this->itemRepository = null;
         $this->watchHistory = null;
     }
@@ -1717,16 +1785,45 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * the hardcoded {@see self::SYNC_INTERVAL_SEC} constant, so changing the
      * setting in the admin UI did nothing. This makes it real.
      *
-     * Guarded against a runaway timer: the value reaches us from admin input,
-     * and a zero or negative (or sub-one-minute) interval is NOT clamped to a
-     * floor — it is substituted with the default {@see self::SYNC_INTERVAL_SEC},
-     * because a resident Workerman worker must never arm a near-zero tick.
+     * Guarded on BOTH ends against runaway admin input:
+     *
+     * - Floor: a zero, negative (or otherwise sub-one-minute) interval is NOT
+     *   clamped to one minute — it is substituted with the default
+     *   {@see self::SYNC_INTERVAL_SEC} and logged, because a resident Workerman
+     *   worker must never arm a near-zero tick.
+     * - Ceiling: anything above {@see self::MAX_SYNC_INTERVAL_MINUTES} is
+     *   clamped there and logged. Without the ceiling an admin-sized int
+     *   arms a timer for effectively forever, and PHP_INT_MAX would overflow
+     *   the `* 60` conversion into a float — a TypeError against this
+     *   int-typed method under strict_types.
+     *
+     * Both arms log on every read (arm path and the per-tick due gate): an
+     * out-of-range setting is meant to be LOUD in the host log until fixed,
+     * and a quiet substitution would hide a persisted bad value forever.
      */
     private function syncIntervalSeconds(): int
     {
         $minutes = $this->settings->syncIntervalMinutes;
 
-        return $minutes >= 1 ? $minutes * 60 : self::SYNC_INTERVAL_SEC;
+        if ($minutes < 1) {
+            $this->logger->warning(
+                'Trakt plugin: sync_interval_minutes=' . $minutes . ' is below 1;'
+                . ' falling back to the default 30-minute interval'
+            );
+
+            return self::SYNC_INTERVAL_SEC;
+        }
+
+        if ($minutes > self::MAX_SYNC_INTERVAL_MINUTES) {
+            $this->logger->warning(
+                'Trakt plugin: sync_interval_minutes=' . $minutes . ' is above the '
+                . self::MAX_SYNC_INTERVAL_MINUTES . '-minute (7 day) ceiling; clamped'
+            );
+
+            return self::MAX_SYNC_INTERVAL_MINUTES * 60;
+        }
+
+        return $minutes * 60;
     }
 
     /**
@@ -1914,9 +2011,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            // syncIntervalSeconds() is pure over the readonly settings, so the
-            // due-gate read above and this arm read yield the same cadence;
-            // the inline call shape is pinned by the source census tests.
+            // syncIntervalSeconds() is deterministic over the readonly
+            // settings (its out-of-range logging never changes the value),
+            // so the due-gate read above and this arm read yield the same
+            // cadence; the inline call shape is pinned by the source census
+            // tests.
             $this->periodicSyncTimerId = \Workerman\Timer::add($this->syncIntervalSeconds(), function (): void {
                 $this->runScheduledSync();
             });

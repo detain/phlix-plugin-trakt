@@ -89,7 +89,7 @@ php bin/phlix plugin:install https://github.com/detain/phlix-plugin-trakt
 | `refresh_token` | string | No | Yes | `advanced` | `null` | Set automatically during authorization; used to renew the access token. Not entered by hand. |
 | `expires_at` | integer | No | Yes | `advanced` | `null` | Unix timestamp when the access token expires. Managed automatically. |
 | `sync_enabled` | boolean | No | No | `advanced` | `true` | Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on. |
-| `sync_interval_minutes` | integer | No | No | `advanced` | `30` | How often the scheduled Trakt→Phlix history pull runs. Optional; default 30. |
+| `sync_interval_minutes` | integer | No | No | `advanced` | `30` | How often the scheduled Trakt→Phlix history pull runs. Bounds: 1–10080 (7 days); below 1 falls back to the default, above the ceiling is clamped — both logged. A change saved while enabled re-arms the timer live. Optional; default 30. |
 | `scrobble_enabled` | boolean | No | No | `advanced` | `true` | Report play/pause/stop to Trakt as you watch. Optional; default on. |
 
 Which toggles gate which behavior (all three rows also require the master
@@ -132,7 +132,10 @@ them would be theater. `retryAfter` stays on the typed exception as an
 informational value for hosts that choose to consume it.
 
 History pulling also has **two independent schedulers**: the plugin's own
-periodic timer (armed from `sync_interval_minutes` on enable) and the
+periodic timer (armed from `sync_interval_minutes` on enable, and
+re-armed live when a settings save moves the cadence or the sync gates —
+no restart; a saved value below 1 falls back to the default and one above
+10080 minutes (7 days) is clamped, both substitutions logged) and the
 host server's scheduled watch-history sweep. They now coordinate through a
 shared completion ledger, the host-persisted `trakt.sync_last_run_at`
 setting: when this plugin enables in a resident process it reads that stamp

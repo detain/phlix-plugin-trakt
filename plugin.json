@@ -67,10 +67,12 @@
         "sync_interval_minutes": {
             "type": "integer",
             "default": 30,
+            "minimum": 1,
+            "maximum": 10080,
             "required": false,
             "tier": "advanced",
             "label": "Sync interval (minutes)",
-            "description": "How often this plugin's own scheduled Trakt→Phlix history pull runs (minutes), and the window the shared `trakt.sync_last_run_at` completion stamp is gated against: an enable, or a tick, that finds a scheduled pull completed more recently than this interval stays quiet while the other scheduler keeps the cadence. The host server may also run its own watch-history sweep on a separate cadence; both coordinate through that stamp. Optional; default 30."
+            "description": "How often this plugin's own scheduled Trakt→Phlix history pull runs (minutes), and the window the shared `trakt.sync_last_run_at` completion stamp is gated against: an enable, or a tick, that finds a scheduled pull completed more recently than this interval stays quiet while the other scheduler keeps the cadence. The host server may also run its own watch-history sweep on a separate cadence; both coordinate through that stamp. Bounds: values below 1 fall back to the default 30 and values above 10080 (7 days) are clamped to it — both substitutions are logged. Saving a change while the plugin is enabled re-arms the timer live, no restart needed. Optional; default 30."
         },
         "scrobble_enabled": {
             "type": "boolean",
