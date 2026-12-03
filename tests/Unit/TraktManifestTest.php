@@ -13,9 +13,12 @@ use PHPUnit\Framework\TestCase;
  * used to advertise phlix_min_server_version 1.2.0 while the plugin requires
  * three host-side pieces that all post-date it:
  *
- *  - per-user OAuth state: every state INSERT in
- *    src/DbTraktOAuthStateStore.php writes the `user_id` column of
- *    `oauth_state_store`, added by phlix-server migration
+ *  - per-user OAuth state: the authorization ceremony this plugin needs
+ *    tokens from runs entirely host-side (the server's
+ *    Phlix\Server\Integrations\Trakt\* state-store copies — the plugin's
+ *    own state-store family was retired by S-trakt-11, finding
+ *    phlix-trakt-029), and every state INSERT there writes the `user_id`
+ *    column of `oauth_state_store`, added by phlix-server migration
  *    110_oauth_state_store_user_id.sql — present in NO released server tag
  *    (the newest tag, v1.2.3, carries migrations up to 076-era only;
  *    re-measured 2026-12-01);
@@ -39,8 +42,11 @@ use PHPUnit\Framework\TestCase;
  *
  * Tripwire discipline: any floor change must move plugin.json, the README
  * "## Requirements" paragraph and this docblock in the same commit — the
- * parity test below reddens otherwise. `version` is deliberately NOT pinned:
- * it moves in the release ritual (S-trakt-19).
+ * parity test below reddens otherwise. From S-trakt-19 on, `version` is
+ * pinned as well: the CHANGELOG head release section must carry the same
+ * version as plugin.json (testChangelogHeadMatchesManifestVersion), so a
+ * bump moves both surfaces in one commit. Cutting the matching git tag
+ * stays an owner-only release ritual; nothing here creates or pushes tags.
  */
 final class TraktManifestTest extends TestCase
 {
@@ -106,6 +112,36 @@ final class TraktManifestTest extends TestCase
             $floor[1],
             'The README Requirements floor and plugin.json.phlix_min_server_version disagree — '
             . 'one of them moved without the other.'
+        );
+    }
+
+    /**
+     * S-trakt-19 release-ritual law: plugin.json.version and the CHANGELOG
+     * head release section are one decision. The first `## [x.y.z]` release
+     * heading in CHANGELOG.md must equal the manifest version, so a bump
+     * that forgets the CHANGELOG (or the reverse) reddens here instead of
+     * shipping a manifest whose history stops one release short. An
+     * `## [Unreleased]` block may sit above the head release section — the
+     * first-version-heading form ignores it.
+     */
+    public function testChangelogHeadMatchesManifestVersion(): void
+    {
+        $changelog = file_get_contents($this->repoPath('CHANGELOG.md'));
+        $this->assertIsString($changelog, 'CHANGELOG.md must be readable from the repo root.');
+
+        $matched = preg_match('/^## \[(\d+\.\d+\.\d+)\]/m', $changelog, $head);
+        $this->assertSame(
+            1,
+            $matched,
+            'CHANGELOG.md carries no "## [x.y.z]" release heading — the head release section is the '
+            . 'pinned partner of plugin.json.version (S-trakt-19 release-ritual law).'
+        );
+        $this->assertSame(
+            $this->manifest()['version'],
+            $head[1],
+            'The CHANGELOG head release version and plugin.json.version disagree — one moved without '
+            . 'the other. Version bumps and their CHANGELOG section land in the same commit; cutting '
+            . 'the matching git tag stays the owner\'s release ritual.'
         );
     }
 

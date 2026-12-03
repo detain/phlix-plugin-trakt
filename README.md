@@ -30,9 +30,12 @@ It subscribes to `phlix.playback.started`, `phlix.playback.paused`,
 Requires a Phlix server at version 1.2.4 or newer. The floor is set by the
 newest of three host-side pieces this plugin depends on:
 
-- **Per-user OAuth state** — every OAuth state INSERT in
-  `src/DbTraktOAuthStateStore.php` writes the `user_id` column of
-  `oauth_state_store`, added by server migration
+- **Per-user OAuth state** — this plugin is only usable once its host has
+  completed the Trakt authorization ceremony, and that ceremony runs
+  entirely host-side (the server's `Phlix\Server\Integrations\Trakt\*`
+  state-store copies; the plugin's own state-store family was retired in
+  S-trakt-11, finding phlix-trakt-029). Every state INSERT there writes the
+  `user_id` column of `oauth_state_store`, added by server migration
   `110_oauth_state_store_user_id.sql`. As measured 2026-12-01 that
   migration is in **no released server tag**, so the floor sits beyond the
   last release (1.2.3) at the first server version that can carry it.
@@ -54,6 +57,29 @@ server releases currently report `1.2.3`, installs from this repository's
 master are refused on every tagged host until a >= 1.2.4 server is
 released — that is the honest state of this dependency set, not a bug in
 the version check.
+
+### PHP extensions
+
+Beyond the server version, the plugin needs three PHP extensions loaded in
+the interpreter that runs the host server. All three are hard `require`
+entries in this package's `composer.json`, so a `composer install` on a
+PHP build without them fails before the plugin is ever enabled:
+
+- **ext-curl** — the blocking HTTP fallback in `src/HttpClient.php`, used
+  for every request made outside a coroutine context (inside one, the
+  async path rides the host's Workerman HTTP client). Its response reader
+  enforces the response-body ceiling while streaming.
+- **ext-mbstring** — UTF-8-safe bounding of remote-sourced error text
+  (`src/RemoteText.php`) before it is echoed into exception messages and
+  log lines.
+- **ext-sodium** — libsodium's authenticated `crypto_secretbox`
+  (XSalsa20-Poly1305) backs `src/SodiumTokenCipher.php`, which encrypts
+  OAuth tokens at rest with the host-provided `token_encryption_key`.
+
+On the reference deployment (`apt`-based PHP), they install as
+`php-curl`, `php-mbstring` and `php-sodium` (packages vary by distro —
+ext-sodium ships with PHP on many builds, and mbstring/curl commonly do
+too; verify with `php -m | grep -Ei 'curl|mbstring|sodium'`).
 
 ## Install
 
