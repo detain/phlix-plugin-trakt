@@ -38,8 +38,12 @@ paths:
   it) and never an iteration tally (PG-125: a yield longer than the nominal
   1 ms made the reported timeout lie). The await budget is the constructor
   `$timeout` (default 15 s) — the same value the cURL transport receives as
-  `CURLOPT_TIMEOUT`; pinned by the S-trakt-05b reflection test that reads
-  the constructor parameter. Open owner row: the host "never spin" law vs
+  `CURLOPT_TIMEOUT`. The S-trakt-05b reflection test
+  (`testDefaultAwaitBudgetBoundsTheOwnerWorstCaseExchange`) reads that
+  constructor default only as an addend of a worst-case bound: the budget it
+  actually pins is `TraktPlugin::REFRESH_AWAIT_TIMEOUT_MS` (the bounded
+  refresh await recorded below), never the 15 s transport default as a value.
+  Open owner row: the host "never spin" law vs
   this cooperative-stepping waiter — one of the two laws needs an owner
   amendment before either is "fixed" (as shipped the step is only reachable
   inside a coroutine, where the Swoole runtime hook turns `usleep` into a
@@ -111,6 +115,29 @@ paths:
   (scrobble pushes) uses the house `Timer::add($seconds, $cb, [], false)`
   one-shot idiom with tracked, cancellable timer ids (B5); persistent 0 ms
   arms were a retired defect.
+- The token-refresh await is bounded on the AWAITER side too (S-trakt-05b):
+  `TraktPlugin::REFRESH_AWAIT_TIMEOUT_MS` (30 s, src/TraktPlugin.php:106-124)
+  caps how long a second caller may wait on another coroutine's in-flight
+  single-flight refresh — `awaitInFlightRefresh()`'s channel `pop()` carries
+  the budget, so a wedged owner can never park awaiters and freeze the
+  worker. A close-wake and a timeout both answer the pop with `false`; the
+  channel errCode (`CHANNEL_POP_TIMEOUT`) is the discriminator and changes
+  only the log line — after a timeout the caller's double-check sees the
+  gate still held and defers through the existing `false` arm, identical to
+  a synchronous re-entry (never a second exchange). The budget must never
+  preempt a HEALTHY owner: that exchange is bounded by
+  `CONNECT_TIMEOUT_SECONDS` plus the transport transfer default plus local
+  lock/adopt/persist work, so
+  `testDefaultAwaitBudgetBoundsTheOwnerWorstCaseExchange`
+  (tests/Unit/TraktScrobbleTimerOneShotTest.php:599) pins
+  `(connect + transfer) * 1000 <= budget < 120 * 1000` — reading the
+  transport default from the CONSTRUCTOR PARAMETER, because a promoted
+  readonly property answers `ReflectionProperty::getDefaultValue()` with
+  NULL on PHP 8.3 — while
+  `testAwaitTimesOutWhenOwnerHoldsGatePastBudget` (:462) convicts the defer
+  arm (budget seam-shortened via the ctor's `$refreshAwaitBudgetMs`,
+  validated positive; one exchange, deferred `false`, warning logged with
+  integer context only — credential-free per the redacted-projection law).
 - Rating payloads carry exactly one media type: `addRating()` puts `movie`
   **or** `episode` in the `ratings` item (single-type `buildMediaIds()`
   shape merged in), and `removeRating()` posts `movies` **or** `episodes`
