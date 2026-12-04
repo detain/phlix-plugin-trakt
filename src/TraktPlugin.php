@@ -104,6 +104,36 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const REFRESH_COOLDOWN_MS = 60000;
 
     /**
+     * Maximum time (milliseconds) a coroutine may wait on another caller's
+     * in-flight token refresh before deferring (S-trakt-05b).
+     *
+     * The await primitive — a signalling channel closed by endRefresh() — was
+     * UNBOUNDED: a refresh owner wedged between beginRefresh() and its
+     * finally (process killed, loop stalled, a transport hang that outran the
+     * socket deadlines) parked every concurrent awaiter forever, freezing the
+     * worker's event loop for all later calls. A bounded wait turns that
+     * wedge into the existing defer arm: when the budget elapses the awaiter
+     * returns anyway, its double-check sees the gate still held, and the
+     * caller reports false exactly like a synchronous re-entry.
+     *
+     * The budget must never preempt a HEALTHY owner: that exchange is bounded
+     * by HttpClient's connect ceiling (CONNECT_TIMEOUT_SECONDS) plus its
+     * transfer default, plus local lock/adopt/persist work. 30s covers the
+     * worst legitimate case with margin while still bounding the freeze.
+     */
+    private const REFRESH_AWAIT_TIMEOUT_MS = 30000;
+
+    /**
+     * Swoole's SWOOLE_CHANNEL_TIMEOUT sentinel: {@see \Swoole\Coroutine\Channel}
+     * reports it via its public `errCode` when a timed pop() returns false
+     * because the budget elapsed (a close-wake leaves SWOOLE_CHANNEL_CLOSED).
+     * Pinned literally so static analysis stays valid on hosts without the
+     * extension — awaitInFlightRefresh() only reads it after the inCoroutine()
+     * guard, where swoole is by definition loaded.
+     */
+    private const CHANNEL_POP_TIMEOUT = -1;
+
+    /**
      * Upper bound for the admin-facing `sync_interval_minutes` setting (7 days).
      *
      * The setting reaches us as a raw admin int, and an unbounded value would
@@ -281,6 +311,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private ?string $processLockPath = null;
 
     /**
+     * Await budget (milliseconds) for the single-flight coroutine wait —
+     * resolved by the constructor from {@see self::REFRESH_AWAIT_TIMEOUT_MS}
+     * unless the test/operator seam overrides it (S-trakt-05b).
+     */
+    private int $refreshAwaitBudgetMs;
+
+    /**
      * Open handle holding the cross-process token-exchange lock for the
      * duration of an owner section; null when this instance holds nothing.
      *
@@ -352,6 +389,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @param string|null $processLockPath Explicit cross-process exchange lock file
      *                                     (test/operator seam; null resolves env tier
      *                                     then the identity default — phlix-trakt-004)
+     * @param int|null $refreshAwaitBudgetMs Await budget override in milliseconds for
+     *                                     the single-flight coroutine wait (test seam;
+     *                                     null uses {@see self::REFRESH_AWAIT_TIMEOUT_MS}
+     *                                     — S-trakt-05b)
      */
     public function __construct(
         ?TraktSettings $settings = null,
@@ -360,13 +401,21 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         ?TraktSettingsRepository $settingsRepository = null,
         ?TokenCipher $tokenCipher = null,
         ?string $processLockPath = null,
+        ?int $refreshAwaitBudgetMs = null,
     ) {
+        if ($refreshAwaitBudgetMs !== null && $refreshAwaitBudgetMs < 1) {
+            throw new \InvalidArgumentException(
+                'Trakt plugin: refresh await budget must be a positive number of milliseconds'
+            );
+        }
+
         $this->settings = $settings ?? new TraktSettings();
         $this->logger = $logger ?? new NullLogger();
         $this->api = $api;
         $this->settingsRepository = $settingsRepository;
         $this->tokenCipher = $tokenCipher;
         $this->processLockPath = $processLockPath;
+        $this->refreshAwaitBudgetMs = $refreshAwaitBudgetMs ?? self::REFRESH_AWAIT_TIMEOUT_MS;
         // TRK-4: constructor settings are the stored state ("loaded from DB").
         $this->storedLinked = self::carriesToken($this->settings->accessToken, $this->settings->refreshToken);
     }
@@ -1459,11 +1508,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 return true;
             }
 
-            // Still expired. If a refresh is STILL in flight here, we were
-            // re-entered synchronously (no coroutine to yield to) while the
-            // owner is mid-exchange — do NOT start a nested refresh (that would
-            // be the very double-refresh this gate exists to prevent). Report
-            // failure; the owner will rotate the token momentarily.
+            // Still expired. If a refresh is STILL in flight here, either we
+            // were re-entered synchronously (no coroutine to yield to) or the
+            // await budget elapsed while the owner is mid-exchange (bounded
+            // wait, S-trakt-05b) — in both cases do NOT start a nested refresh
+            // (that would be the very double-refresh this gate exists to
+            // prevent). Report failure; the owner will rotate the token or
+            // its own failure path will arm the cooldown.
             if ($this->refreshInProgress) {
                 return false;
             }
@@ -1657,6 +1708,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * dropped the channel) there is nothing to await and we return immediately;
      * the caller's double-check then observes the rotated token.
      *
+     * S-trakt-05b: the pop carries the REFRESH_AWAIT_TIMEOUT_MS budget so a
+     * wedged owner can never park awaiters forever. A close-wake and a
+     * timeout are indistinguishable in the pop result (both are `false`), so
+     * the channel's error code ({@see self::CHANNEL_POP_TIMEOUT}) is the
+     * discriminator — and it changes nothing but the log line: after a
+     * timeout the caller's double-check sees the gate still held and takes
+     * the existing "still in flight -> defer" arm, identical to a synchronous
+     * re-entry.
+     *
      * @return void
      */
     private function awaitInFlightRefresh(): void
@@ -1666,9 +1726,26 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        // Blocks (yields) until the owner closes the channel; the pop result is
-        // intentionally ignored — closing is the wake signal.
-        $lock->pop();
+        $budgetMs = $this->refreshAwaitBudgetMs;
+        $startedAt = $this->monotonicNowMs();
+
+        // Yields until the owner closes the channel, the budget elapses, or
+        // the process scheduler wakes us — the pop result is intentionally
+        // ignored; closing is the wake signal either way.
+        $lock->pop($budgetMs / 1000.0);
+
+        $elapsedMs = $this->monotonicNowMs() - $startedAt;
+        if ($lock->errCode === self::CHANNEL_POP_TIMEOUT) {
+            // The extension reports SWOOLE_CHANNEL_TIMEOUT when the budget
+            // elapsed (a close-wake instead leaves SWOOLE_CHANNEL_CLOSED), so
+            // the two wakes stay distinguishable without clock arithmetic.
+            // Context carries integers only: no credential material (custody
+            // arc, redacted-projection law).
+            $this->logger->warning('Trakt plugin: in-flight token refresh await exceeded its budget; caller defers', [
+                'budget_ms' => $budgetMs,
+                'elapsed_ms' => $elapsedMs,
+            ]);
+        }
     }
 
     /**
@@ -1856,8 +1933,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
             if ($this->refreshInProgress) {
                 // Re-entered synchronously while the owner is mid-exchange
-                // (no coroutine to yield to). Starting a second exchange here
-                // is the very double-POST this gate exists to prevent.
+                // (no coroutine to yield to), or the bounded await elapsed
+                // (S-trakt-05b). Starting a second exchange here is the very
+                // double-POST this gate exists to prevent.
                 return false;
             }
 

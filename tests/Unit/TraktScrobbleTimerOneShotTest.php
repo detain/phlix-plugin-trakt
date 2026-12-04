@@ -447,6 +447,210 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
     }
 
     /**
+     * S-trakt-05b: THE BOUNDED AWAIT. A refresh owner that holds the gate
+     * past the awaiter's budget must not park the awaiter forever — the pop
+     * carries REFRESH_AWAIT_TIMEOUT_MS (seam-shortened here), and on expiry
+     * the awaiter's double-check sees the gate still held and defers through
+     * the EXISTING false arm: no second exchange, no wedge, one warning.
+     *
+     * Mutation-verified intent: restoring the unbounded `pop()` (the shipped
+     * defect) hangs this test past its outer bound — the awaiter never
+     * regains control until the owner's 150ms hold ends and, with the pre-fix
+     * shape, B would then observe the rotation and return true; the deferred
+     * false and the budget warning are what pin the new law.
+     */
+    public function testAwaitTimesOutWhenOwnerHoldsGatePastBudget(): void
+    {
+        if (!\extension_loaded('swoole')) {
+            $this->markTestSkipped('ext-swoole not available; coroutine await cannot run');
+        }
+
+        Timer::reset();
+
+        $api = new GateHoldingRefreshApi();
+        $logger = new CapturingLogger();
+        $settings = new TraktSettings(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            expiresAt: time() - 3600,
+            username: 'testuser',
+        );
+
+        $plugin = new TraktPlugin(
+            $settings,
+            $logger,
+            $api,
+            new RecordingSettingsRepository(),
+            refreshAwaitBudgetMs: 20,
+        );
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        // The logger must ride the container: wireServices() swaps a
+        // NullLogger-descendant for LoggerInterface::class when present,
+        // so a container without it would silently discard the capture
+        // (house pattern, cf. TraktPluginTest overlay wiring).
+        $plugin->onEnable(new StubContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+        ]));
+
+        /** @var array<string, bool> $results */
+        $results = [];
+
+        $start = hrtime(true);
+
+        \Swoole\Coroutine\run(static function () use ($plugin, &$results): void {
+            \Swoole\Coroutine\go(static function () use ($plugin, &$results): void {
+                $results['owner'] = $plugin->ensureFreshToken();
+            });
+            \Swoole\Coroutine\go(static function () use ($plugin, &$results): void {
+                $results['awaiter'] = $plugin->ensureFreshToken();
+            });
+        });
+
+        $elapsedMs = intdiv((int) (hrtime(true) - $start), 1000000);
+
+        $this->assertTrue($results['owner'] ?? false, 'the owner completes its exchange');
+        $this->assertFalse(
+            $results['awaiter'] ?? true,
+            'the awaiter defers when its await budget expires while the owner is still mid-exchange',
+        );
+        $this->assertSame(1, $api->refreshCalls, 'the bounded await never escalates into a second exchange');
+        $this->assertLessThan(2000, $elapsedMs, 'the ceremony stays bounded — no parked worker');
+
+        $timedOut = array_values(array_filter(
+            $logger->warnings,
+            static fn(string $message): bool => str_contains($message, 'await exceeded its budget'),
+        ));
+        $this->assertNotEmpty($timedOut, 'the timeout arm is observable: timing is the wake-vs-timeout discriminator');
+    }
+
+    /**
+     * S-trakt-05b REGRESSION: the close-wake path still works with the
+     * production default budget — a healthy owner (20ms yield) is woken by
+     * the channel close, the awaiter observes the rotation via double-checked
+     * locking and returns true WITHOUT a timeout warning. Guards against a
+     * budget so small it preempts legitimate exchanges, and against the
+     * warning firing on every wake.
+     */
+    public function testAwaitWakesOnCloseWithoutTimeoutWarningAtDefaultBudget(): void
+    {
+        if (!\extension_loaded('swoole')) {
+            $this->markTestSkipped('ext-swoole not available; coroutine await cannot run');
+        }
+
+        Timer::reset();
+
+        $api = new YieldingRefreshApi();
+        $api->refreshResult = [
+            'access_token' => 'coro-access',
+            'refresh_token' => 'coro-refresh',
+            'expires_in' => 7200,
+        ];
+
+        $logger = new CapturingLogger();
+        $settings = new TraktSettings(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            expiresAt: time() - 3600,
+            username: 'testuser',
+        );
+
+        // No seam: production REFRESH_AWAIT_TIMEOUT_MS (30s) must never
+        // preempt this 20ms owner.
+        $plugin = new TraktPlugin($settings, $logger, $api, new RecordingSettingsRepository());
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->onEnable(new StubContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+        ]));
+
+        /** @var array<string, bool> $results */
+        $results = [];
+
+        \Swoole\Coroutine\run(static function () use ($plugin, &$results): void {
+            \Swoole\Coroutine\go(static function () use ($plugin, &$results): void {
+                $results['a'] = $plugin->ensureFreshToken();
+            });
+            \Swoole\Coroutine\go(static function () use ($plugin, &$results): void {
+                $results['b'] = $plugin->ensureFreshToken();
+            });
+        });
+
+        $this->assertTrue($results['a'] ?? false, 'coroutine A (owner) rotates its token');
+        $this->assertTrue($results['b'] ?? false, 'coroutine B wakes on close and reuses the rotated token');
+        $this->assertSame(1, $api->refreshCalls, 'exactly one exchange across both coroutines');
+
+        foreach ($logger->warnings as $message) {
+            $this->assertStringNotContainsString(
+                'await exceeded its budget',
+                $message,
+                'a close-wake must never be logged as a timeout',
+            );
+        }
+    }
+
+    /**
+     * S-trakt-05b: the DEFAULT budget must cover the owner's worst legitimate
+     * exchange — HttpClient's connect ceiling plus its transfer default — so
+     * a healthy refresh is woken by the close, never preempted by the budget.
+     */
+    public function testDefaultAwaitBudgetBoundsTheOwnerWorstCaseExchange(): void
+    {
+        $budgetMs = (int) (new \ReflectionClass(TraktPlugin::class))->getConstant('REFRESH_AWAIT_TIMEOUT_MS');
+        $connectSeconds = (int) (new \ReflectionClass(\Phlix\Plugins\Scrobbler\Trakt\HttpClient::class))->getConstant('CONNECT_TIMEOUT_SECONDS');
+        $transferSeconds = (int) (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Trakt\HttpClient::class, 'timeout'))->getDefaultValue();
+
+        $this->assertGreaterThanOrEqual(
+            ($connectSeconds + $transferSeconds) * 1000,
+            $budgetMs,
+            'the await budget must be at least the full transport ceiling (connect + transfer)',
+        );
+        $this->assertLessThan(
+            120 * 1000,
+            $budgetMs,
+            'the await budget must stay short enough to bound a worker freeze',
+        );
+    }
+
+    /**
+     * S-trakt-05b: the non-coroutine degrade arm still holds — with a live
+     * channel armed, calling the await outside a coroutine must return
+     * immediately without touching pop (the inCoroutine guard precedes the
+     * bounded wait; under PHPUnit/CLI a Channel pop would be a blocking-API
+     * misuse).
+     */
+    public function testAwaitDegradesOutsideCoroutineEvenWithLiveChannel(): void
+    {
+        if (!\extension_loaded('swoole')) {
+            $this->markTestSkipped('ext-swoole not available; Channel class absent');
+        }
+
+        Timer::reset();
+
+        $plugin = $this->expiredPlugin(new FakeTraktApi());
+
+        $lock = new \ReflectionProperty(TraktPlugin::class, 'refreshLock');
+        $lock->setAccessible(true);
+        $lock->setValue($plugin, new \Swoole\Coroutine\Channel(1));
+
+        $inFlight = new \ReflectionProperty(TraktPlugin::class, 'refreshInProgress');
+        $inFlight->setAccessible(true);
+        $inFlight->setValue($plugin, true);
+
+        $await = new \ReflectionMethod(TraktPlugin::class, 'awaitInFlightRefresh');
+        $await->setAccessible(true);
+
+        $start = hrtime(true);
+        $await->invoke($plugin);
+        $elapsedMs = intdiv((int) (hrtime(true) - $start), 1000000);
+
+        $this->assertLessThan(100, $elapsedMs, 'the guard must return instantly outside a coroutine');
+        $this->assertNotNull($lock->getValue($plugin), 'the guard must not consume the armed channel');
+    }
+
+    /**
      * An enabled, wired plugin whose token is EXPIRED and whose settings have
      * a recorder as persist sink (performTokenRefresh needs one to run the
      * exchange at all). Same shape as TraktPluginTest's guard-test wiring.
@@ -466,5 +670,41 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $plugin->onEnable($this->stubContainer());
 
         return $plugin;
+    }
+}
+
+/**
+ * S-trakt-05b: fake whose refreshAccessToken() HOLDS the single-flight gate
+ * for a configurable coroutine sleep (default 150ms) — long enough that a
+ * sibling awaiter on a tiny budget MUST hit its pop timeout while the owner
+ * is still mid-exchange. Cooperative yields only, mirroring YieldingRefreshApi.
+ */
+final class GateHoldingRefreshApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
+{
+    public int $refreshCalls = 0;
+
+    public float $holdSeconds = 0.15;
+
+    /** @var array<string, mixed> */
+    public array $refreshResult = [
+        'access_token' => 'late-rotate-access',
+        'refresh_token' => 'late-rotate-refresh',
+        'expires_in' => 7200,
+    ];
+
+    public function __construct()
+    {
+        parent::__construct(new NullHttpClient(), 'client-id', 'client-secret', new NullLogger());
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->refreshCalls++;
+
+        if (\class_exists(\Swoole\Coroutine::class) && \Swoole\Coroutine::getCid() > 0) {
+            \Swoole\Coroutine::sleep($this->holdSeconds);
+        }
+
+        return $this->refreshResult;
     }
 }
