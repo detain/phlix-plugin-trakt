@@ -75,6 +75,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * push path ({@see self::syncToTrakt()}), the scheduled pull tick
      * ({@see self::runScheduledSync()}) and the on-demand pull entry point
      * ({@see self::syncHistoryFromTrakt()}) so the three cannot drift.
+     *
+     * DISCLOSED LIMITATION (finding phlix-trakt-010): this is the only sync
+     * profile, and the server connects exactly one Trakt account for the
+     * whole installation. Every user's playback events scrobble under that
+     * account and every Trakt pull writes here; per-user linkage is not
+     * implemented. README.md "History and multi-user limitations" states
+     * the user-visible consequences.
      */
     public const DEFAULT_PROFILE_ID = 'default';
 
@@ -755,7 +762,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *     collaborator lookup.
      * @param string $profileId Profile to reconcile history into. Defaults to the
      *     single-profile {@see self::DEFAULT_PROFILE_ID}, consistent with the push
-     *     path; multi-profile is a future extension.
+     *     path; multi-profile is a future extension (finding phlix-trakt-010):
+     *     until per-user Trakt linkage lands, every pulled write targets this
+     *     one profile, as disclosed in README.md.
      *
      * @return int Number of local history entries written (0 when not
      *     configured/enabled, two-way sync is disabled, or the credential
@@ -804,6 +813,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Handle playback start — submit scrobble start to Trakt.
+     *
+     * The scrobble goes to the installation's single connected Trakt
+     * account: $event->userId is not consulted for account selection, so
+     * every user's playback reports under that one account (finding
+     * phlix-trakt-010, disclosed in README.md "History and multi-user
+     * limitations"). The stop/pause/resume handlers behave identically.
      *
      * @param PlaybackStarted $event The playback started event
      *
@@ -2646,6 +2661,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         try {
             // Use the default profile for now (per-profile sync is future work).
+            // Finding phlix-trakt-010: every user's scheduled pulls write into
+            // this one profile because the installation connects a single
+            // Trakt account; README.md discloses the consequence.
             $this->pullHistoryWithAuthRecovery(self::DEFAULT_PROFILE_ID);
             $this->recordScheduledPullCompletion();
         } catch (\Throwable $e) {

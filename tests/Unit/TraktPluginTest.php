@@ -1966,6 +1966,130 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
+     * Repo-root file reader shared by the S-trakt-07 disclosure pins (same
+     * path basis as TraktManifestTest's repoPath helper).
+     *
+     * @return array<string, mixed>
+     */
+    private function readPluginManifest(): array
+    {
+        $raw = file_get_contents(dirname(__DIR__, 2) . '/plugin.json');
+        $this->assertIsString($raw, 'plugin.json must be readable');
+        $decoded = json_decode($raw, true);
+        $this->assertIsArray($decoded, 'plugin.json must parse');
+        return $decoded;
+    }
+
+    private function readReadme(): string
+    {
+        $raw = file_get_contents(dirname(__DIR__, 2) . '/README.md');
+        $this->assertIsString($raw, 'README.md must be readable');
+        return $raw;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function manifestSetting(string $key): array
+    {
+        $settings = $this->readPluginManifest()['settings'];
+        $this->assertIsArray($settings, 'manifest settings must be a map');
+        $this->assertArrayHasKey($key, $settings, "manifest has no setting {$key}");
+        $entry = $settings[$key];
+        $this->assertIsArray($entry);
+        return $entry;
+    }
+
+    /**
+     * phlix-trakt-009 (S-trakt-07): the sync_enabled copy discloses that a
+     * pulled Trakt completion is stamped at import time rather than at the
+     * item's Trakt watched-at instant, and the README settings row mirrors
+     * that description byte-for-byte. The disclosure stays load-bearing
+     * until the host watch-history write seam gains a timestamp parameter.
+     */
+    public function testSyncHistoryCopyDisclosesImportTimeChronology(): void
+    {
+        $description = $this->manifestSetting('sync_enabled')['description'];
+        $this->assertIsString($description);
+
+        $this->assertStringContainsString('marked watched at the time the import runs', $description);
+        $this->assertStringContainsString('phlix-trakt-009', $description);
+        $this->assertStringContainsString('reorder Recently Watched', $description);
+
+        $row = null;
+        foreach (explode("\n", $this->readReadme()) as $line) {
+            if (str_starts_with($line, '| `sync_enabled` |')) {
+                $row = $line;
+            }
+        }
+        $this->assertNotNull($row, 'README must carry a sync_enabled settings row');
+        $cells = explode('|', $row);
+        $this->assertSame($description, trim($cells[7]));
+    }
+
+    /**
+     * phlix-trakt-010 (S-trakt-07): both settings descriptions name the
+     * single connected Trakt account, and the README states the limitation
+     * section covering both history findings. User-visible consequence of
+     * the scrobble half: events from every user report under one account.
+     */
+    public function testPlaybackCopyDisclosesSingleAccountConflation(): void
+    {
+        $scrobble = $this->manifestSetting('scrobble_enabled')['description'];
+        $sync = $this->manifestSetting('sync_enabled')['description'];
+        $this->assertIsString($scrobble);
+        $this->assertIsString($sync);
+
+        $this->assertStringContainsString('one connected Trakt account', $scrobble);
+        $this->assertStringContainsString('phlix-trakt-010', $scrobble);
+        $this->assertStringContainsString('phlix-trakt-010', $sync);
+
+        $readme = $this->readReadme();
+        $this->assertMatchesRegularExpression(
+            '/## History and multi-user limitations.*?phlix-trakt-009.*?phlix-trakt-010/s',
+            $readme,
+            'the limitations section must exist and name both history findings'
+        );
+    }
+
+    /**
+     * Characterization pin (phlix-trakt-010, S-trakt-07): today the scrobble
+     * path is account-blind — a playback event with any userId scrobbles
+     * under the installation's one connected Trakt account because per-user
+     * linkage does not exist. When per-user linkage lands (S-trakt-07b, host
+     * link-to-user model), this test must be replaced by an ownership-filter
+     * assertion matching the card's acceptance ("user B's event does not
+     * scrobble under user A's link").
+     */
+    public function testPlaybackEventUserIdDoesNotGateScrobbleUnderSingleAccount(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $this->freshSettings(),
+        );
+
+        $plugin->onPlaybackStarted(new PlaybackStarted(
+            sessionId: 'sess-2',
+            userId: 'user-2',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-2',
+            positionTicks: 0,
+        ));
+
+        $this->assertSame(
+            1,
+            $api->scrobbleStartCalls,
+            'an event from a different userId still scrobbles under the one '
+            . 'connected account — the disclosed conflation, not yet filtered'
+        );
+        $this->assertSame([], $repo->saved, 'no credential work, nothing persisted');
+    }
+
+    /**
      * PG-128 end-to-end: the operator config read at the composition root
      * (initApi) is THE source for the OAuth redirect URI — the API client it
      * builds must carry the configured value verbatim, not a value re-read

@@ -61,7 +61,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable history sync",
-            "description": "Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt; like every Trakt behavior, this is gated by the master switch above. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Optional; default on."
+            "description": "Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt; like every Trakt behavior, this is gated by the master switch above. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Pulled Trakt items are marked watched at the time the import runs, not at their Trakt watched-at moment, because the host watch-history write seam takes no timestamp parameter (finding phlix-trakt-009); a bulk import can therefore reorder Recently Watched and Continue Watching. The server connects one Trakt account shared by every Phlix user (finding phlix-trakt-010). Optional; default on."
         },
         "sync_interval_minutes": {
             "type": "integer",
@@ -77,7 +77,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable scrobbling",
-            "description": "Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Optional; default on."
+            "description": "Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Phlix playback events are not mapped per user: every user's scrobbles are reported under the one connected Trakt account (finding phlix-trakt-010). Optional; default on."
         }
     }
 }

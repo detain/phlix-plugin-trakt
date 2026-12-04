@@ -252,6 +252,15 @@ class TraktHistorySync
      * only. (A true "last-write-wins by watchedAt" merge is NOT implemented;
      * shipping one would be a behavior change, not a correction of prose.)
      *
+     * Chronology disclosure (finding phlix-trakt-009): the host watch-history
+     * write seam {@see WatchHistory::updateProgress()} accepts no event
+     * timestamp, so a completion written by this pull is recorded as watched
+     * at the moment the import runs, not at its Trakt `watched_at` instant.
+     * A bulk import can therefore reorder Recently Watched / Continue
+     * Watching listings. README.md "History and multi-user limitations"
+     * states this to operators; restoring per-event chronology needs the
+     * host seam to gain a timestamp parameter.
+     *
      * @param string $profileId Profile ID to sync history for
      *
      * @return int Number of entries written (0 on transient fetch failure)
@@ -421,6 +430,10 @@ class TraktHistorySync
                 continue;
             }
 
+            // phlix-trakt-009: updateProgress() has no timestamp parameter,
+            // so the completed row is stamped with the write instant and
+            // $watchedAt above stays log context only — the chronology
+            // limitation disclosed in README.md.
             $this->watchHistory->updateProgress(
                 $profileId,
                 $mediaItemId,
