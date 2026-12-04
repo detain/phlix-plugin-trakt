@@ -12,11 +12,15 @@ declare(strict_types=1);
 namespace Phlix\Plugins\Scrobbler\Trakt;
 
 /**
- * Per-user settings for the Trakt scrobbler plugin.
+ * Installation-level settings for the Trakt scrobbler plugin.
  *
- * Stores OAuth tokens, sync preferences, and user identity.
- * Settings are serialized to JSON and stored in the plugins.settings_json
- * column, loaded via Plugin::configure() on enable.
+ * Stores OAuth tokens, sync preferences, and user identity for the ONE
+ * connected Trakt account. These settings are per plugin installation, not
+ * per Phlix user (finding phlix-trakt-010): the optional `linked_user_id`
+ * owner binding narrows which Phlix user's playback may scrobble through
+ * the link, but it does not make the connection per-user. Settings are
+ * serialized to JSON and stored in the plugins.settings_json column,
+ * loaded via Plugin::configure() on enable.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
@@ -47,6 +51,11 @@ final class TraktSettings
      * @param int $syncIntervalMinutes How often to run Trakt→Phlix sync (in minutes)
      * @param bool $scrobbleEnabled Whether scrobbling on playback events is enabled
      * @param string $username Trakt username for attribution
+     * @param string|null $linkedUserId Phlix user id the link is bound to, or null
+     *        for the unbound single-account mode (finding phlix-trakt-010): when
+     *        set, playback events from any other Phlix user are ignored by the
+     *        scrobble handlers; when null, every user's playback reports under
+     *        the one connected account (the disclosed limitation).
      */
     public function __construct(
         public readonly ?string $accessToken = null,
@@ -56,6 +65,7 @@ final class TraktSettings
         public readonly int $syncIntervalMinutes = 30,
         public readonly bool $scrobbleEnabled = true,
         public readonly string $username = '',
+        public readonly ?string $linkedUserId = null,
     ) {
     }
 
@@ -96,6 +106,11 @@ final class TraktSettings
             syncIntervalMinutes: is_int($data['sync_interval_minutes'] ?? null) ? $data['sync_interval_minutes'] : 30,
             scrobbleEnabled: is_bool($data['scrobble_enabled'] ?? null) ? $data['scrobble_enabled'] : true,
             username: is_string($data['username'] ?? null) ? $data['username'] : '',
+            // '' and non-strings coerce to null (unbound): the binding is only
+            // ever an explicitly declared user id.
+            linkedUserId: is_string($data['linked_user_id'] ?? null) && $data['linked_user_id'] !== ''
+                ? $data['linked_user_id']
+                : null,
         );
     }
 
@@ -128,6 +143,7 @@ final class TraktSettings
             'sync_interval_minutes' => $this->syncIntervalMinutes,
             'scrobble_enabled' => $this->scrobbleEnabled,
             'username' => $this->username,
+            'linked_user_id' => $this->linkedUserId,
         ];
     }
 
@@ -210,6 +226,8 @@ final class TraktSettings
             'sync_enabled' => $this->syncEnabled,
             'sync_interval_minutes' => $this->syncIntervalMinutes,
             'scrobble_enabled' => $this->scrobbleEnabled,
+            // Non-secret: which Phlix user the link is bound to (null = unbound).
+            'linked_user_id' => $this->linkedUserId,
             // Status only — never the raw tokens.
             'has_tokens' => $this->hasTokens(),
             'token_expires_at' => $this->expiresAt,
@@ -283,13 +301,14 @@ final class TraktSettings
      * copies whose "keep the rest" list silently rots the day an eighth
      * field is added (a dropped line resets one preference to its default
      * on the next save). One spread of the current values is the only
-     * correct copy, and it can never forget a new field.
+     * correct copy, and it can never forget a new field — the linked user
+     * id joined the spread the day it was added for exactly that reason.
      *
      * @param array{accessToken?: string|null, refreshToken?: string|null,
      *              expiresAt?: int|null, syncEnabled?: bool,
      *              syncIntervalMinutes?: int, scrobbleEnabled?: bool,
-     *              username?: string} $overrides Constructor-parameter name
-     *              => new value
+     *              username?: string, linkedUserId?: string|null} $overrides
+     *              Constructor-parameter name => new value
      */
     private function copyWith(array $overrides): self
     {
@@ -301,6 +320,7 @@ final class TraktSettings
             'syncIntervalMinutes' => $this->syncIntervalMinutes,
             'scrobbleEnabled' => $this->scrobbleEnabled,
             'username' => $this->username,
+            'linkedUserId' => $this->linkedUserId,
         ];
 
         // String-keyed spread == named arguments: every field arrives by

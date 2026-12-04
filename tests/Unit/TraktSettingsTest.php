@@ -44,6 +44,7 @@ final class TraktSettingsTest extends TestCase
         $this->assertSame(30, $settings->syncIntervalMinutes);
         $this->assertTrue($settings->scrobbleEnabled);
         $this->assertSame('', $settings->username);
+        $this->assertNull($settings->linkedUserId);
     }
 
     public function testFromArray(): void
@@ -56,6 +57,7 @@ final class TraktSettingsTest extends TestCase
             'sync_interval_minutes' => 45,
             'scrobble_enabled' => false,
             'username' => 'arrayuser',
+            'linked_user_id' => 'arrayowner',
         ];
 
         $settings = TraktSettings::fromArray($data);
@@ -67,6 +69,21 @@ final class TraktSettingsTest extends TestCase
         $this->assertSame(45, $settings->syncIntervalMinutes);
         $this->assertFalse($settings->scrobbleEnabled);
         $this->assertSame('arrayuser', $settings->username);
+        $this->assertSame('arrayowner', $settings->linkedUserId);
+    }
+
+    /**
+     * S-trakt-07b (phlix-trakt-010): the owner binding is only ever an
+     * explicitly declared user id — empty strings, non-strings and absent
+     * keys all parse to null (unbound legacy mode).
+     */
+    public function testLinkedUserIdCoercesToNullUnlessDeclared(): void
+    {
+        $this->assertNull(TraktSettings::fromArray([])->linkedUserId);
+        $this->assertNull(TraktSettings::fromArray(['linked_user_id' => ''])->linkedUserId);
+        $this->assertNull(TraktSettings::fromArray(['linked_user_id' => 42])->linkedUserId);
+        $this->assertNull(TraktSettings::fromArray(['linked_user_id' => null])->linkedUserId);
+        $this->assertSame('user-7', TraktSettings::fromArray(['linked_user_id' => 'user-7'])->linkedUserId);
     }
 
     public function testToArray(): void
@@ -78,7 +95,8 @@ final class TraktSettingsTest extends TestCase
             syncEnabled: true,
             syncIntervalMinutes: 30,
             scrobbleEnabled: true,
-            username: 'toarrayuser'
+            username: 'toarrayuser',
+            linkedUserId: 'toarrayowner',
         );
 
         $array = $settings->toArray();
@@ -90,6 +108,10 @@ final class TraktSettingsTest extends TestCase
         $this->assertSame(30, $array['sync_interval_minutes']);
         $this->assertTrue($array['scrobble_enabled']);
         $this->assertSame('toarrayuser', $array['username']);
+        $this->assertSame('toarrayowner', $array['linked_user_id']);
+        // The unbound case still emits the key (null) so the stored document
+        // round-trips its shape (merge-preserving persist, phlix-trakt-016).
+        $this->assertNull((new TraktSettings())->toArray()['linked_user_id']);
     }
 
     public function testHasTokens(): void
@@ -276,6 +298,7 @@ final class TraktSettingsTest extends TestCase
             syncIntervalMinutes: 45,
             scrobbleEnabled: true,
             username: 'bob',
+            linkedUserId: 'owner-9',
         );
 
         $spa = $settings->toSpaArray();
@@ -291,6 +314,9 @@ final class TraktSettingsTest extends TestCase
         // Connection status is exposed without the raw values.
         $this->assertTrue($spa['has_tokens']);
         $this->assertSame('bob', $spa['username']);
+        // S-trakt-07b: the owner binding is non-secret operator metadata and
+        // must be visible to the SPA (null when unbound).
+        $this->assertSame('owner-9', $spa['linked_user_id']);
         $this->assertFalse($spa['sync_enabled']);
         $this->assertSame(45, $spa['sync_interval_minutes']);
         $this->assertSame(1700000000, $spa['token_expires_at']);

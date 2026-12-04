@@ -27,6 +27,14 @@
             "label": "Trakt username",
             "description": "The Trakt account Phlix is connected to; set automatically when the Trakt authorization (OAuth) flow completes. The plugin stays idle until it is present."
         },
+        "linked_user_id": {
+            "type": "string",
+            "default": null,
+            "required": false,
+            "tier": "advanced",
+            "label": "Scrobble owner",
+            "description": "Optional owner binding: the Phlix user id whose playback may scrobble through this connection. When set, playback events from any other user are ignored (no scrobble, no completion push). When unset, every user's playback reports under the one connected Trakt account (finding phlix-trakt-010, see README). Copy the id from the host's user administration; it does not replace the Trakt connection."
+        },
         "access_token": {
             "type": "string",
             "default": null,
@@ -77,7 +85,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable scrobbling",
-            "description": "Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Phlix playback events are not mapped per user: every user's scrobbles are reported under the one connected Trakt account (finding phlix-trakt-010). Optional; default on."
+            "description": "Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Phlix playback events are not mapped per user: unless the `linked_user_id` owner binding is set, every user's scrobbles are reported under the one connected Trakt account; when it is set, events from any other user are ignored (finding phlix-trakt-010). Optional; default on."
         }
     }
 }

@@ -2053,15 +2053,176 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
-     * Characterization pin (phlix-trakt-010, S-trakt-07): today the scrobble
-     * path is account-blind — a playback event with any userId scrobbles
-     * under the installation's one connected Trakt account because per-user
-     * linkage does not exist. When per-user linkage lands (S-trakt-07b, host
-     * link-to-user model), this test must be replaced by an ownership-filter
-     * assertion matching the card's acceptance ("user B's event does not
-     * scrobble under user A's link").
+     * phlix-trakt-010, S-trakt-07b: the scrobble link can be BOUND to one
+     * Phlix user (`linked_user_id`). While bound, user B's event does not
+     * scrobble under user A's link — the card's acceptance — and the refusal
+     * is logged loudly so a mis-set binding is diagnosable from logs alone.
      */
-    public function testPlaybackEventUserIdDoesNotGateScrobbleUnderSingleAccount(): void
+    public function testBoundLinkRejectsForeignPlaybackEvents(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+        $logger = new CapturingLogger();
+
+        $plugin = $this->wiredPluginWithLogger(
+            api: $api,
+            repo: $repo,
+            settings: $this->boundSettings(),
+            logger: $logger,
+        );
+
+        // Control: the owner's own event still scrobbles.
+        $plugin->onPlaybackStarted($this->startEvent());
+        $this->assertSame(1, $api->scrobbleStartCalls, "the owner's event passes the gate");
+
+        // User B's event must be refused, not scrobbled under A's link.
+        $plugin->onPlaybackStarted(new PlaybackStarted(
+            sessionId: 'sess-2',
+            userId: 'user-2',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-2',
+            positionTicks: 0,
+        ));
+
+        $this->assertSame(
+            1,
+            $api->scrobbleStartCalls,
+            "a foreign user's start event must not scrobble under the bound link"
+        );
+        $gateWarnings = $this->gateWarnings($logger);
+        $this->assertCount(1, $gateWarnings);
+        $this->assertSame(
+            'Trakt plugin: playback event from another user ignored; '
+            . 'scrobble link is bound to the linked account owner',
+            $gateWarnings[0]
+        );
+        $this->assertSame([], $repo->saved, 'refusing an event is not a persist event');
+    }
+
+    /**
+     * The gate's own refusal warnings only: onEnable also warns about the
+     * null WatchHistory stub the wiring cannot serve, and that noise is not
+     * what these pins are about.
+     *
+     * @return list<string>
+     */
+    private function gateWarnings(CapturingLogger $logger): array
+    {
+        return array_values(array_filter(
+            $logger->warnings,
+            static fn (string $warning): bool => str_contains($warning, 'another user ignored'),
+        ));
+    }
+
+    /**
+     * phlix-trakt-010, S-trakt-07b: the owner gate covers BOTH legs of a
+     * stop — a foreign user's reachedEnd event neither scrobbles a stop nor
+     * pushes a completion into the linked account's Trakt history. The
+     * owner's own stop keeps the full push-recovery accounting (same pins as
+     * the existing recovery test: one refresh, one re-push).
+     */
+    public function testBoundLinkForeignStopSkipsScrobbleAndCompletionPush(): void
+    {
+        $api = new PushRecoveryTraktApi();
+        $logger = new CapturingLogger();
+        $plugin = $this->wirePushRecoveryPlugin(
+            api: $api,
+            settings: $this->boundSettings(),
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            sessionId: 'sess-2',
+            userId: 'user-2',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-2',
+            finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            reachedEnd: true,
+        ));
+
+        $this->assertSame(0, $api->scrobbleStopCalls, 'foreign stop must not scrobble');
+        $this->assertSame(0, $api->addToHistoryCalls, 'foreign stop must not push a completion');
+        $this->assertStringContainsString(
+            'another user ignored',
+            implode("\n", $logger->warnings),
+            'the refused stop must be diagnosable from the warning log'
+        );
+
+        // Control: the owner's stop still walks the one-refresh-one-repush leg.
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            sessionId: 'sess-3',
+            userId: 'user-1',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-1',
+            finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            reachedEnd: true,
+        ));
+
+        $this->assertSame(1, $api->scrobbleStopCalls, "the owner's stop does scrobble");
+        $this->assertSame(
+            2,
+            $api->addToHistoryCalls,
+            "the owner's push keeps its 401 -> refresh -> re-push recovery"
+        );
+    }
+
+    /**
+     * phlix-trakt-010, S-trakt-07b: pause and resume ride the same owner
+     * gate (resume reports as a start), and every refused event is logged
+     * once — no silent conflation, no silent starvation.
+     */
+    public function testBoundLinkGatesPauseAndResume(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+        $logger = new CapturingLogger();
+
+        $plugin = $this->wiredPluginWithLogger(
+            api: $api,
+            repo: $repo,
+            settings: $this->boundSettings(),
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackPaused(new PlaybackPaused(
+            sessionId: 'sess-2',
+            userId: 'user-2',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-2',
+            positionTicks: 5_000_000,
+        ));
+        $this->assertSame(0, $api->scrobblePauseCalls, 'foreign pause must not scrobble');
+
+        $plugin->onPlaybackResumed(new PlaybackResumed(
+            sessionId: 'sess-2',
+            userId: 'user-2',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-2',
+            positionTicks: 5_000_000,
+        ));
+        $this->assertSame(
+            0,
+            $api->scrobbleStartCalls,
+            'foreign resume rides the start action and stays gated'
+        );
+
+        $plugin->onPlaybackPaused($this->pauseEvent());
+        $this->assertSame(1, $api->scrobblePauseCalls, "the owner's pause passes the gate");
+        $this->assertCount(
+            2,
+            $this->gateWarnings($logger),
+            'each refused event is warned exactly once'
+        );
+    }
+
+    /**
+     * phlix-trakt-010, S-trakt-07b: with the owner binding UNSET the
+     * disclosed legacy mode stands — a playback event from any userId still
+     * scrobbles under the installation's one connected Trakt account. This
+     * is the limitation README.md "History and multi-user limitations"
+     * states; `linked_user_id` is what closes the scrobble leg.
+     */
+    public function testUnboundLinkScrobblesEveryUserUnderOneAccount(): void
     {
         $repo = new RecordingSettingsRepository();
         $api = new FakeTraktApi();
@@ -2084,9 +2245,101 @@ final class TraktPluginTest extends TestCase
             1,
             $api->scrobbleStartCalls,
             'an event from a different userId still scrobbles under the one '
-            . 'connected account — the disclosed conflation, not yet filtered'
+            . 'connected account — the disclosed unbound mode'
         );
         $this->assertSame([], $repo->saved, 'no credential work, nothing persisted');
+    }
+
+    /**
+     * phlix-trakt-010, S-trakt-07b: the owner binding lives in the same
+     * merge-preserving document as the credentials, so a token rotation
+     * (or any credential persist) neither drops nor rewrites it.
+     */
+    public function testBindingSurvivesPersistRoundTrip(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $this->boundSettings(),
+        );
+
+        $plugin->setAccessToken('new-access');
+
+        $this->assertNotSame([], $repo->saved, 'the credential write must persist');
+        $last = $repo->saved[array_key_last($repo->saved)];
+        $this->assertSame(
+            'user-1',
+            $last['linked_user_id'] ?? null,
+            'the owner binding rides the merge-preserving persist'
+        );
+        $this->assertSame('testuser', $last['username'] ?? null);
+    }
+
+    /**
+     * phlix-trakt-010, S-trakt-07b: the binding is non-secret operator
+     * metadata, so the redacted SPA projection carries it — while the raw
+     * tokens stay behind the S-trakt-15 redaction wall.
+     */
+    public function testSpaProjectionCarriesBindingWithoutTokens(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $this->boundSettings(),
+        );
+
+        $spa = $plugin->getSettingsForSpa();
+
+        $this->assertSame('user-1', $spa['linked_user_id'] ?? null);
+        $this->assertArrayNotHasKey('access_token', $spa);
+        $this->assertArrayNotHasKey('refresh_token', $spa);
+    }
+
+    /**
+     * Settings bound to one Phlix user (S-trakt-07b owner binding); owner
+     * defaults to startEvent()/pauseEvent()'s userId.
+     */
+    private function boundSettings(string $ownerUserId = 'user-1'): TraktSettings
+    {
+        return new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser',
+            linkedUserId: $ownerUserId,
+        );
+    }
+
+    /**
+     * makeWiredPlugin() with an injected CapturingLogger: gate refusals are
+     * warned, and the warning text is part of the contract.
+     */
+    private function wiredPluginWithLogger(
+        FakeTraktApi $api,
+        RecordingSettingsRepository $repo,
+        TraktSettings $settings,
+        CapturingLogger $logger,
+    ): TraktPlugin {
+        $plugin = new TraktPlugin($settings, $logger, $api, $repo);
+
+        $container = new StubContainer([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+            // wireServices adopts the container logger over a NullLogger
+            // instance; ours extends NullLogger, so hand it through the
+            // container exactly as production would.
+            \Psr\Log\LoggerInterface::class => $logger,
+        ]);
+        $plugin->onEnable($container);
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+
+        return $plugin;
     }
 
     /**
@@ -2419,14 +2672,22 @@ final class TraktPluginTest extends TestCase
      * watch-history + DB collaborators that onEnable leaves null in the
      * stub container (set by reflection, same idiom as the pull tests).
      */
-    private function wirePushRecoveryPlugin(PushRecoveryTraktApi $api): TraktPlugin
-    {
-        $settings = $this->freshSettings();
-        $plugin = new TraktPlugin($settings, new NullLogger(), $api, new RecordingSettingsRepository());
+    private function wirePushRecoveryPlugin(
+        PushRecoveryTraktApi $api,
+        ?TraktSettings $settings = null,
+        ?CapturingLogger $logger = null,
+    ): TraktPlugin {
+        $settings ??= $this->freshSettings();
+        $logger ??= new NullLogger();
+        $plugin = new TraktPlugin($settings, $logger, $api, new RecordingSettingsRepository());
 
         $container = new StubContainer([
             \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
             \Phlix\Auth\WatchHistory::class => null,
+            // onEnable's wireServices adopts the container logger over a
+            // NullLogger-shaped injected one; supply ours so captured
+            // warnings survive the wiring (production wires the same way).
+            \Psr\Log\LoggerInterface::class => $logger,
         ]);
         $plugin->onEnable($container);
         $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
@@ -2457,7 +2718,7 @@ final class TraktPluginTest extends TestCase
     /**
      * phlix-trakt-016: the host UPDATEs the WHOLE settings_json column with
      * whatever the repository is handed, and the settings VO carries only the
-     * seven credential/preference keys — no `enabled`, no unmodeled host keys.
+     * eight credential/preference keys — no `enabled`, no unmodeled host keys.
      * A plugin-side persist must therefore merge over the last configuration
      * map (read-modify-write), preserving the gate and unrelated keys, or the
      * next boot reads enabled absent -> false and the sync timer never arms.

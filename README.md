@@ -144,12 +144,13 @@ stored. In order:
 |---|---|---|---|---|---|---|
 | `enabled` | boolean | No | No | `standard` | `false` | Master switch for the integration: turns Trakt scrobbling and history sync on or off — every other Trakt setting does nothing while this is off. Optional; default off. |
 | `username` | string | No | No | `advanced` | `""` | The Trakt account Phlix is connected to; set automatically when the Trakt authorization (OAuth) flow completes. The plugin stays idle until it is present. |
+| `linked_user_id` | string | No | No | `advanced` | `null` | Optional owner binding: the Phlix user id whose playback may scrobble through this connection. When set, playback events from any other user are ignored (no scrobble, no completion push). When unset, every user's playback reports under the one connected Trakt account (finding phlix-trakt-010, see README). Copy the id from the host's user administration; it does not replace the Trakt connection. |
 | `access_token` | string | No | Yes | `advanced` | `null` | Obtained automatically when the Trakt authorization (OAuth) flow completes — you do not enter this by hand. Self-host API credentials (client id/secret/redirect URI) are set host-side on the Phlix server (TRAKT_* environment variables or admin Settings), not in this field; see the README. |
 | `refresh_token` | string | No | Yes | `advanced` | `null` | Set automatically when the Trakt authorization (OAuth) flow completes; used to renew the access token. Not entered by hand. |
 | `expires_at` | integer | No | Yes | `advanced` | `null` | Unix timestamp when the access token expires. Managed automatically. |
 | `sync_enabled` | boolean | No | No | `advanced` | `true` | Pulls Trakt watch history into Phlix and lets finished Phlix items be pushed to Trakt; like every Trakt behavior, this is gated by the master switch above. Pulled completions are sized from the Trakt entry runtime when present, else from the local media item duration. Pushing completions additionally requires scrobbling to be enabled. Pulled Trakt items are marked watched at the time the import runs, not at their Trakt watched-at moment, because the host watch-history write seam takes no timestamp parameter (finding phlix-trakt-009); a bulk import can therefore reorder Recently Watched and Continue Watching. The server connects one Trakt account shared by every Phlix user (finding phlix-trakt-010). Optional; default on. |
 | `sync_interval_minutes` | integer | No | No | `advanced` | `30` | How often this plugin's own scheduled Trakt→Phlix history pull runs (minutes), and the window the shared `trakt.sync_last_run_at` completion stamp is gated against: an enable, or a tick, that finds a scheduled pull completed more recently than this interval stays quiet while the other scheduler keeps the cadence. The host server may also run its own watch-history sweep on a separate cadence; both coordinate through that stamp. Bounds: values below 1 fall back to the default 30 and values above 10080 (7 days) are clamped to it — both substitutions are logged. Saving a change while the plugin is enabled re-arms the timer live, no restart needed. Optional; default 30. |
-| `scrobble_enabled` | boolean | No | No | `advanced` | `true` | Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Phlix playback events are not mapped per user: every user's scrobbles are reported under the one connected Trakt account (finding phlix-trakt-010). Optional; default on. |
+| `scrobble_enabled` | boolean | No | No | `advanced` | `true` | Report playback start, pause, resume and stop to Trakt as you watch; like every Trakt behavior, this is gated by the master switch above. Phlix playback events are not mapped per user: unless the `linked_user_id` owner binding is set, every user's scrobbles are reported under the one connected Trakt account; when it is set, events from any other user are ignored (finding phlix-trakt-010). Optional; default on. |
 
 Which toggles gate which behavior (all three rows also require the master
 `enabled` switch and completed authorization — tokens plus username, which
@@ -236,14 +237,18 @@ by finding id in the settings copy above.
   that write seam; until then the pull trades chronology for the
   presence of the completion.
 - **One Trakt account for every Phlix user** (finding phlix-trakt-010).
-  The connection is per server, not per user: playback
-  start/pause/resume/stop events from all users scrobble under the
-  single connected account, and every history pull writes into the one
-  default profile. On a family server, user B's viewing shows up in
-  the connected account's Trakt history, and user B's local history
-  receives user A's Trakt pulls. Per-user Trakt linkage requires a
-  link-to-user model on the host side (future work); until it lands,
-  run this plugin where one shared viewing identity is acceptable.
+  The connection is per server, not per user, and every history pull
+  writes into the one default profile. To stop user B's viewing from
+  scrobbling under user A's account, set the `linked_user_id` owner
+  binding: while it is set, playback start/pause/resume/stop events
+  from any other user are ignored outright — no scrobble, no
+  completion push — and each refusal is logged as a warning. Left
+  unset, every user's playback reports under the single connected
+  account, and user B's local history still receives user A's Trakt
+  pulls. Narrowing the scrobble leg is not per-user linkage: one
+  account per user needs a link-to-user model on the host side
+  (future work), so until that lands, run this plugin where one
+  shared viewing identity is acceptable — or bind it to one owner.
 
 ## Rate Limits and Scheduling
 

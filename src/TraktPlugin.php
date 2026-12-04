@@ -78,10 +78,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * DISCLOSED LIMITATION (finding phlix-trakt-010): this is the only sync
      * profile, and the server connects exactly one Trakt account for the
-     * whole installation. Every user's playback events scrobble under that
-     * account and every Trakt pull writes here; per-user linkage is not
-     * implemented. README.md "History and multi-user limitations" states
-     * the user-visible consequences.
+     * whole installation. Every Trakt pull writes here; per-user linkage is
+     * not implemented. The optional `linked_user_id` owner binding narrows
+     * which Phlix user's playback EVENTS may scrobble through the link, but
+     * it does not scope the pull side. README.md "History and multi-user
+     * limitations" states the user-visible consequences.
      */
     public const DEFAULT_PROFILE_ID = 'default';
 
@@ -815,10 +816,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * Handle playback start — submit scrobble start to Trakt.
      *
      * The scrobble goes to the installation's single connected Trakt
-     * account: $event->userId is not consulted for account selection, so
-     * every user's playback reports under that one account (finding
-     * phlix-trakt-010, disclosed in README.md "History and multi-user
-     * limitations"). The stop/pause/resume handlers behave identically.
+     * account. The optional `linked_user_id` owner binding (shipped
+     * mitigation for finding phlix-trakt-010) is consulted here: when the
+     * link is bound, a playback event raised by any other Phlix user is
+     * refused loudly — no scrobble is scheduled, and on stop no completion
+     * is pushed to Phlix history. When the binding is unset the disclosed
+     * legacy mode stands: every user's playback reports under that one
+     * account (README.md "History and multi-user limitations"). The
+     * stop/pause/resume handlers apply the same gate.
      *
      * @param PlaybackStarted $event The playback started event
      *
@@ -834,6 +839,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         if (!$this->settings->scrobbleEnabled) {
             $this->logger->debug('Trakt plugin: scrobble disabled, skipping start');
+            return;
+        }
+
+        if (!$this->playbackEventAllowedForLink($event->userId)) {
             return;
         }
 
@@ -881,6 +890,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * Handle playback stop — submit scrobble stop to Trakt.
      *
      * Also triggers Phlix→Trakt sync if the item reached ≥ 90% completion.
+     * The `linked_user_id` owner gate (see
+     * {@see self::onPlaybackStarted()}) covers both legs: a refused event
+     * neither scrobbles nor pushes a completion.
      *
      * @param PlaybackStopped $event The playback stopped event
      *
@@ -895,6 +907,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         if (!$this->settings->scrobbleEnabled) {
+            return;
+        }
+
+        if (!$this->playbackEventAllowedForLink($event->userId)) {
             return;
         }
 
@@ -958,6 +974,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        if (!$this->playbackEventAllowedForLink($event->userId)) {
+            return;
+        }
+
         $mediaItem = $this->findMediaItem($event->mediaItemId);
         if ($mediaItem === null) {
             $this->logger->debug('Trakt plugin: media item not found on pause', [
@@ -1004,6 +1024,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        if (!$this->playbackEventAllowedForLink($event->userId)) {
+            return;
+        }
+
         $mediaItem = $this->findMediaItem($event->mediaItemId);
         if ($mediaItem === null) {
             $this->logger->debug('Trakt plugin: media item not found on resume', [
@@ -1032,6 +1056,41 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $api = $this->api;
 
         $this->scheduleScrobble('start', $mediaItem, $progressPercent, $accessToken, $api);
+    }
+
+    /**
+     * Owner gate for playback-driven scrobbles (finding phlix-trakt-010).
+     *
+     * The installation connects exactly one Trakt account, so scrobbles are
+     * attributed to that account no matter who watched. The optional
+     * `linked_user_id` binding lets the operator restrict whose playback may
+     * report through the link: when bound, events raised by any other Phlix
+     * user are refused here — loudly, so a mis-set binding is diagnosable
+     * from logs alone — and nothing is scrobbled or pushed for them. When
+     * unbound, every user's playback reports under the one connected account
+     * (the disclosed single-account mode).
+     *
+     * @param string $eventUserId The Phlix user id the playback event carries.
+     *
+     * @return bool True when this event may scrobble under the current link.
+     */
+    private function playbackEventAllowedForLink(string $eventUserId): bool
+    {
+        $owner = $this->settings->linkedUserId;
+        if ($owner === null || $owner === $eventUserId) {
+            return true;
+        }
+
+        $this->logger->warning(
+            'Trakt plugin: playback event from another user ignored; scrobble link is'
+            . ' bound to the linked account owner',
+            [
+                'event_user_id' => $eventUserId,
+                'linked_user_id' => $owner,
+            ]
+        );
+
+        return false;
     }
 
     /**
@@ -1858,7 +1917,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // phlix-trakt-016: merge over the last observed stored document so
         // the whole-column write below preserves `enabled`, host-added
         // keys, and any field this plugin does not model; the model's
-        // 7 keys and the live gate win where they overlap.
+        // 8 keys (including the `linked_user_id` owner binding) and the live
+        // gate win where they overlap.
         // S-trakt-04c: when the read seam is live, the merge base is the
         // CURRENT document, not just the configure()-time copy — host keys
         // that arrived after our last snapshot ride the write instead of
