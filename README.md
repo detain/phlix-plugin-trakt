@@ -352,9 +352,10 @@ Every failure the plugin cannot recover from by itself is logged with the
   warning under **Install**.
 - **HTTP 429** responses are logged with the parsed `Retry-After` hint, and
   the hint opens a process-wide defer window: scheduled pulls, on-demand
-  pulls, scrobbles and history pushes all defer during it, and queued
-  completions replay on the next scheduled tick (see **Rate Limits and
-  Scheduling**).
+  pulls and history pushes defer during it, queued completions replay on the
+  next scheduled tick, and scrobbles are not pre-gated — one that meets the
+  limiter is logged and dropped by design, its own hint extending the window
+  for everything else (see **Rate Limits and Scheduling**).
 
 ## Development
 

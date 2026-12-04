@@ -1379,8 +1379,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             }
         } catch (TraktRateLimitException $e) {
             // phlix-trakt-011: the hint is consumed here — the defer window
-            // keeps the next pull/push/scrobble from re-hitting the limiter.
-            // Scrobbles themselves are ephemeral and drop by design.
+            // keeps the next pull/push/tick from re-hitting the limiter.
+            // This scrobble itself is ephemeral and drops by design: the
+            // scrobble path deliberately has no pre-gate.
             self::noteRateLimit($e->retryAfter);
 
             $this->logger->warning('Trakt plugin: scrobble ' . $action . ' rate limited; defer window noted', [
@@ -2889,8 +2890,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * phlix-trakt-011: true while an HTTP 429 defer window is open. Pulls,
-     * scheduled ticks, pushes and the whole scrobble path consult this
-     * before touching the network.
+     * scheduled ticks and history pushes consult this before touching the
+     * network; scrobbles have no pre-gate — they consume the hint through
+     * their own 429 arms and drop by design (ephemeral).
      */
     public static function rateLimitActive(?int $now = null): bool
     {

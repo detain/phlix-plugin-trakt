@@ -55,7 +55,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011: the hint is consumed as a process-wide window that
      * covers the full Retry-After period plus the floor, never shorter.
      */
-    public function testTestNoteRateLimitOpensWindowCoveringHintPlusFloor(): void
+    public function testNoteRateLimitOpensWindowCoveringHintPlusFloor(): void
     {
         TraktPlugin::noteRateLimit(42, 1000);
 
@@ -80,7 +80,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-024: an escaped \Error from the API layer is logged and
      * dropped, not rethrown, when the funnel runs inline.
      */
-    public function testTestScrobbleEngineErrorIsLoggedNotFatalInline(): void
+    public function testScrobbleEngineErrorIsLoggedNotFatalInline(): void
     {
         $logs = [];
         $logger = new RateLimitTestLogger($logs);
@@ -106,7 +106,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-024: same law in the timer regime — the one-shot callback
      * that the Workerman stub fires inline cannot throw into the loop.
      */
-    public function testTestScrobbleEngineErrorIsLoggedNotFatalTimerRegime(): void
+    public function testScrobbleEngineErrorIsLoggedNotFatalTimerRegime(): void
     {
         $logs = [];
         $logger = new RateLimitTestLogger($logs);
@@ -131,7 +131,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
     /**
      * phlix-trakt-011: the scrobble path consumes its 429 hint as a window.
      */
-    public function testTestScrobbleRateLimitArmNotesWindow(): void
+    public function testScrobbleRateLimitArmNotesWindow(): void
     {
         $logs = [];
         $logger = new RateLimitTestLogger($logs);
@@ -156,7 +156,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011: a 429 mid-walk keeps the fetched pages, notes the
      * window, and the frozen watermark forces a re-walk on the next tick.
      */
-    public function testTestMidWalk429KeepsPagesAndFreezesWatermark(): void
+    public function testMidWalk429KeepsPagesAndFreezesWatermark(): void
     {
         $logs = [];
         $logger = new RateLimitTestLogger($logs);
@@ -229,7 +229,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011/014: a 429 on the push is consumed (window noted) and
      * reported as false so the journal keeps the completion.
      */
-    public function testTestPushRateLimitArmNotesWindowAndReturnsFalse(): void
+    public function testPushRateLimitArmNotesWindowAndReturnsFalse(): void
     {
         $logs = [];
         $logger = new RateLimitTestLogger($logs);
@@ -271,7 +271,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-014: the journal dedupes per media item, preserves attempt
      * counters across re-enqueues, and evicts the oldest entry at capacity.
      */
-    public function testTestJournalDedupesAndEvictsOldestAtCapacity(): void
+    public function testJournalDedupesAndEvictsOldestAtCapacity(): void
     {
         $this->assertNull(TraktPushJournal::enqueue('mi-a', 'now', null));
         $this->assertNull(TraktPushJournal::enqueue('mi-b', 'now', 5));
@@ -305,7 +305,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-014: a failed push is journaled, replayed exactly once on
      * the next scheduled tick, and forgotten after success.
      */
-    public function testTestFailedPushIsJournaledAndReplayedExactlyOnce(): void
+    public function testFailedPushIsJournaledAndReplayedExactlyOnce(): void
     {
         $logs = [];
         $pulls = 0;
@@ -331,7 +331,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-014: repeated replay failures drop the entry at the cap
      * with an error log rather than retrying forever.
      */
-    public function testTestAttemptCapDropsEntryAfterRepeatedFailures(): void
+    public function testAttemptCapDropsEntryAfterRepeatedFailures(): void
     {
         $logs = [];
         $pulls = 0;
@@ -364,7 +364,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011/014: inside an open window a completion push is queued
      * without touching HTTP, instead of burning a request on the limiter.
      */
-    public function testTestOpenWindowQueuesPushWithoutHttpAttempt(): void
+    public function testOpenWindowQueuesPushWithoutHttpAttempt(): void
     {
         $logs = [];
         $pulls = 0;
@@ -387,7 +387,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011: an open window defers the scheduled tick (unstamped,
      * so the next tick can still run) and drains journaled pushes once it ends.
      */
-    public function testTestScheduledTickIsDeferredWhileWindowIsOpen(): void
+    public function testScheduledTickIsDeferredWhileWindowIsOpen(): void
     {
         $logs = [];
         $pulls = 0;
@@ -414,7 +414,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * phlix-trakt-011: the process-wide window also shields the on-demand
      * pull entry; it reports "nothing synced" rather than hitting the limiter.
      */
-    public function testTestHistoryPullReturnsZeroWhileWindowIsOpen(): void
+    public function testHistoryPullReturnsZeroWhileWindowIsOpen(): void
     {
         $logs = [];
         $pulls = 0;
@@ -440,7 +440,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
      * forget — a journaled completion survives the success path only via the
      * replay actually landing on Trakt.
      */
-    public function testTestWindowQueuePreservesExistingJournalEntry(): void
+    public function testWindowQueuePreservesExistingJournalEntry(): void
     {
         $logs = [];
         $pulls = 0;
