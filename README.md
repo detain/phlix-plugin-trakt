@@ -12,13 +12,13 @@ Connects a Phlix server to your Trakt.tv account:
 
 - **Scrobbles** playback (start / pause / resume / stop) so Trakt shows what
   you're watching in real time and marks items watched at the end.
-- **Two-way history sync** — PULLS your Trakt watch history into Phlix on the
-  configurable `sync_interval_minutes` interval; PUSHES Phlix completions back
-  to Trakt event-driven (on playback stop at ≥ 90%), never on the interval.
-  The push fires from inside the playback-stop scrobble path, so it needs
-  **both** toggles: with `scrobble_enabled` off nothing is pushed even while
-  pull sync stays on, and with `sync_enabled` off neither pulls nor pushes
-  happen while scrobbles alone still flow. The full gate matrix is in
+- **Two-way history sync** — pulls your Trakt watch history into Phlix on the
+  configurable `sync_interval_minutes` interval, and pushes Phlix completions
+  back to Trakt event-driven (on playback stop at ≥ 90%), never on the
+  interval. The push fires from inside the playback-stop scrobble path, so
+  it needs **both** toggles. With `scrobble_enabled` off, nothing is pushed
+  even while pull sync stays on. With `sync_enabled` off, nothing is pulled
+  or pushed while scrobbles alone still flow. The full gate matrix is in
   [Settings](#settings).
 - Authenticates via **OAuth**, refreshing tokens automatically.
 
@@ -47,8 +47,8 @@ newest of three host-side pieces this plugin depends on:
   still pins shared ^0.20.0 — so `tier` admission also rides on the first
   future release (>= 1.2.4), as with migration 110.
 - **Host tick wiring** — the playback-cadence hooks resolve the entry
-  instance through `PluginLoader::getEntryInstance`, first shipped in
-  server 1.2.3.
+  instance (a live plugin object) through `PluginLoader::getEntryInstance`,
+  first shipped in server 1.2.3.
 
 `plugin.json.phlix_min_server_version` carries the same floor and
 `tests/Unit/TraktManifestTest.php` pins the two surfaces together. Because
@@ -363,6 +363,24 @@ that need it alias a local fake inside `tests/Unit/TraktPluginTest.php`.
 `phpunit.xml` sets the default suite to `Unit` and excludes
 `tests/Network/HttpClientNetworkTest.php`, which talks to a third-party
 service.
+
+## Documentation identifiers
+
+Docblocks, comments, and commit messages in this repo cite finding and law
+ids from the estate review campaigns. Where each family resolves:
+
+- `M-TRAKT-NN` — a review finding; the entry lives in this repo's
+  `fixlog/M-TRAKT-NN__fix.md` (verdict, landing SHA, and rationale).
+- `phlix-trakt-NNN` — an audit finding id from the plugin review ledger;
+  the landing commit cites it in its subject or body
+  (`git log --grep 'phlix-trakt-NNN'`).
+- `PG-NNN` — an estate plan-gap id; landings are recorded the same way,
+  in this repo's git history (`git log --grep 'PG-NNN'`).
+- `TRK-N` / `TRK-SNN` — a Trakt law id from the 2026-11 security and
+  documentation campaign; the commit that shipped the law carries the id,
+  and docblocks reference the law by name (`git log --grep 'TRK-'`).
+- `S-trakt-NN` — an execution-queue step id; commits landing a step carry
+  the `[S-trakt-NN]` subject prefix (`git log --grep 'S-trakt-NN'`).
 
 ## License
 

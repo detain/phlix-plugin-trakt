@@ -1,5 +1,12 @@
 <?php
 
+/**
+ * Phlix media server component: Trakt.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
 declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
@@ -225,7 +232,10 @@ final class TraktSettings
     }
 
     /**
-     * Whether the plugin is fully configured and ready to scrobble.
+     * Whether the account link is complete: tokens present and a username
+     * set. This is the credential-only meaning of "configured" —
+     * {@see TraktPlugin::isConfigured()} additionally folds in the `enabled`
+     * master switch and the built API client before anything scrobbles.
      *
      * @return bool True when hasTokens() and username is non-empty
      *
@@ -295,10 +305,11 @@ final class TraktSettings
     }
 
     /**
-     * Same settings on a different token triplet.
+     * Same settings on a different token pair — and its expiry.
      *
-     * The token fields move as ONE unit — access, refresh and expiry are a
-     * single custody state, and mixing a rotated access token with a stale
+     * The name highlights the access + refresh pair; the expiry travels with
+     * them because the three fields move as ONE unit — they are a single
+     * custody state, and mixing a rotated access token with a stale
      * expiry would fabricate a token that reads as fresh forever. Passing
      * nulls is the UNCONNECTED projection: it expresses "tokens dropped,
      * preferences kept" (the decrypt-failure custody fallback) without

@@ -62,8 +62,8 @@ use Phlix\Admin\SettingsRepository;
  * ## Precedence
  *
  * A saved setting BEATS the environment variable, which beats the file
- * literal. That is the same (initially surprising) ordering the rest of this
- * settings program established — in a host install
+ * literal. That is the same (initially surprising) ordering the host's
+ * admin-settings path established — in a host install
  * `config/scrobblers/trakt.php` already reads `getenv()` at include time, and
  * the DB overlay is applied afterwards; the env tier {@see self::applyEnv()}
  * reproduces that ordering for every install, vendored or not. An empty env

@@ -1,5 +1,12 @@
 <?php
 
+/**
+ * Phlix media server component: Trakt.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
 declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
@@ -69,15 +76,15 @@ class HttpClient implements HttpClientInterface
      * Perform an HTTP request.
      *
      * Transport choice follows the host's law (phlix-server
-     * src/Hub/HttpClient.php, src/Server/Integrations/Trakt/HttpClient.php):
-     * the cooperative-wait async {@see \Workerman\Http\Client} path is valid
-     * ONLY when a Workerman event loop is running AND the caller executes
-     * inside a coroutine AND the URL is not https-under-the-Swoole-loop
-     * (where async TLS reads stall). Everywhere else — unit tests, CLI, and
-     * the plugin's own non-coroutine Timer callbacks — a blocking cURL
-     * request is both safe and required: there is nothing to yield to, so a
-     * spinning async wait could only ever false-timeout (review trakt srphp
-     * #1, PG-125).
+     * src/Hub/HttpClient.php, src/Server/Integrations/Trakt/HttpClient.php).
+     * The cooperative-wait async {@see \Workerman\Http\Client} path is valid
+     * only when all three conditions hold: a Workerman event loop is
+     * running, the caller executes inside a coroutine, and the URL is not
+     * https under the Swoole loop (where async TLS reads stall). Everywhere
+     * else — unit tests, CLI, and the plugin's own non-coroutine Timer
+     * callbacks — a blocking cURL request is both safe and required: there
+     * is nothing to yield to, so a spinning async wait could only ever
+     * false-timeout (review trakt srphp #1, PG-125).
      *
      * @param string $method HTTP method
      * @param string $url Full URL
@@ -481,7 +488,7 @@ class HttpClient implements HttpClientInterface
                 : (is_string($decoded['message'] ?? null) ? $decoded['message'] : 'Rate limit exceeded');
             // The hint is surfaced for hosts; the plugin itself has no
             // auto-retry consumer — deliberate law, see README "Rate Limits
-            // and Scheduling" (M-TRAKT-13/19). PG-144: the remote text is
+            // and Scheduling" (M-TRAKT-13 and M-TRAKT-19). PG-144: the remote text is
             // bounded — a 429 body chooses its own length, not our logs.
             throw new TraktRateLimitException(RemoteText::bound($message), self::extractRetryAfter($headers));
         }

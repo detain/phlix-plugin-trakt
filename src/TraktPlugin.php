@@ -1,5 +1,12 @@
 <?php
 
+/**
+ * Phlix media server component: Trakt.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
 declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
@@ -360,9 +367,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             );
             $fallback = TraktSettings::fromArray($settings, null);
             // PG-131: the UNCONNECTED projection through the wither — the
-            // token triplet drops, preferences ride verbatim; the hand-
-            // rebuilt seven-field constructor this replaces silently reset
-            // every field it forgot to copy.
+            // three token fields drop as one unit (see withTokenPair(): it
+            // carries the expiry alongside the pair), preferences ride
+            // verbatim; the hand-rebuilt seven-field constructor this
+            // replaces silently reset every field it forgot to copy.
             $this->settings = $fallback->withTokenPair(null, null, null);
         }
     }
@@ -633,9 +641,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * arm container is dropped too: re-arming from configure() is only ever
      * legitimate after a fresh onEnable(), never against a stale disabled
      * lifecycle (phlix-trakt-033). The
-     * constructor-injected services ({@see self::$api}, {@see self::$db},
-     * {@see self::$settings}, the token cipher and settings repository)
-     * intentionally SURVIVE: they are stateless per call and hold no
+     * constructor-injected services ({@see self::$api}, {@see self::$settings},
+     * the token cipher and the settings repository) and the container-resolved
+     * {@see self::$db} intentionally survive: they are stateless per call and hold no
      * per-enable resources, and the host may re-enable this instance without
      * rebuilding it — dropping them would make re-enable fail.
      *
@@ -659,19 +667,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * it builds a {@see TraktHistorySync} from the plugin's current
      * (DB-persisted) settings + collaborators and delegates the actual
      * reconciliation to {@see TraktHistorySync::syncTraktToPhlix()} — this method
-     * adds NO reconciliation logic of its own (resume positions and pagination
-     * live inside the sync). It DOES own the credential lifecycle: the pull
+     * adds no reconciliation logic of its own (resume positions and pagination
+     * live inside the sync). It owns the credential lifecycle: the pull
      * proactively rotates an expired token through the single-flight gate and
      * treats a server-side 401 as "one gated refresh then one re-pull"
      * ({@see self::pullHistoryWithAuthRecovery()}).
      *
-     * The resident server resolves a fresh entry instance each tick which
-     * applies the persisted settings but does NOT call {@see self::onEnable()},
-     * so this method wires its runtime collaborators itself (idempotently) when
-     * they are missing via the hydrate-only wireServices() (no timer arm). It
-     * only resolves container services + builds the (boot-safe, no-I/O) API
-     * client, so it is safe to call here on the sync cadence — it performs NO
-     * blocking network/token work.
+     * Each tick the resident server resolves a fresh entry instance — a new
+     * TraktPlugin object — which applies the persisted settings but does not
+     * call {@see self::onEnable()}. This method therefore wires its runtime
+     * collaborators itself (idempotently) when they are missing, via the
+     * hydrate-only wireServices() (no timer arm). That method only resolves
+     * container services and builds the (boot-safe, no-I/O) API client, so
+     * it is safe to call here on the sync cadence — it performs no blocking
+     * network or token work.
      *
      * @param \Psr\Container\ContainerInterface $container Host container for
      *     collaborator lookup.
@@ -961,8 +970,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * phlix-server's `Application` / `CoreUpdateCheckWorker` boot-catchup arms).
      *
      * Outside a Workerman running environment `Timer::add()` THROWS a
-     * RuntimeException rather than no-opping (unit tests, CLI, and any process
-     * where the server vendor merely happens to be autoloadable), so the arm is
+     * RuntimeException rather than silently doing nothing (unit tests, CLI,
+     * and any process where the server vendor merely happens to be
+     * autoloadable), so the arm is
      * guarded and the task runs inline on that path — which is what the previous
      * `class_exists()` check claimed to do but could not deliver.
      *
@@ -1262,9 +1272,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         // PG-139 (review trakt__srphp m19): HARD PRECONDITION once linked.
-        // Trakt ONE-TIME rotates the refresh token per exchange: without a
-        // settings writer the rotated pair lives only in this process's
-        // memory, the next boot resurrects the now-dead pair from storage,
+        // Trakt refresh tokens are single-use: every exchange rotates the
+        // pair. Without a settings writer the rotated pair lives only in
+        // this process's memory, the next boot resurrects the now-dead pair
+        // from storage,
         // and the link dies silently — strictly worse than never rotating.
         // Preserve the still-valid credential and name the gap loudly; the
         // expiry then degrades through the PG-132 skip-arms everywhere.
@@ -1583,12 +1594,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * Build the TraktApi from the operator config — the composition root and
      * the single normalized source of OAuth client credentials (PG-128).
      *
-     * TraktApi used to re-read `/config/scrobblers/trakt.php` through its own
-     * private include chain, so the redirect URI existed in two readers with
-     * two normalization rules (the shadow copy even accepted an empty
-     * string). One reader now normalizes and injects. Missing credentials
-     * used to decline in total silence — that ends here too: the plugin logs
-     * which keys are missing instead of dying quiet.
+     * TraktApi used to re-read the server's `config/scrobblers/trakt.php`
+     * through its own private include chain, so the redirect URI existed in
+     * two readers with two normalization rules (the shadow copy even
+     * accepted an empty string). One reader now normalizes and injects.
+     * Missing credentials used to decline in total silence — that ends here
+     * too: the log names the missing keys.
      *
      * @param array<string, mixed>|null $operatorConfig Config overlay seam for
      *                                                  tests; null loads the
@@ -1649,7 +1660,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Whether the plugin has all required configuration.
+     * Whether the plugin may act: the `enabled` master switch AND a linked
+     * account ({@see TraktSettings::isConfigured()} — tokens plus username)
+     * AND a built API client. This is the run-readiness sense of
+     * "configured"; for the credential-only meaning see
+     * {@see TraktSettings::isConfigured()}.
      *
      * @return bool
      */
