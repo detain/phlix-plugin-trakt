@@ -212,6 +212,20 @@ ungated, and the host stamps those around its own sweep. One residual
 remains: a process that skipped arming at enable only re-checks the ledger
 at its next enable, so it stays quiet while the host sweep is healthy.
 
+Each scheduled pull itself is a delta walk: the syncer remembers the newest
+`watched_at` it has seen for the configured user (in-process, per username —
+a restart simply re-pulls, which is safe) and sends it as Trakt's `start_at`
+history filter, so an idle account costs almost no bandwidth instead of
+re-pulling the full 10,000-entry window every tick. Pages are requested at
+Trakt's maximum of 1,000 entries (ten pages per walk, same bounded worst
+case as before at a tenth of the requests), local media-item lookups for both
+paths compare external ids in the same JSON-quoted domain, and completions
+that need a duration are sized from a single batched metadata read rather
+than one query per entry. History entries that resolve to no local media item
+are no longer silent: each is debug-logged, and a tick that dropped any
+warns once with the count and carries `items_unresolved` in its completion
+line, so `items_written: 0` is distinguishable from "nothing new".
+
 ## Troubleshooting
 
 Every failure the plugin cannot recover from by itself is logged with the

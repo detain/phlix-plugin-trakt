@@ -28,12 +28,39 @@ use Psr\Log\NullLogger;
  * history pair above is the only wired two-way flow; the ratings
  * entries await a future wiring wave that gives them a trigger.
  *
+ * Pull efficiency (S-trakt-06 / findings phlix-trakt-007 + phlix-trakt-013):
+ * history walks request Trakt's maximum page size, a process-lifetime
+ * per-username watermark turns a steady-state tick into a `start_at`
+ * delta query instead of a full re-pull, unresolved entries are counted
+ * and surfaced in the tick summary instead of dropped in silence, and
+ * the local-duration fallback batches its metadata reads into one query.
+ * Both external-id lookup paths (single and batch) compare in the same
+ * JSON_UNQUOTE'd string domain, so numeric-stored and string-stored
+ * metadata ids resolve identically regardless of which path runs.
+ *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
  */
 class TraktHistorySync
 {
     private readonly LoggerInterface $logger;
+
+    /**
+     * Process-lifetime history watermarks keyed by Trakt username: the
+     * newest strictly-parseable watched_at (unix epoch) reached by a
+     * completed, non-truncated walk, sent as `start_at` on later walks so
+     * steady-state ticks fetch only the delta (S-trakt-06 / phlix-trakt-007).
+     *
+     * Static on purpose: {@see TraktPlugin::makeHistorySync()} hands out a
+     * NEW instance for every scheduled pull, so an instance property would
+     * reset each tick and the watermark would never apply. Memory-only is
+     * the honest scope — it is lost on restart and the first walk after a
+     * restart is a full pull again, which is exactly what every walk was
+     * before this law existed.
+     *
+     * @var array<string, int>
+     */
+    private static array $historyWatermarks = [];
 
     /**
      * @param TraktApi $api Trakt API client
@@ -52,28 +79,37 @@ class TraktHistorySync
         $this->logger = $logger ?? new NullLogger();
     }
 
-    /** Items requested per Trakt history page. */
-    private const HISTORY_PAGE_SIZE = 100;
+    /**
+     * Items requested per Trakt history/ratings page.
+     *
+     * S-trakt-06 (phlix-trakt-007): both endpoints accept up to 1,000
+     * items per call (TraktApi clamps at that maximum); asking for only
+     * 100 multiplied every full walk by ten.
+     */
+    private const HISTORY_PAGE_SIZE = 1000;
 
     /**
      * Hard ceiling on pages fetched in one sync.
      *
-     * 100 pages x 100 items = 10,000 watched entries, comfortably above any real
-     * library. This exists so a malformed API response that never returns a short
-     * page cannot spin forever inside a resident Workerman worker.
+     * 10 pages x 1,000 items = 10,000 watched entries — the same worst-case
+     * walk capacity the old 100 x 100 shape carried, reached with ten times
+     * fewer requests, comfortably above any real library. This exists so a
+     * malformed API response that never returns a short page cannot spin
+     * forever inside a resident Workerman worker.
      */
-    private const HISTORY_MAX_PAGES = 100;
+    private const HISTORY_MAX_PAGES = 10;
 
     /**
      * Walk ONE paginated Trakt list endpoint to completion (PG-133).
      *
      * Single pager shared by the history pull and the ratings pull. Both
-     * endpoints truncate at 100 items when asked for one page, and both
-     * signal the end of results the same way (a short or empty page), so
-     * they get ONE loop — the history pager's stop laws generalized rather
-     * than a second near-copy grown beside it (the PG-130 lesson applied
-     * before the drift can happen: the ratings surface used to fetch page
-     * 1 only, silently dropping everything past the first hundred ratings).
+     * endpoints page the same way (a limit parameter, honoured up to the
+     * Trakt maximum {@see self::HISTORY_PAGE_SIZE}) and both signal the end
+     * of results the same way (a short or empty page), so they get ONE loop
+     * — the history pager's stop laws generalized rather than a second
+     * near-copy grown beside it (the PG-130 lesson applied before the drift
+     * can happen: the ratings surface used to fetch page 1 only, silently
+     * dropping everything past the first page of ratings).
      *
      * Stops at the first short page (fewer items than requested) and is
      * bounded by {@see self::HISTORY_MAX_PAGES}. Endpoint errors —
@@ -132,18 +168,27 @@ class TraktHistorySync
      * reported success having imported a truncated history. The walk itself is
      * the shared {@see self::fetchAllPages()} law.
      *
+     * S-trakt-06 (phlix-trakt-007): when this process already walked the
+     * history for this username, the walk resumes from the stored watermark
+     * (`start_at`) and pulls only the delta; a cold process (or one whose
+     * last walk truncated) still performs the full pull.
+     *
      * @return array<mixed> Every watched item across all pages.
      *
      * @throws TraktApiException On API error.
      */
     private function fetchAllWatchedHistory(): array
     {
+        $username = $this->settings->username;
+        $startAt = self::$historyWatermarks[$username] ?? null;
+
         return $this->fetchAllPages(
             fn (int $page): array => $this->api->getWatchedHistory(
-                $this->settings->username,
+                $username,
                 $this->settings->accessToken ?? '',
                 $page,
-                self::HISTORY_PAGE_SIZE
+                self::HISTORY_PAGE_SIZE,
+                $startAt
             ),
             'history'
         );
@@ -228,6 +273,13 @@ class TraktHistorySync
 
         $written = 0;
 
+        // S-trakt-06 (phlix-trakt-013): entries that cannot be matched to a
+        // local media item are COUNTED and surfaced (per-entry debug line,
+        // one tick-level warning, items_unresolved in the summary) instead
+        // of vanishing — items_written:0 after a drop-heavy tick is now
+        // distinguishable from a nothing-new tick.
+        $unresolved = 0;
+
         // TRK-10: resolve external ids one page-sized chunk at a time — a
         // fixed number of queries per id-type per page instead of up to six
         // single-row lookups per history entry (N+1).
@@ -238,12 +290,27 @@ class TraktHistorySync
             }
         }
 
+        // Pass A (S-trakt-06 / phlix-trakt-007): read-side decisions for every
+        // entry, staging the writes. The PG-127 metadata-duration read that
+        // used to run one SELECT per entry is queued here and served by ONE
+        // batched prefetch in pass B — the ids are all known before any write.
+        $candidates = [];
+        $needMetadata = [];
+
         foreach ($history as $itemKey => $item) {
             if (!is_array($item)) {
+                $unresolved++;
+                $this->logger->debug('Trakt history sync: malformed history entry (not an array), dropped', [
+                    'entry_key' => $itemKey,
+                ]);
                 continue;
             }
             $mediaItemId = $resolved[$itemKey] ?? null;
             if ($mediaItemId === null) {
+                $unresolved++;
+                $this->logger->debug('Trakt history sync: history entry resolved to no local media item, dropped', [
+                    'entry_key' => $itemKey,
+                ]);
                 continue;
             }
 
@@ -285,8 +352,27 @@ class TraktHistorySync
                 // imported history was silently discarded. Size the row
                 // from local truth first: the existing sub-threshold row's
                 // own duration_ticks, else the media item's metadata
-                // duration (the same pair the scrobble path reads).
-                $durationTicks = $this->localDurationTicks($existing, $mediaItemId);
+                // duration (the same pair the scrobble path reads). The
+                // first arm reads the row already in hand; the second is
+                // deferred to the prefetched map in pass B.
+                $durationTicks = $this->existingRowDurationTicks($existing);
+                if ($durationTicks <= 0) {
+                    $needMetadata[$mediaItemId] = true;
+                }
+            }
+
+            $candidates[] = [$mediaItemId, $watchedAt, $durationTicks];
+        }
+
+        $metadataById = $needMetadata === []
+            ? []
+            : $this->prefetchMetadataJson(array_keys($needMetadata));
+
+        // Pass B: the writes, in the original entry order, sized from the
+        // staged values — behaviour byte-ident to the old single pass.
+        foreach ($candidates as [$mediaItemId, $watchedAt, $durationTicks]) {
+            if ($durationTicks <= 0) {
+                $durationTicks = $this->metadataDurationTicks($metadataById[$mediaItemId] ?? null);
             }
 
             if ($durationTicks <= 0) {
@@ -319,9 +405,21 @@ class TraktHistorySync
             ]);
         }
 
+        if ($unresolved > 0) {
+            $this->logger->warning(
+                'Trakt history sync: some Trakt history entries could not be resolved to local media items',
+                ['profile_id' => $profileId, 'items_unresolved' => $unresolved]
+            );
+        }
+
+        // phlix-trakt-007: only a walk that completed without truncating may
+        // move the watermark; the delta start point is computed strictly.
+        $this->advanceHistoryWatermark($this->settings->username, $history);
+
         $this->logger->info('Trakt history sync: completed Trakt→Phlix sync', [
             'profile_id' => $profileId,
             'items_written' => $written,
+            'items_unresolved' => $unresolved,
         ]);
 
         return $written;
@@ -497,13 +595,19 @@ class TraktHistorySync
                 continue;
             }
 
-            // Pass 1: typed-key JSON_EXTRACT equality, one IN (...) query.
+            // Pass 1: typed-key JSON equality, one IN (...) query.
+            // S-trakt-06 (phlix-trakt-013): the compared side is wrapped in
+            // JSON_UNQUOTE so it lands in the same string domain as the
+            // bound values — a numeric-stored {"tmdb_id": 123} and a
+            // string-stored {"tmdb_id": "123"} both match "123". The single
+            // lookup applies the identical law; batch and single can never
+            // disagree on which entries resolve.
             $values = array_map('strval', array_keys($wanted));
             $jsonPath = '$.' . $idType . '_id';
             $marks = implode(',', array_fill(0, count($values), '?'));
             $rows = $this->db->query(
                 'SELECT id, JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) AS ext_id FROM media_items'
-                . " WHERE JSON_EXTRACT(metadata_json, ?) IN ($marks)",
+                . " WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) IN ($marks)",
                 array_merge([$jsonPath, $jsonPath], $values)
             );
             if (is_array($rows)) {
@@ -685,11 +789,15 @@ class TraktHistorySync
         // as bound parameters, never interpolated into the SQL string.
         $likePattern = '%"' . $idType . '\\_id":"' . self::escapeLikeWildcards($externalId) . '"%';
 
-        // Try JSON_EXTRACT first (MySQL 5.7+) for reliable extraction
-        // This avoids LIKE's fragility with JSON strings
+        // Try JSON equality first (MySQL 5.7+) for reliable extraction.
+        // S-trakt-06 (phlix-trakt-013): JSON_UNQUOTE puts the compared side
+        // in the same string domain as the bound value, so this path and the
+        // batch path ({@see self::resolveMediaItemIdsBatch()}, identical wrap)
+        // resolve the exact same id classes — numeric-stored and
+        // string-stored metadata ids both match.
         $jsonPath = '$.' . $idType . '_id';
         $result = $this->db->query(
-            "SELECT id FROM media_items WHERE JSON_EXTRACT(metadata_json, ?) = ? LIMIT 1",
+            "SELECT id FROM media_items WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) = ? LIMIT 1",
             [$jsonPath, $externalId]
         );
 
@@ -884,39 +992,44 @@ class TraktHistorySync
     /**
      * Size a completed-history row from local truth (PG-127).
      *
-     * First choice is the existing sub-threshold row's own duration_ticks
-     * (already-trusted local state, no query); otherwise the media item's
-     * metadata duration via {@see DurationSizing}, scaled to ticks. Returns
-     * 0 when neither side carries a positive duration — the caller must then
+     * Split into its two arms by S-trakt-06 so the history loop can batch
+     * the metadata reads: {@see self::existingRowDurationTicks()} reads the
+     * host row already in hand, {@see self::metadataDurationTicks()} sizes
+     * from a prefetched metadata_json value. Laws are unchanged: first arm
+     * already-trusted local state (no query); otherwise the media item's
+     * metadata duration via {@see DurationSizing}, scaled to ticks; 0 when
+     * neither side carries a positive duration — the caller must then
      * preserve local state rather than write a destructive 0/0 row.
      *
      * @param array<string, mixed>|null $existing Local history row, if any
-     * @param string $mediaItemId Local media item the pull resolved to
      *
-     * @return int Duration in ticks (0 if unknown locally)
+     * @return int Duration in ticks from the row itself (0 if not carried)
      */
-    private function localDurationTicks(?array $existing, string $mediaItemId): int
+    private function existingRowDurationTicks(?array $existing): int
     {
         $rowTicks = $existing['duration_ticks'] ?? null;
         if (is_numeric($rowTicks) && (int) $rowTicks > 0) {
             return (int) $rowTicks;
         }
 
-        $result = $this->db->query(
-            'SELECT metadata_json FROM media_items WHERE id = ? LIMIT 1',
-            [$mediaItemId]
-        );
+        return 0;
+    }
 
-        if (!is_array($result)) {
-            return 0;
-        }
-
-        $row = $result[0] ?? null;
-        if (!is_array($row)) {
-            return 0;
-        }
-
-        $metadataJson = $row['metadata_json'] ?? null;
+    /**
+     * Size a completed-history row from a media item's metadata JSON.
+     *
+     * The decode-and-scale half of the PG-127 law, reading a value from the
+     * {@see self::prefetchMetadataJson()} map; anything unusable (missing
+     * row, bad JSON, no positive duration) is unknown and comes back 0 —
+     * identical to what the old per-entry `WHERE id = ?` query yielded when
+     * it found nothing.
+     *
+     * @param mixed $metadataJson Raw metadata_json value, if prefetched
+     *
+     * @return int Duration in ticks (0 if unknown)
+     */
+    private function metadataDurationTicks(mixed $metadataJson): int
+    {
         if (!is_string($metadataJson) || $metadataJson === '') {
             return 0;
         }
@@ -941,6 +1054,119 @@ class TraktHistorySync
         }
 
         return self::ticksFromSeconds($seconds);
+    }
+
+    /**
+     * Read metadata_json for a set of media items in ONE query.
+     *
+     * S-trakt-06 (phlix-trakt-007): the PG-127 duration fallback used to
+     * issue `SELECT metadata_json ... WHERE id = ? LIMIT 1` per history
+     * entry; every id is known before the first write, so the whole set
+     * rides a single bound IN (...) query. Ids absent from the result map
+     * simply stay unknown, exactly like a query that returned no row.
+     *
+     * @param list<string> $mediaItemIds Unique local media item IDs
+     *
+     * @return array<string, mixed> media item id => raw metadata_json value
+     */
+    private function prefetchMetadataJson(array $mediaItemIds): array
+    {
+        $marks = implode(',', array_fill(0, count($mediaItemIds), '?'));
+        $rows = $this->db->query(
+            "SELECT id, metadata_json FROM media_items WHERE id IN ($marks)",
+            $mediaItemIds
+        );
+
+        $byId = [];
+        if (!is_array($rows)) {
+            return $byId;
+        }
+
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $id = $row['id'] ?? null;
+            if (is_int($id)) {
+                $id = (string) $id;
+            }
+            if (!is_string($id) || $id === '') {
+                continue;
+            }
+            $byId[$id] = $row['metadata_json'] ?? null;
+        }
+
+        return $byId;
+    }
+
+    /**
+     * Move the process-lifetime history watermark after a completed walk.
+     *
+     * S-trakt-06 (phlix-trakt-007). Laws:
+     * - A walk that hit (or exactly filled) the page cap did NOT see the
+     *   newest entries; advancing from it would skip history on every later
+     *   delta, so truncated walks never move the watermark.
+     * - Only timestamps that parse strictly count ({@see
+     *   self::newestWatchedAt()}); parseWatchedAt's now-fallback must never
+     *   leak a fabricated time into the watermark.
+     * - The value only ever moves forward, and an empty/uncountable walk
+     *   leaves the previous watermark untouched rather than clobbering it.
+     *
+     * @param string $username Trakt username whose walk completed
+     * @param array<mixed> $history Every entry the walk returned
+     */
+    private function advanceHistoryWatermark(string $username, array $history): void
+    {
+        if (count($history) >= self::HISTORY_MAX_PAGES * self::HISTORY_PAGE_SIZE) {
+            return;
+        }
+
+        $newest = $this->newestWatchedAt($history);
+        if ($newest === null) {
+            return;
+        }
+
+        $current = self::$historyWatermarks[$username] ?? 0;
+        if ($newest > $current) {
+            self::$historyWatermarks[$username] = $newest;
+        }
+    }
+
+    /**
+     * Newest strictly-parseable watched_at across a walked history list.
+     *
+     * Deliberately NOT {@see self::parseWatchedAt()} — that method warns
+     * once per entry and falls back to "now", a fabricated timestamp that
+     * must never anchor the delta watermark. Here an unparsable or absent
+     * watched_at simply does not count.
+     *
+     * @param array<mixed> $history Walked history entries (mixed shapes)
+     *
+     * @return int|null Unix epoch of the newest parseable entry, null if none
+     */
+    private function newestWatchedAt(array $history): ?int
+    {
+        $newest = null;
+
+        foreach ($history as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $watchedAt = $item['watched_at'] ?? null;
+            if ($watchedAt === null || !is_string($watchedAt)) {
+                continue;
+            }
+            try {
+                $epoch = (new \DateTimeImmutable($watchedAt))->getTimestamp();
+            } catch (\Exception) {
+                continue;
+            }
+            if ($newest === null || $epoch > $newest) {
+                $newest = $epoch;
+            }
+        }
+
+        return $newest;
     }
 
     /**

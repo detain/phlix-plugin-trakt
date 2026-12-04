@@ -549,6 +549,10 @@ class TraktApi
      * @param string $accessToken OAuth access token
      * @param int $page Page number (1-indexed; the endpoint is paginated — see X-Pagination headers)
      * @param int $limit Items per page (default 100, max 1000)
+     * @param int|null $startAt Unix epoch — return only history watched at
+     *        or after this moment (S-trakt-06 / phlix-trakt-007 delta pulls).
+     *        Null (default) fetches from the beginning of time: callers that
+     *        have no watermark ask for everything, exactly as before.
      *
      * @return array<mixed> Watched history items
      *
@@ -559,13 +563,18 @@ class TraktApi
         string $username,
         string $accessToken,
         int $page = 1,
-        int $limit = 100
+        int $limit = 100,
+        ?int $startAt = null
     ): array {
 
         $params = [
             'page' => $page,
             'limit' => min($limit, 1000),
         ];
+
+        if ($startAt !== null) {
+            $params['start_at'] = $startAt;
+        }
 
         $response = $this->http->get(
             $this->baseUrl . '/users/' . urlencode($username) . '/history',

@@ -115,13 +115,18 @@ final class TraktApiTest extends TestCase
      * 401-shaped surprise. The token is now REQUIRED and leads in sibling
      * dialect (exactly getRatings: username, token, then paging). On the
      * parent this pin is RED: accessToken sits last AND is optional.
+     *
+     * S-trakt-06 rotation: a fifth optional `startAt` parameter joined the
+     * paging tail (phlix-trakt-007 delta pulls) — the required-token-in-
+     * second-position law the pin guards is unchanged; the tail just grew
+     * one more defaulted member, and `isOptional` keeps that honest.
      */
     public function testGetWatchedHistoryRequiresTheAccessTokenInSiblingPosition(): void
     {
         $params = (new \ReflectionMethod(TraktApi::class, 'getWatchedHistory'))->getParameters();
 
         $this->assertSame(
-            ['username', 'accessToken', 'page', 'limit'],
+            ['username', 'accessToken', 'page', 'limit', 'startAt'],
             array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $params),
         );
         $this->assertFalse(
@@ -130,6 +135,7 @@ final class TraktApiTest extends TestCase
         );
         $this->assertTrue($params[2]->isOptional(), 'paging keeps its defaults');
         $this->assertTrue($params[3]->isOptional(), 'paging keeps its defaults');
+        $this->assertTrue($params[4]->isOptional(), 'the watermark is defaulted — a cold caller fetches all');
     }
 
     public function testExchangeCodeThrowsOnError(): void

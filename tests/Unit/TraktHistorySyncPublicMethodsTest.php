@@ -500,7 +500,10 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => 'local-id-x', 'ext_id' => '123']], // external-id lookup
-            [['metadata_json' => '{"duration_seconds":5400}']], // PG-127 sizing read
+            // S-trakt-06: the PG-127 sizing read is a batched prefetch — one
+            // `WHERE id IN (...)` query keyed by media item, not a per-entry
+            // re-read (finding phlix-trakt-007's local-resolution leg).
+            [['id' => 'local-id-x', 'metadata_json' => '{"duration_seconds":5400}']],
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
@@ -519,6 +522,15 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
         $sync = $this->createSync($api, $watchHistory, null, $db);
 
         $this->assertSame(1, $sync->syncTraktToPhlix('default'));
+
+        $calls = $db->getCalls();
+        $this->assertCount(2, $calls);
+        $this->assertStringContainsString(
+            'WHERE id IN (?)',
+            $calls[1]['sql'],
+            'the metadata sizing read must ride the batched IN() prefetch, not a per-entry query'
+        );
+        $this->assertSame(['local-id-x'], $calls[1]['params']);
     }
 
     /**
@@ -584,7 +596,7 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => 'local-id-123', 'ext_id' => '123']],
-            [['metadata_json' => null]],
+            [['id' => 'local-id-123', 'metadata_json' => null]], // batched prefetch row
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
@@ -695,5 +707,132 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
         $sync = $this->createSync($api, $watchHistory);
 
         $this->assertTrue($sync->syncPhlixToTrakt('media-id', 'not-a-date', null));
+    }
+
+    // --- S-trakt-06: loud drops + unified id comparison ----------------------
+
+    /**
+     * @param list<mixed> $args
+     */
+    private function invokePrivate(TraktHistorySync $sync, string $method, array $args): mixed
+    {
+        $ref = new \ReflectionMethod(TraktHistorySync::class, $method);
+        $ref->setAccessible(true);
+
+        return $ref->invoke($sync, ...$args);
+    }
+
+    /**
+     * CONSEQUENCE (phlix-trakt-013): unresolved entries used to vanish behind
+     * a bare `continue` — items_written:0 from silent drops was
+     * indistinguishable from items_written:0 because there was genuinely
+     * nothing new. Drops are now counted, warned with the count, and
+     * surfaced in the tick summary alongside items_written.
+     */
+    public function testUnresolvedHistoryEntriesAreSurfacedInTheTickSummary(): void
+    {
+        // One non-array entry + one entry whose external id resolves to nothing.
+        $traktHistory = [
+            'not-an-entry',
+            ['movie' => ['ids' => ['tmdb' => 999]], 'watched_at' => '2024-04-01T00:00:00Z'],
+        ];
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+        $db = new TestableConnection();
+        $db->setResults([[], []]); // pass 1: no rows; LIKE fallback: no rows
+
+        $warnings = [];
+        $infos = [];
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->method('warning')->willReturnCallback(
+            /** @param array<string, mixed> $context */
+            static function (string $message, array $context = []) use (&$warnings): void {
+                $warnings[] = ['message' => $message, 'context' => $context];
+            }
+        );
+        $logger->method('info')->willReturnCallback(
+            /** @param array<string, mixed> $context */
+            static function (string $message, array $context = []) use (&$infos): void {
+                $infos[] = ['message' => $message, 'context' => $context];
+            }
+        );
+
+        $watchHistory = $this->createMock(WatchHistory::class);
+        $watchHistory->expects($this->never())->method('updateProgress');
+
+        $sync = new TraktHistorySync(
+            $api,
+            $watchHistory,
+            new TraktSettings(
+                accessToken: 'a',
+                refreshToken: 'r',
+                username: 'wm-summary-user',
+                syncEnabled: true,
+            ),
+            $db,
+            $logger
+        );
+
+        $this->assertSame(0, $sync->syncTraktToPhlix('default'));
+
+        $dropWarnings = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => ($w['context']['items_unresolved'] ?? null) === 2
+        ));
+        $this->assertNotEmpty($dropWarnings, 'a tick that dropped entries must warn with the drop count');
+
+        $summary = null;
+        foreach ($infos as $entry) {
+            if (str_contains($entry['message'], 'completed Trakt')) {
+                $summary = $entry['context'];
+            }
+        }
+        $this->assertNotNull($summary, 'the tick must still publish its summary line');
+        $this->assertArrayHasKey(
+            'items_unresolved',
+            $summary,
+            'items_written:0 must be distinguishable from a silent-drop tick'
+        );
+        $this->assertSame(2, $summary['items_unresolved']);
+    }
+
+    /**
+     * CONSEQUENCE (phlix-trakt-007 / phlix-trakt-013): the batch resolver and
+     * the single lookup compared external ids under DIFFERENT rules — the
+     * raw JSON_EXTRACT vs string-parameter comparison is not symmetric for
+     * numeric-typed stored or payload ids, so which shape of metadata
+     * matched depended on which code path ran first. Both paths must compare
+     * in the JSON_UNQUOTE string domain and resolve identically.
+     */
+    public function testBatchAndSingleIdLookupsCompareInTheSameQuotedDomain(): void
+    {
+        $db = new TestableConnection();
+        $db->setResults([[['id' => 'm1', 'ext_id' => '123']]]);
+        $sync = $this->createSync(db: $db);
+
+        /** @var array<array-key, string|null> $batch */
+        $batch = $this->invokePrivate($sync, 'resolveMediaItemIdsBatch', [
+            ['k0' => ['movie' => ['ids' => ['tmdb' => 123]]]], // numeric-typed payload id
+        ]);
+        $this->assertSame(['k0' => 'm1'], $batch);
+        $this->assertStringContainsString(
+            'WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) IN (?)',
+            $db->getCalls()[0]['sql'],
+            'the batch IN list must compare in the unquoted string domain'
+        );
+
+        $db2 = new TestableConnection();
+        $db2->setResults([[['id' => 'm1']]]);
+        $sync2 = $this->createSync(db: $db2);
+
+        $single = $this->invokePrivate($sync2, 'findMediaItemIdByExternalId', ['tmdb', '123']);
+        $this->assertSame('m1', $single);
+        $this->assertStringContainsString(
+            'WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) = ?',
+            $db2->getCalls()[0]['sql'],
+            'the single lookup must apply the identical comparison rule as the batch path'
+        );
     }
 }
