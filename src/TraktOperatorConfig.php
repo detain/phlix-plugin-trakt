@@ -48,22 +48,26 @@ use Phlix\Admin\SettingsRepository;
  * run once its embedded copy is deleted.
  *
  * In THIS repo the sole production caller is {@see TraktPlugin::loadConfig()},
- * routed through {@see self::load()} with a null settings handle: the shared
- * include/normalization, no overlay (the plugin holds no
- * `Phlix\Admin\SettingsRepository`; its {@see TraktSettingsRepository} is a
- * different store — the per-plugin `plugins.settings_json` tier).
+ * routed through {@see self::load()}. Since phlix-trakt-003 the plugin hands
+ * over a container-resolved `Phlix\Admin\SettingsRepository` when its host
+ * binds one (absent → null → config/env tiers only), and the environment
+ * tier is read HERE, inside the shared class — because in a vendored install
+ * the production file path resolves ABOVE the server root and the file tier
+ * never loads, so env is the only tier such an install can actually reach.
+ * {@see TraktSettingsRepository} is a different store (the per-plugin
+ * `plugins.settings_json` tier) and overrides nothing.
  * `tests/Unit/TraktLoadConfigRoutingTest.php` pins that the plugin read and
- * this class resolve the same shape and cannot drift. The split-brain story
- * above remains TRUE of the plugin path across the plugin/host boundary
- * until consolidation lands: the host's own controller still describes the
- * plugin as reading "the same config file with NO overlay at all".
+ * this class resolve the same shape and cannot drift.
  *
  * ## Precedence
  *
  * A saved setting BEATS the environment variable, which beats the file
  * literal. That is the same (initially surprising) ordering the rest of this
- * settings program established — `config/scrobblers/trakt.php` reads `getenv()`
- * at include time, and the DB overlay is applied afterwards.
+ * settings program established — in a host install
+ * `config/scrobblers/trakt.php` already reads `getenv()` at include time, and
+ * the DB overlay is applied afterwards; the env tier {@see self::applyEnv()}
+ * reproduces that ordering for every install, vendored or not. An empty env
+ * value counts as unset, never as a blanking override.
  *
  * An override is applied only when it is a **non-empty string**, so clearing a
  * field in the admin UI falls back to the environment rather than blanking the
@@ -92,7 +96,74 @@ final class TraktOperatorConfig
     ];
 
     /**
-     * Include the config file (if present) and overlay admin-saved settings.
+     * Maps environment variable names to the local config keys they set.
+     *
+     * The names mirror the host's `config/scrobblers/trakt.php` (which reads
+     * them at include time), so the same deployment env works for both
+     * install shapes. `TRAKT_SYNC_INTERVAL` is deliberately absent: the sync
+     * cadence is a per-plugin setting
+     * ({@see TraktSettings::$syncIntervalMinutes}), same law as the admin
+     * map above. Added by phlix-trakt-003: the plugin's file path is dead in
+     * vendored installs, so the environment is read HERE, not only inside a
+     * host file that never loads there.
+     *
+     * @var array<string, string>
+     */
+    public const ENV_KEY_MAP = [
+        'TRAKT_CLIENT_ID'             => 'client_id',
+        'TRAKT_CLIENT_SECRET'         => 'client_secret',
+        'TRAKT_REDIRECT_URI'          => 'redirect_uri',
+        'TRAKT_TOKEN_ENCRYPTION_KEY'  => 'token_encryption_key',
+    ];
+
+    /**
+     * Read one environment value across the three PHP channels.
+     *
+     * getenv() is the real process environment; the $_ENV/$_SERVER mirrors are
+     * consulted too because SAPIs gate them via `variables_order`. An empty
+     * string (or false/unset) is NOT an override — it reads as unset, so a
+     * half-populated deployment can never blank a working credential.
+     *
+     * @param string $name Variable name
+     *
+     * @return string|null The non-empty value, or null when unset/empty.
+     */
+    public static function envValue(string $name): ?string
+    {
+        $raw = getenv($name);
+        if ($raw === false || $raw === '') {
+            $raw = $_ENV[$name] ?? $_SERVER[$name] ?? null;
+        }
+
+        return is_string($raw) && $raw !== '' ? $raw : null;
+    }
+
+    /**
+     * Overlay the environment tier on top of an already-loaded config array.
+     *
+     * @param array<string, mixed> $config
+     *
+     * @return array<string, mixed>
+     */
+    public static function applyEnv(array $config): array
+    {
+        foreach (self::ENV_KEY_MAP as $envName => $configKey) {
+            $value = self::envValue($envName);
+            if ($value !== null) {
+                $config[$configKey] = $value;
+            }
+        }
+
+        return $config;
+    }
+
+    /**
+     * Resolve the operator config through all three tiers.
+     *
+     * Order of application (later beats earlier):
+     *  1. the config file (when present and array-returning);
+     *  2. the environment tier ({@see self::applyEnv()});
+     *  3. admin-saved `server_settings` ({@see self::applyOverrides()}).
      *
      * @param string                  $configFile Absolute path to `config/scrobblers/trakt.php`
      * @param SettingsRepository|null $settings   When null, the file/env values are
@@ -113,6 +184,8 @@ final class TraktOperatorConfig
                 $config = $loaded;
             }
         }
+
+        $config = self::applyEnv($config);
 
         return self::applyOverrides($config, $settings);
     }

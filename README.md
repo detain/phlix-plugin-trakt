@@ -178,6 +178,46 @@ together are the plugin's configured state):
 > documents that layer, and its `token_encryption_key` is what the plugin
 > uses to encrypt OAuth tokens at rest.
 
+### Credential resolution tiers
+
+The plugin resolves its operator credentials through three tiers, lowest
+precedence first:
+
+1. **Config file** — `<phlix>/config/scrobblers/trakt.php` (`client_id`,
+   `client_secret`, `redirect_uri`, `token_encryption_key`).
+2. **Environment** — `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`,
+   `TRAKT_REDIRECT_URI`, `TRAKT_TOKEN_ENCRYPTION_KEY`. These are read by
+   the plugin itself (via `getenv()`, then `$_ENV`, then `$_SERVER`), so
+   they work in **any** install shape; an empty value counts as unset.
+3. **Admin Settings** — `trakt.client_id`, `trakt.client_secret`,
+   `trakt.redirect_uri`, applied when the host binds its
+   `Phlix\Admin\SettingsRepository` implementation in the plugin
+   container.
+
+A saved admin value beats an environment value; an environment value beats
+a file literal. The file path itself resolves relative to the plugin's
+placement — under a standard host install it lands on the server file
+above, but where that path does not exist the env and admin tiers still
+supply everything needed to initialize the Trakt API client.
+
+### What a plugin install must provide for persistence
+
+Resolving credentials makes scrobbling and sync run; **saving** the OAuth
+tokens needs a persistence writer, because the plugin never writes the
+server's database by itself:
+
+- Bind a `Phlix\Plugin\Trakt\TraktSettingsRepository` implementation in
+  the plugin container to persist settings and rotated tokens. Without
+  it the plugin refuses token refresh once a link exists (PG-139) and
+  refuses to establish a new encrypted link without a key (TRK-4) —
+  fail-safe by design: Trakt one-time-rotates refresh tokens, and
+  rotating one into memory that cannot be persisted destroys the link.
+- Bind a `Phlix\Contract\TokenCipher` implementation, or provide
+  `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the config
+  file entry) — either one lets the plugin encrypt new links at rest.
+  With a pre-existing link and no cipher the plugin keeps storing it
+  unencrypted and says so in the log.
+
 ## Rate Limits and Scheduling
 
 Trakt throttles by request rate and answers HTTP 429 with a

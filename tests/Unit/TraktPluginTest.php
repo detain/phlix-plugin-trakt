@@ -24,6 +24,27 @@ use Psr\Log\NullLogger;
 
 final class TraktPluginTest extends TestCase
 {
+    /**
+     * TRAKT_* names quarantined for the phlix-trakt-003 env-tier pins
+     * (see setUp/tearDown); TRAKT_SYNC_INTERVAL is cleared for hygiene.
+     *
+     * @var list<string>
+     */
+    private const QUARANTINED_ENV_NAMES = [
+        'TRAKT_CLIENT_ID',
+        'TRAKT_CLIENT_SECRET',
+        'TRAKT_REDIRECT_URI',
+        'TRAKT_TOKEN_ENCRYPTION_KEY',
+        'TRAKT_SYNC_INTERVAL',
+    ];
+
+    /**
+     * Values captured before quarantine, replayed verbatim on teardown.
+     *
+     * @var array<string, string|false>
+     */
+    private array $envSnapshot = [];
+
     public function testSubscribedEventsReturnsExpectedEvents(): void
     {
         $plugin = new TraktPlugin(new TraktSettings(), new NullLogger());
@@ -2007,6 +2028,145 @@ final class TraktPluginTest extends TestCase
 
         $this->assertSame(1, $api->refreshCalls, 'the recovery attempts one exchange');
         $this->assertSame(1, $api->addToHistoryCalls, 'an unrecoverable credential must not be re-grinded');
+    }
+
+    // ------------------------------------------------------------------
+    // phlix-trakt-003 — vendored-install resolution: credentials, cipher
+    // and the persistence writer must resolve WITHOUT the host config
+    // file tier (the <srv>/vendor path resolves above the server root).
+    // ------------------------------------------------------------------
+
+    public function testEnvOnlyOperatorConfigInitializesApiWithoutAnyHostFile(): void
+    {
+        $this->setTraktEnv('TRAKT_CLIENT_ID', 'env-id');
+        $this->setTraktEnv('TRAKT_CLIENT_SECRET', 'env-secret');
+
+        // Bare plugin, sparse container: no file tier exists at this venue
+        // (the production default path resolves ABOVE the server root in a
+        // vendored install — the very shape of the finding), no api seam,
+        // no admin store. The env tier alone must let initApi() construct
+        // the real client; before phlix-trakt-003 the plugin sat inert with
+        // a null api and one warning.
+        $plugin = new TraktPlugin();
+        $plugin->onEnable(new StubContainer([]));
+
+        $apiProp = new \ReflectionClass($plugin);
+        $api = $apiProp->getProperty('api');
+        $api->setAccessible(true);
+
+        $this->assertInstanceOf(TraktApi::class, $api->getValue($plugin));
+    }
+
+    public function testVendoredInstallPersistsRotatedTokensEncryptedViaEnvCipherAndContainerWriter(): void
+    {
+        $this->setTraktEnv('TRAKT_CLIENT_ID', 'env-id');
+        $this->setTraktEnv('TRAKT_CLIENT_SECRET', 'env-secret');
+        $this->setTraktEnv('TRAKT_TOKEN_ENCRYPTION_KEY', base64_encode(random_bytes(32)));
+
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+        $api->refreshResult = [
+            'access_token' => 'rotated-access',
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 7200,
+        ];
+
+        // The persistence writer arrives through the CONTAINER (the vendored
+        // host's only route to it), and the cipher through the ENV tier —
+        // no file tier, no repository/cipher constructor seams.
+        $settings = $this->expiredSettings();
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api);
+        $container = new StubContainer([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+            TraktSettingsRepository::class => $repo,
+        ]);
+        $plugin->onEnable($container);
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertSame(1, $api->refreshCalls, 'expired token must refresh');
+        $this->assertNotEmpty($repo->saved, 'container-resolved writer must persist');
+
+        $last = $repo->saved[count($repo->saved) - 1];
+        // The env key is what made this persist lawful AND encrypted: with no
+        // cipher the pre-existing-link path stores plaintext (warn-and-store),
+        // which is exactly what these two assertions convict.
+        $this->assertStringStartsWith('v1:', $last['access_token']);
+        $this->assertNotSame('rotated-access', $last['access_token']);
+
+        $cipherProp = new \ReflectionClass($plugin);
+        $cipher = $cipherProp->getProperty('tokenCipher');
+        $cipher->setAccessible(true);
+        $this->assertInstanceOf(TokenCipher::class, $cipher->getValue($plugin));
+        $this->assertSame(
+            'rotated-access',
+            $cipher->getValue($plugin)->decrypt($last['access_token'])
+        );
+    }
+
+    public function testAdminSettingsOverlayResolvedFromContainerBeatsEnvTier(): void
+    {
+        $this->setTraktEnv('TRAKT_CLIENT_ID', 'env-id');
+
+        $adminStore = new \Phlix\Admin\SettingsRepository([
+            'trakt.client_id' => ['value' => 'db-id', 'value_type' => 'string'],
+        ]);
+
+        // A host that binds Phlix\Admin\SettingsRepository gets the saved
+        // admin Settings applied on the PLUGIN path too (pre phlix-trakt-003
+        // the plugin always routed with a null handle — the split brain the
+        // finding names). No file tier needed.
+        $plugin = new TraktPlugin();
+        $plugin->onEnable(new StubContainer([
+            \Phlix\Admin\SettingsRepository::class => $adminStore,
+        ]));
+
+        $load = new \ReflectionMethod($plugin, 'loadConfig');
+        $load->setAccessible(true);
+        $result = $load->invoke($plugin, '/nonexistent/trakt_config_test.php');
+
+        $this->assertSame('db-id', $result['client_id'], 'saved setting must beat the env tier');
+    }
+
+    /**
+     * Publish a TRAKT_* value on every channel the env tier reads.
+     *
+     * @param string $name  Variable name
+     * @param string $value Value
+     */
+    private function setTraktEnv(string $name, string $value): void
+    {
+        putenv($name . '=' . $value);
+        $_ENV[$name] = $value;
+        $_SERVER[$name] = $value;
+    }
+
+    protected function setUp(): void
+    {
+        $this->envSnapshot = [];
+
+        foreach (self::QUARANTINED_ENV_NAMES as $name) {
+            $this->envSnapshot[$name] = getenv($name);
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->envSnapshot as $name => $value) {
+            if ($value === false) {
+                putenv($name);
+            } else {
+                putenv($name . '=' . $value);
+            }
+
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+
+        $this->envSnapshot = [];
     }
 
     /**

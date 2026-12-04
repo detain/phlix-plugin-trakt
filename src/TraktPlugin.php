@@ -159,6 +159,18 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private ?SettingsRepository $syncStateStore = null;
 
     /**
+     * Admin settings store used as the OVERLAY source for operator config
+     * reads (phlix-trakt-003), resolved once by wireServices() via
+     * {@see self::resolveAdminOverlay()}. Distinct from
+     * {@see self::$syncStateStore}: the overlay leg needs only the read
+     * (getOverride), not the write bookkeeping, so the two roles are resolved
+     * separately even though a full host store satisfies both. Null when the
+     * host binds no usable `Phlix\Admin\SettingsRepository` — the plugin then
+     * resolves credentials from the file/env tiers alone.
+     */
+    private ?SettingsRepository $adminOverlay = null;
+
+    /**
      * Host container cached by onEnable() so a live settings re-save can
      * re-arm the periodic timer without a process restart (finding
      * phlix-trakt-033).
@@ -446,6 +458,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->db = null;
         }
 
+        // phlix-trakt-003: resolve the admin overlay source BEFORE the cipher
+        // fallback and initApi() below — both route through loadConfig(), and
+        // the overlay must be in place for their reads to see admin-saved
+        // credentials.
+        $this->resolveAdminOverlay($container);
+
         $this->resolveSettingsRepository($container);
         $this->resolveTokenCipher($container);
 
@@ -478,6 +496,47 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         // WIRE: construct the API client only (no auth exchange, no request).
         $this->initApi();
+    }
+
+    /**
+     * Resolve the optional admin settings store used for the operator-config
+     * OVERLAY tier (phlix-trakt-003).
+     *
+     * Mirrors the plugin's existing optional-service pattern (sparse
+     * container → degrade to null with a warning, onEnable never throws).
+     * Unlike {@see self::resolveSyncStateStore()} — which demands the full
+     * read/write contract for scheduler bookkeeping — this leg is read-only:
+     * config resolution needs getOverride() alone, so a store missing the
+     * write leg still supplies admin-saved credentials rather than silently
+     * reverting the plugin to the inert file-only path.
+     *
+     * @param ContainerInterface $container Host PSR-11 container
+     *
+     * @return void
+     */
+    private function resolveAdminOverlay(ContainerInterface $container): void
+    {
+        if ($this->adminOverlay !== null) {
+            return;
+        }
+
+        try {
+            if ($container->has(SettingsRepository::class) !== true) {
+                return;
+            }
+
+            $store = $container->get(SettingsRepository::class);
+
+            if ($store instanceof SettingsRepository && method_exists($store, 'getOverride')) {
+                $this->adminOverlay = $store;
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'Trakt plugin: admin settings store unavailable; operator config resolves from file/env tiers only',
+                ['error' => $e->getMessage()]
+            );
+            $this->adminOverlay = null;
+        }
     }
 
     /**
@@ -560,6 +619,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->warning(
                 'Trakt plugin: no token encryption key; an existing link keeps storing OAuth tokens unencrypted'
                 . ' and a NEW link will be refused until a key is configured'
+                . ' (set TRAKT_TOKEN_ENCRYPTION_KEY, the token_encryption_key config entry,'
+                . ' or bind a TokenCipher implementation)'
             );
         }
     }
@@ -2205,34 +2266,34 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Load the operator's Trakt file/env configuration.
+     * Load the operator's Trakt file/env configuration, with the admin
+     * Settings overlay applied when the host binds a usable store.
      *
-     * The include and its normalization run through the shared
-     * {@see TraktOperatorConfig::load()} with an explicit null settings
-     * repository — the same no-overlay call shape the host uses for its
-     * deliberate config/env-only read (its Application wiring resolves the
-     * token-encryption key without server_settings). This keeps the plugin's
-     * config read on the single normalizing source, so the include semantics
-     * cannot drift from the shared class again.
+     * The include, the environment tier and the overlay all run through the
+     * shared {@see TraktOperatorConfig::load()} — the single normalizing
+     * source, so the plugin's config read cannot drift from it again. The
+     * overlay handle comes from {@see self::resolveAdminOverlay()} (wire-time
+     * container resolution): null when the host binds no
+     * `Phlix\Admin\SettingsRepository`, which leaves file/env as the live
+     * tiers — the same deliberate config/env-only call shape the host uses
+     * for its token-key wiring.
      *
-     * The admin-settings overlay is NOT applied here: the plugin context
-     * holds no Phlix\Admin\SettingsRepository handle (its own
-     * {@see TraktSettingsRepository} persists the per-plugin
-     * plugins.settings_json store — a different tier), so admin-saved
-     * credentials reach the host's OAuth path only. Closing that remaining
-     * plugin/host split is the consolidation port's job (this package is
-     * the superset the host will run once its embedded copy is deleted),
-     * not something to change silently here — applying the overlay would
-     * alter credential resolution and needs its own deliberate lane.
+     * phlix-trakt-003 closed the split brain this method used to confess
+     * (overlay never applied on the plugin path, env only visible through a
+     * host file): admin-saved credentials now reach initApi() and the cipher
+     * fallback here too, and a vendored install where the file path below is
+     * dead still resolves its credentials and token_encryption_key from the
+     * environment.
      *
      * Path law (verbatim current behavior, deliberately unchanged):
      * dirname(__DIR__, 5) . '/config/scrobblers/trakt.php'. In a vendored
      * install (<srv>/vendor/detain/phlix-plugin-trakt/src) that resolves
-     * ABOVE the server root, so the file tier typically never loads and
-     * this method returns []. The host's own controller documents the same
-     * off-by-one class of bug (TraktOAuthController::configPath()); any
-     * future depth correction changes credential resolution and must be
-     * driven as a behavior change, not a drive-by.
+     * ABOVE the server root, so the file tier typically never loads — which
+     * is survivable now precisely because the env/overlay tiers do not depend
+     * on it. The host's own controller documents the same off-by-one class of
+     * bug (TraktOAuthController::configPath()); any future depth correction
+     * changes credential resolution and must be driven as a behavior change,
+     * not a drive-by.
      *
      * @param string|null $configFile Test seam; null keeps the production
      *                                default path above.
@@ -2243,7 +2304,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     {
         return TraktOperatorConfig::load(
             $configFile ?? dirname(__DIR__, 5) . '/config/scrobblers/trakt.php',
-            null
+            $this->adminOverlay
         );
     }
 }

@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
+use Phlix\Admin\SettingsRepository;
 use Phlix\Plugins\Scrobbler\Trakt\TraktOperatorConfig;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use PHPUnit\Framework\TestCase;
@@ -32,9 +33,77 @@ use ReflectionMethod;
  *  3. a non-array file normalizes to [] (teeth on the shared is_array
  *     guard; the raw include used to hand the caller whatever the file
  *     returned).
+ *
+ * phlix-trakt-003 added the env tier INSIDE the shared class so a vendored
+ * install (where the host file path resolves above the server root and the
+ * file tier never loads) resolves credentials and the token key from the
+ * environment. Those pins live below, in the same file, because the
+ * behavior-neutrality pins (1) above hold only under a cleared environment:
+ * setUp/tearDown quarantine the TRAKT_* names on both the getenv channel
+ * and the $_ENV/$_SERVER mirrors so no host-machine value can leak in.
  */
 final class TraktLoadConfigRoutingTest extends TestCase
 {
+    /**
+     * TRAKT_* names the plugin's env tier reads (plus siblings cleared for
+     * hygiene so a developer shell can never influence any pin here).
+     *
+     * @var list<string>
+     */
+    private const QUARANTINED_ENV_NAMES = [
+        'TRAKT_CLIENT_ID',
+        'TRAKT_CLIENT_SECRET',
+        'TRAKT_REDIRECT_URI',
+        'TRAKT_TOKEN_ENCRYPTION_KEY',
+        'TRAKT_SYNC_INTERVAL',
+    ];
+
+    /**
+     * Original values captured by setUp, replayed verbatim by tearDown
+     * (unset stays unset; a real value — including an empty string — is
+     * restored exactly as it was).
+     *
+     * @var array<string, string|false>
+     */
+    private array $envSnapshot = [];
+
+    protected function setUp(): void
+    {
+        $this->envSnapshot = [];
+
+        foreach (self::QUARANTINED_ENV_NAMES as $name) {
+            $this->envSnapshot[$name] = getenv($name);
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->envSnapshot as $name => $value) {
+            if ($value === false) {
+                putenv($name);
+            } else {
+                putenv($name . '=' . $value);
+            }
+
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+
+        $this->envSnapshot = [];
+    }
+
+    /**
+     * @param string $name    Environment variable name
+     * @param string $value   Value to publish on every read channel
+     */
+    private function setEnv(string $name, string $value): void
+    {
+        putenv($name . '=' . $value);
+        $_ENV[$name] = $value;
+        $_SERVER[$name] = $value;
+    }
+
     /**
      * @param string|null $configFile Test seam path; null exercises the
      *                                production default-path behavior.
@@ -76,10 +145,10 @@ final class TraktLoadConfigRoutingTest extends TestCase
         try {
             $result = $this->invokeLoadConfig($tmpFile);
 
-            // Behavior-neutrality pin: the old raw include returned this
-            // exact array; the routed read must not add, drop, or rewrite
-            // any key (no overlay handle exists in plugin context, so no
-            // server_settings values can leak in).
+            // Behavior-neutrality pin (under the quarantined environment):
+            // with no TRAKT_* values published and no admin handle, the
+            // routed read returns this exact array — the env/overlay tiers
+            // neither add, drop, nor rewrite any key.
             $this->assertSame([
                 'client_id' => 'file-id',
                 'client_secret' => 'file-secret',
@@ -135,8 +204,80 @@ final class TraktLoadConfigRoutingTest extends TestCase
         // in this checkout or in CI, so the production read resolves to [].
         // (The path depth itself is a reported host-defect: in a vendored
         // install it resolves ABOVE the server root — see the loadConfig()
-        // method docblock; correcting it changes credential resolution and
-        // is deliberately NOT this lane's cure.)
+        // method docblock; correcting the PATH is deliberately NOT this
+        // lane's cure — the env tier below makes the dead path survivable.)
         $this->assertSame([], $this->invokeLoadConfig(null));
+    }
+
+    // ------------------------------------------------------------------
+    // phlix-trakt-003: env tier — a vendored install must resolve
+    // credentials and the token key WITHOUT any host config file.
+    // ------------------------------------------------------------------
+
+    public function testEnvTierResolvesCredentialsWithoutAnyFile(): void
+    {
+        $this->setEnv('TRAKT_CLIENT_ID', 'env-id');
+        $this->setEnv('TRAKT_CLIENT_SECRET', 'env-secret');
+        $this->setEnv('TRAKT_REDIRECT_URI', 'https://env.test/callback');
+        $this->setEnv('TRAKT_TOKEN_ENCRYPTION_KEY', 'env-key');
+
+        // No file tier: a missing path (the vendored-install shape — the
+        // production default path resolves ABOVE the server root there).
+        $result = $this->invokeLoadConfig('/nonexistent/trakt_config_test.php');
+
+        $this->assertSame([
+            'client_id' => 'env-id',
+            'client_secret' => 'env-secret',
+            'redirect_uri' => 'https://env.test/callback',
+            'token_encryption_key' => 'env-key',
+        ], $result);
+    }
+
+    public function testEnvValueBeatsFileLiteral(): void
+    {
+        $this->setEnv('TRAKT_CLIENT_ID', 'env-id');
+
+        $tmpFile = $this->writeTempConfig('<?php return [\'client_id\' => \'file-id\'];');
+
+        try {
+            $result = $this->invokeLoadConfig($tmpFile);
+
+            $this->assertSame('env-id', $result['client_id']);
+        } finally {
+            unlink($tmpFile);
+        }
+    }
+
+    public function testEmptyEnvValueNeverOverridesTheFileLiteral(): void
+    {
+        // An EMPTY env var is "unset", not "override with blank": blanking
+        // the environment must fall back to the file, never wipe a real
+        // credential (same law the saved-override tier applies).
+        $this->setEnv('TRAKT_CLIENT_ID', '');
+
+        $tmpFile = $this->writeTempConfig('<?php return [\'client_id\' => \'file-id\'];');
+
+        try {
+            $result = $this->invokeLoadConfig($tmpFile);
+
+            $this->assertSame('file-id', $result['client_id']);
+        } finally {
+            unlink($tmpFile);
+        }
+    }
+
+    public function testSavedAdminSettingBeatsTheEnvTier(): void
+    {
+        $this->setEnv('TRAKT_CLIENT_ID', 'env-id');
+
+        $settings = new SettingsRepository([
+            'trakt.client_id' => ['value' => 'db-id', 'value_type' => 'string'],
+        ]);
+
+        // The full precedence law on the shared class, in one call:
+        // saved setting > environment > file literal.
+        $result = TraktOperatorConfig::load('/nonexistent/trakt_config_test.php', $settings);
+
+        $this->assertSame('db-id', $result['client_id']);
     }
 }
