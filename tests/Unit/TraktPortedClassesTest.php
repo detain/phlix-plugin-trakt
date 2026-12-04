@@ -22,6 +22,55 @@ use PHPUnit\Framework\TestCase;
  */
 final class TraktPortedClassesTest extends TestCase
 {
+    /**
+     * Same quarantine idiom as TraktLoadConfigRoutingTest / TraktPluginTest:
+     * the env tier of TraktOperatorConfig::load() is process-global, so the
+     * exact-shape pins below must run invisible to any TRAKT_* the host
+     * exports (sweeps, developer boxes, CI matrix additions).
+     */
+    private const QUARANTINED_ENV_NAMES = [
+        'TRAKT_CLIENT_ID',
+        'TRAKT_CLIENT_SECRET',
+        'TRAKT_REDIRECT_URI',
+        'TRAKT_TOKEN_ENCRYPTION_KEY',
+        'TRAKT_SYNC_INTERVAL',
+    ];
+
+    /**
+     * Original values captured by setUp, replayed verbatim by tearDown
+     * (unset stays unset; a real value — including an empty string — is
+     * restored exactly as it was).
+     *
+     * @var array<string, string|false>
+     */
+    private array $envSnapshot = [];
+
+    protected function setUp(): void
+    {
+        $this->envSnapshot = [];
+
+        foreach (self::QUARANTINED_ENV_NAMES as $name) {
+            $this->envSnapshot[$name] = getenv($name);
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->envSnapshot as $name => $value) {
+            if ($value === false) {
+                putenv($name);
+            } else {
+                putenv($name . '=' . $value);
+            }
+
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+
+        $this->envSnapshot = [];
+    }
+
     // --- TraktRateLimitException -------------------------------------------
 
     public function testRateLimitExceptionExtendsApiExceptionWith429AndRetryAfter(): void

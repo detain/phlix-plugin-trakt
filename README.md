@@ -206,15 +206,17 @@ Resolving credentials makes scrobbling and sync run; **saving** the OAuth
 tokens needs a persistence writer, because the plugin never writes the
 server's database by itself:
 
-- Bind a `Phlix\Plugin\Trakt\TraktSettingsRepository` implementation in
-  the plugin container to persist settings and rotated tokens. Without
+- Bind a `Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository`
+  implementation in the plugin container to persist settings and rotated
+  tokens. Without
   it the plugin refuses token refresh once a link exists (PG-139) and
   refuses to establish a new encrypted link without a key (TRK-4) —
   fail-safe by design: Trakt one-time-rotates refresh tokens, and
   rotating one into memory that cannot be persisted destroys the link.
-- Bind a `Phlix\Contract\TokenCipher` implementation, or provide
-  `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the config
-  file entry) — either one lets the plugin encrypt new links at rest.
+- Bind a `Phlix\Plugins\Scrobbler\Trakt\TokenCipher` implementation, or
+  provide `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the
+  config file entry) — either one lets the plugin encrypt new links at
+  rest.
   With a pre-existing link and no cipher the plugin keeps storing it
   unencrypted and says so in the log.
 
