@@ -25,7 +25,7 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  *
  * The same boundary also strips ASCII control characters (every byte
  * below 0x20 — CR, LF, NUL, TAB, ESC, … — plus DEL 0x7f) before the
- * length is measured (TRK-5): a remote CR/LF would otherwise forge a
+ * length is measured (TRK-S5): a remote CR/LF would otherwise forge a
  * second log line, and an ESC sequence would repaint the operator's
  * terminal when the log is tailed.
  *

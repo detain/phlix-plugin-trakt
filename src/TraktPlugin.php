@@ -179,8 +179,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Host container cached by onEnable() so a live settings re-save can
-     * re-arm the periodic timer without a process restart (finding
-     * phlix-trakt-033).
+     * re-arm the periodic timer without a process restart (S-trakt-14).
      *
      * Set ONLY on the host-lifecycle onEnable() path — never by the lazy
      * wireServices() self-wire (TRK-1). Null before onEnable(): the host
@@ -276,7 +275,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * When the host re-delivers settings to a resident (already-enabled)
      * plugin and the `sync_interval_minutes` cadence moved, the periodic
      * timer is cancelled and re-armed here so the new interval takes
-     * effect live, without a restart (finding phlix-trakt-033). Before
+     * effect live, without a restart (S-trakt-14). Before
      * onEnable() has run there is no cached container and nothing to
      * re-arm — the boot pass just stages settings for onEnable().
      *
@@ -290,7 +289,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     {
         // Capture the pre-hydration arming state — cadence AND the three-field
         // gate schedulePeriodicSync() checks — so a live re-save below can
-        // detect what actually moved (phlix-trakt-033).
+        // detect what actually moved (S-trakt-14).
         $previousMinutes = $this->settings->syncIntervalMinutes;
         $previousGate = $this->enabled
             && $this->settings->isConfigured()
@@ -404,7 +403,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // later, inside runScheduledSync(), never here at boot. Arming is
         // host-lifecycle-only: the lazy self-wire in syncHistoryFromTrakt()
         // uses wireServices() and never reaches this line (TRK-1) — which is
-        // also why armContainer is cached HERE and nowhere else (phlix-trakt-033).
+        // also why armContainer is cached HERE and nowhere else (S-trakt-14).
         $this->armContainer = $container;
         $this->schedulePeriodicSync($container);
     }
@@ -640,7 +639,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * arms) and drops the lazily-built repository collaborators. The cached
      * arm container is dropped too: re-arming from configure() is only ever
      * legitimate after a fresh onEnable(), never against a stale disabled
-     * lifecycle (phlix-trakt-033). The
+     * lifecycle (S-trakt-14). The
      * constructor-injected services ({@see self::$api}, {@see self::$settings},
      * the token cipher and the settings repository) and the container-resolved
      * {@see self::$db} intentionally survive: they are stateless per call and hold no

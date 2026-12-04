@@ -37,7 +37,7 @@ class TraktApi
     private const BASE_URL = 'https://api.trakt.tv';
 
     /**
-     * Public web host that owns the OAuth authorize page (phlix-trakt-030).
+     * Public web host that owns the OAuth authorize page (S-trakt-09).
      *
      * The authorize flow used to ride the API host and rely on an
      * UNDOCUMENTED 301 from api.trakt.tv to trakt.tv. That redirect is a
@@ -340,7 +340,7 @@ class TraktApi
      * leaves the wire. A slug alone is presentable but NOT counted as
      * resolvable — matching the historic gate semantics verbatim.
      *
-     * An empty-string id is as unresolvable as a missing one (TRK-8): a
+     * An empty-string id is as unresolvable as a missing one (TRK-S8): a
      * bare `??` chain only skips null, so `'imdb_id' => ''` used to pass
      * the gate and ship a doomed payload. Every id is normalized through
      * resolvableId() first, so both coalesce chains (and the payload
@@ -431,7 +431,7 @@ class TraktApi
     }
 
     /**
-     * Normalize one external id for the resolvability gate (TRK-8).
+     * Normalize one external id for the resolvability gate (TRK-S8).
      *
      * Null and the empty string both mean "no id"; any other value is
      * passed through untouched (ints and non-empty strings alike).

@@ -173,7 +173,7 @@ class HttpClient implements HttpClientInterface
         if (!isset($this->asyncClients[$host])) {
             $this->asyncClients[$host] = new \Workerman\Http\Client([
                 'timeout' => $this->timeout,
-                // TRK-2: redirects are refused at the client level too (the
+                // TRK-S2: redirects are refused at the client level too (the
                 // per-request option below is the primary kill).
                 'max_redirect' => 0,
                 'context' => [
@@ -228,7 +228,7 @@ class HttpClient implements HttpClientInterface
         // CURLOPT_SSL_VERIFYHOST=2, HTTPS-only CURLOPT_PROTOCOLS) are the
         // reference; the scheme guard below mirrors its HTTPS-only law.
         //
-        // Contract split (TRK-2): CODE-ENFORCED here — the HTTPS-only scheme
+        // Contract split (TRK-S2): CODE-ENFORCED here — the HTTPS-only scheme
         // guard, the strict ssl context (verify_peer, verify_peer_name,
         // allow_self_signed=false, peer_name) handed to the client, and the
         // explicit max_redirect=0 option so a 3xx is never followed (the
@@ -242,7 +242,7 @@ class HttpClient implements HttpClientInterface
             throw new TraktApiException('Refusing non-HTTPS async request to ' . $url);
         }
 
-        // TRK-7: encode BEFORE anything is built or sent — an unencodable
+        // TRK-S7: encode BEFORE anything is built or sent — an unencodable
         // payload fails locally instead of going out as an empty body.
         $body = $method === 'POST' ? self::encodeRequestBody($data) : null;
 
@@ -356,7 +356,7 @@ class HttpClient implements HttpClientInterface
      */
     private function requestCurl(string $method, string $url, array $data, array $headers): array
     {
-        // TRK-7: encode BEFORE the handle exists — an unencodable payload
+        // TRK-S7: encode BEFORE the handle exists — an unencodable payload
         // fails locally instead of being POSTed with no body at all.
         $body = $method === 'POST' ? self::encodeRequestBody($data) : null;
 
@@ -432,7 +432,7 @@ class HttpClient implements HttpClientInterface
     /**
      * JSON-encode a request body, failing loud before anything is sent.
      *
-     * TRK-7: both transports used to swallow a json_encode() failure (e.g. an
+     * TRK-S7: both transports used to swallow a json_encode() failure (e.g. an
      * invalid UTF-8 title in a scrobble/history payload) — the async path
      * sent an empty string, the cURL path a bodiless POST — so Trakt answered
      * a malformed request and the caller saw a remote error for a local
@@ -518,7 +518,7 @@ class HttpClient implements HttpClientInterface
             return [];
         }
 
-        // TRK-6: a non-empty 2xx body that does not decode as JSON (truncated
+        // TRK-S6: a non-empty 2xx body that does not decode as JSON (truncated
         // transfer, HTML from a proxy/captive portal, middlebox garbage) is
         // NOT "success with no data" — mapping it to [] let callers record a
         // failed call as an empty success. Fail loud with the status code so
