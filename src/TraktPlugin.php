@@ -157,6 +157,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const SYNC_STATE_KEY = 'trakt.sync_last_run_at';
 
     /**
+     * phlix-trakt-011: every consumed HTTP 429 hint opens a defer window of
+     * Retry-After plus this floor. The floor keeps a sub-second (or absent)
+     * hint from becoming a hammer, and gives a sustained limiter breathing
+     * room even when Trakt advertises nothing meaningful.
+     */
+    public const RATE_LIMIT_BACKOFF_FLOOR_SEC = 60;
+
+    /**
      * Always an instance: the constructor coerces a null argument to
      * NullLogger (PG-002, review trakt srphp #16 — the nullable declaration
      * forced 37 dead `?->` call sites onto a property that can never be null).
@@ -226,6 +234,21 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * resolves credentials from the file/env tiers alone.
      */
     private ?SettingsRepository $adminOverlay = null;
+
+    /**
+     * phlix-trakt-011: end-of-window epoch for the most recent consumed
+     * HTTP 429 (Retry-After + {@see self::RATE_LIMIT_BACKOFF_FLOOR_SEC}).
+     *
+     * Process-lifetime static on purpose — the SAME law as
+     * {@see TraktHistorySync::$historyWatermarks}: resident workers run
+     * fresh plugin instances each tick, so a per-instance window could
+     * never defer the request that follows it. A limiter refusal applies
+     * to the whole process regardless of which instance reads the header,
+     * and the clock here is an ordinary wall clock (time()); the monotonic
+     * deadline law in {@see self::REFRESH_AWAIT_TIMEOUT_MS}'s regime guards
+     * await budgets, not cadence gates like this one.
+     */
+    private static ?int $rateLimitedUntil = null;
 
     /**
      * Host container cached by onEnable() so a live settings re-save can
@@ -1341,14 +1364,41 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                         'title' => $mediaItem->name,
                         'progress' => $progressPercent,
                     ]);
+                } catch (TraktRateLimitException $retry) {
+                    TraktPlugin::noteRateLimit($retry->retryAfter);
+
+                    $this->logger->warning(
+                        'Trakt plugin: scrobble ' . $action . ' failed after refresh retry (rate limited)',
+                        ['retry_after' => $retry->retryAfter]
+                    );
                 } catch (TraktApiException $retry) {
                     $this->logger->warning('Trakt plugin: scrobble ' . $action . ' failed after refresh retry', [
                         'error' => $retry->getMessage(),
                     ]);
                 }
             }
+        } catch (TraktRateLimitException $e) {
+            // phlix-trakt-011: the hint is consumed here — the defer window
+            // keeps the next pull/push/scrobble from re-hitting the limiter.
+            // Scrobbles themselves are ephemeral and drop by design.
+            self::noteRateLimit($e->retryAfter);
+
+            $this->logger->warning('Trakt plugin: scrobble ' . $action . ' rate limited; defer window noted', [
+                'retry_after' => $e->retryAfter,
+            ]);
         } catch (TraktApiException $e) {
             $this->logger->warning('Trakt plugin: scrobble ' . $action . ' failed', [
+                'error' => $e->getMessage(),
+            ]);
+        } catch (\Throwable $e) {
+            // phlix-trakt-024: parity with runScheduledSync()'s \Throwable
+            // arm. Engine errors escaping the API surface (host-side \Error
+            // across a seam, TypeError from a shimmed payload) used to be
+            // fatal in the event-loop regime — one-shot under a Workerman
+            // timer callback, worker-kill under Swoole. Logged and dropped:
+            // a scrobble is ephemeral, there is nothing to journal.
+            $this->logger->warning('Trakt plugin: scrobble ' . $action . ' failed unexpectedly', [
+                'exception' => get_class($e),
                 'error' => $e->getMessage(),
             ]);
         }
@@ -2530,6 +2580,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * so a stop-time revocation lost the completion credit with no recovery
      * ever attempted — and never told anyone.
      *
+     * phlix-trakt-014 (+011): a push that transiently fails — or that is
+     * skipped because an HTTP 429 defer window is open — is journaled via
+     * {@see self::queuePushForReplay()} and replayed on a later scheduled
+     * tick; Trakt's /sync/history endpoint is idempotent, so replay is
+     * safe. WatchHistory's local row is already persisted by the time this
+     * runs, so nothing Phlix-side is lost either way.
+     *
      * @param string $mediaItemId Media item ID
      *
      * @return void
@@ -2551,8 +2608,32 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $watchedAt = is_string($lastWatchedAt) ? $lastWatchedAt : 'now';
         $duration = is_numeric($durationTicks) ? (int) $durationTicks : null;
 
+        // phlix-trakt-011/014: inside an open 429 defer window, skip the
+        // attempt entirely and queue the completion for the next tick's
+        // replay instead of handing it to a known-active limiter.
+        if (self::rateLimitActive()) {
+            $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
+
+            $this->logger->debug(
+                'Trakt plugin: history push queued for replay — Trakt rate-limit window is active',
+                ['media_item_id' => $mediaItemId]
+            );
+
+            return;
+        }
+
         try {
-            $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+            if ($this->pushCompletedHistory($mediaItemId, $watchedAt, $duration)) {
+                TraktPushJournal::forget($mediaItemId);
+
+                return;
+            }
+
+            // phlix-trakt-014: false = the push was refused or transiently
+            // failed (a 429 inside the sync layer surfaces this way). On the
+            // old code that was the end of the item's story; now it is
+            // journaled for replay.
+            $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
 
             return;
         } catch (TraktAuthenticationException $e) {
@@ -2564,6 +2645,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                     ['media_item_id' => $mediaItemId]
                 );
 
+                $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
+
                 return;
             }
 
@@ -2571,12 +2654,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // Fresh sync on CURRENT settings — the rotated token lives
                 // in $this->settings now; a cached sync would replay the
                 // dead credential the refresh just replaced.
-                $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+                if ($this->pushCompletedHistory($mediaItemId, $watchedAt, $duration)) {
+                    TraktPushJournal::forget($mediaItemId);
+                } else {
+                    $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
+                }
             } catch (TraktAuthenticationException $retryAuth) {
                 $this->logger->error(
                     'Trakt plugin: history push still unauthorized after refresh; manual re-authorization required',
                     ['error' => $retryAuth->getMessage()],
                 );
+
+                // Keep it queued: the next scheduled tick runs credential
+                // recovery first, and the entry replays behind it.
+                $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
             }
         }
     }
@@ -2608,6 +2699,97 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $watchedAt,
             $durationTicks
         );
+    }
+
+    /**
+     * phlix-trakt-014: journal a completion push for replay on a later
+     * tick. Queueing is gated on sync actually being usable (configured +
+     * enabled) so a disabled plugin never accumulates entries; a journal
+     * overflow eviction is logged LOUD — dropping a queued completion is
+     * always worth hearing about.
+     */
+    private function queuePushForReplay(string $mediaItemId, string $watchedAt, ?int $durationTicks): void
+    {
+        if (!$this->settings->isConfigured() || !$this->settings->syncEnabled) {
+            return;
+        }
+
+        $evicted = TraktPushJournal::enqueue($mediaItemId, $watchedAt, $durationTicks);
+        if ($evicted !== null) {
+            $this->logger->warning('Trakt plugin: push journal full; dropped oldest queued completion', [
+                'dropped_media_item_id' => $evicted['mediaItemId'],
+                'dropped_queued_at' => $evicted['queuedAt'],
+            ]);
+        }
+    }
+
+    /**
+     * phlix-trakt-014: drain the replay journal — at most ONE attempt per
+     * entry per tick, and the drain stops the moment a fresh 429 re-opens
+     * the defer window (a failed entry simply stays queued until then).
+     *
+     * Trakt's /sync/history endpoint is idempotent, so a replay whose
+     * original push actually landed is a no-op rather than a double count.
+     * Entries that keep failing are dropped at
+     * {@see TraktPushJournal::MAX_ATTEMPTS} with an error log. Dead
+     * credentials are NOT a drop reason: the next tick's
+     * {@see self::ensureFreshToken()} recovery runs before the drain, so
+     * those entries simply stay queued with their attempts recorded.
+     * Never throws out into the scheduled tick.
+     */
+    private function replayPushJournal(): void
+    {
+        if (TraktPushJournal::count() === 0) {
+            return;
+        }
+
+        foreach (TraktPushJournal::entries() as $entry) {
+            if (self::rateLimitActive()) {
+                return;
+            }
+
+            try {
+                $pushed = $this->pushCompletedHistory(
+                    $entry['mediaItemId'],
+                    $entry['watchedAt'],
+                    $entry['durationTicks']
+                );
+            } catch (TraktAuthenticationException $e) {
+                $pushed = false;
+            } catch (\Throwable $e) {
+                $this->logger->warning('Trakt plugin: push replay attempt failed unexpectedly', [
+                    'exception' => get_class($e),
+                    'error' => $e->getMessage(),
+                ]);
+
+                $pushed = false;
+            }
+
+            if ($pushed) {
+                TraktPushJournal::forget($entry['mediaItemId']);
+
+                $this->logger->info('Trakt plugin: queued history completion replayed', [
+                    'media_item_id' => $entry['mediaItemId'],
+                ]);
+
+                continue;
+            }
+
+            $attempts = TraktPushJournal::registerAttempt($entry['mediaItemId']);
+            if ($attempts >= TraktPushJournal::MAX_ATTEMPTS) {
+                TraktPushJournal::forget($entry['mediaItemId']);
+
+                $this->logger->error('Trakt plugin: queued history completion dropped after repeated push failures', [
+                    'media_item_id' => $entry['mediaItemId'],
+                    'attempts' => $attempts,
+                ]);
+            } else {
+                $this->logger->warning('Trakt plugin: queued history push failed again; it stays journaled', [
+                    'media_item_id' => $entry['mediaItemId'],
+                    'attempts' => $attempts,
+                ]);
+            }
+        }
     }
 
     /**
@@ -2687,6 +2869,49 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         return ($now - $lastRunAt) >= max(0, $intervalSeconds);
+    }
+
+    /**
+     * phlix-trakt-011: consume a 429 hint by opening (or extending) the
+     * process-wide defer window: now + max(0, retryAfter) + the floor.
+     * Called from every arm that sees a {@see TraktRateLimitException},
+     * which is where the parsed hint used to die unconsumed.
+     */
+    public static function noteRateLimit(int $retryAfter, ?int $now = null): void
+    {
+        $now ??= time();
+        $until = $now + max(0, $retryAfter) + self::RATE_LIMIT_BACKOFF_FLOOR_SEC;
+
+        if ($until > (self::$rateLimitedUntil ?? 0)) {
+            self::$rateLimitedUntil = $until;
+        }
+    }
+
+    /**
+     * phlix-trakt-011: true while an HTTP 429 defer window is open. Pulls,
+     * scheduled ticks, pushes and the whole scrobble path consult this
+     * before touching the network.
+     */
+    public static function rateLimitActive(?int $now = null): bool
+    {
+        return self::$rateLimitedUntil !== null
+            && (int) ($now ?? time()) < self::$rateLimitedUntil;
+    }
+
+    /**
+     * The defer window's end (epoch), or null when no window was ever opened.
+     */
+    public static function rateLimitedUntil(): ?int
+    {
+        return self::$rateLimitedUntil;
+    }
+
+    /**
+     * @internal test seam — the process-lifetime window outlives any case.
+     */
+    public static function resetRateLimit(): void
+    {
+        self::$rateLimitedUntil = null;
     }
 
     /**
@@ -2921,6 +3146,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        // phlix-trakt-011: an open 429 window defers the whole tick —
+        // pulling now would only hit the limiter again. The tick is NOT
+        // stamped, so the next one retries by cadence rather than waiting
+        // out a full interval.
+        if (self::rateLimitActive()) {
+            $this->logger->debug(
+                'Trakt plugin: scheduled sync tick deferred — Trakt rate-limit window is active',
+                ['until' => self::rateLimitedUntil()]
+            );
+
+            return;
+        }
+
         // Shared-ledger due gate (finding phlix-trakt-002): consult the same
         // persisted completion stamp the host sweep maintains before doing
         // pull work. Unresolved store => ungated legacy tick (standalone).
@@ -2948,6 +3186,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 'error' => $e->getMessage(),
             ]);
         }
+
+        // phlix-trakt-014: drain any journaled completions once per tick
+        // after the pull — each entry gets one attempt, replayed through
+        // pushCompletedHistory (fresh sync per attempt, current token).
+        $this->replayPushJournal();
     }
 
     /**
@@ -2978,6 +3221,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private function pullHistoryWithAuthRecovery(string $profileId): int
     {
+        // phlix-trakt-011: the defer window is process-wide, so this gate
+        // covers BOTH pull entries — the scheduled tick and the on-demand
+        // syncHistoryFromTrakt(). Returning 0 here means "no items synced",
+        // the same contract the token-expiry skip already uses; the journal
+        // is drained in runScheduledSync() after the pull attempt.
+        if (self::rateLimitActive()) {
+            $this->logger->debug(
+                'Trakt plugin: history pull deferred — Trakt rate-limit window is active',
+                ['until' => self::rateLimitedUntil()]
+            );
+
+            return 0;
+        }
+
         if (!$this->ensureFreshToken()) {
             $this->logger->warning(
                 'Trakt plugin: history pull skipped; expired access token and refresh failed'

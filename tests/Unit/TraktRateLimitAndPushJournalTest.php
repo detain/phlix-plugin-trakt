@@ -1,0 +1,663 @@
+<?php
+
+/**
+ * S-trakt-08: 429 Retry-After becomes a real defer window (phlix-trakt-011),
+ * a rate-limited history walk keeps its fetched pages and freezes the
+ * watermark, failed/deferred completion pushes land in the replay journal
+ * (phlix-trakt-014), and escaped engine errors inside scrobbles are logged
+ * instead of reaching the event loop (phlix-trakt-024).
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
+
+use Phlix\Auth\WatchHistory;
+use Phlix\Media\Library\MediaItem;
+use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
+use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
+use Phlix\Plugins\Scrobbler\Trakt\TraktPushJournal;
+use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
+use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
+use Workerman\MySQL\Connection;
+use Workerman\Timer;
+
+#[AllowMockObjectsWithoutExpectations]
+final class TraktRateLimitAndPushJournalTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        Timer::reset();
+        TraktPlugin::resetRateLimit();
+        TraktPushJournal::resetForTests();
+        $this->resetWatermarks();
+    }
+
+    protected function tearDown(): void
+    {
+        TraktPlugin::resetRateLimit();
+        TraktPushJournal::resetForTests();
+        $this->resetWatermarks();
+    }
+
+    private function resetWatermarks(): void
+    {
+        $property = new \ReflectionProperty(TraktHistorySync::class, 'historyWatermarks');
+        $property->setAccessible(true);
+        $property->setValue(null, []);
+    }
+
+    /**
+     * phlix-trakt-011: the hint is consumed as a process-wide window that
+     * covers the full Retry-After period plus the floor, never shorter.
+     */
+    public function testTestNoteRateLimitOpensWindowCoveringHintPlusFloor(): void
+    {
+        TraktPlugin::noteRateLimit(42, 1000);
+
+        $this->assertSame(1102, TraktPlugin::rateLimitedUntil());
+        $this->assertTrue(TraktPlugin::rateLimitActive(1000));
+        $this->assertTrue(TraktPlugin::rateLimitActive(1042));
+        $this->assertTrue(TraktPlugin::rateLimitActive(1101));
+        $this->assertFalse(TraktPlugin::rateLimitActive(1102));
+
+        // A later hint cannot shorten an open window: one whose floor lands
+        // before the current end must leave the window untouched.
+        TraktPlugin::noteRateLimit(0, 1000);
+        $this->assertSame(1102, TraktPlugin::rateLimitedUntil());
+
+        // A later hint whose floor lands past the current end extends it —
+        // the window is re-armed from the newest 429's own clock.
+        TraktPlugin::noteRateLimit(0, 1050);
+        $this->assertSame(1110, TraktPlugin::rateLimitedUntil());
+    }
+
+    /**
+     * phlix-trakt-024: an escaped \Error from the API layer is logged and
+     * dropped, not rethrown, when the funnel runs inline.
+     */
+    public function testTestScrobbleEngineErrorIsLoggedNotFatalInline(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')
+            ->willThrowException(new \Error('host-side fault'));
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Title', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $warning = $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start failed unexpectedly');
+        $this->assertNotNull($warning, 'escaped engine errors must be logged, not fatal');
+        $this->assertSame(\Error::class, $warning['exception']);
+        $this->assertStringContainsString('host-side fault', $warning['error']);
+    }
+
+    /**
+     * phlix-trakt-024: same law in the timer regime — the one-shot callback
+     * that the Workerman stub fires inline cannot throw into the loop.
+     */
+    public function testTestScrobbleEngineErrorIsLoggedNotFatalTimerRegime(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')
+            ->willThrowException(new \Error('host-side fault'));
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Title', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'scheduleScrobble');
+        $method->setAccessible(true);
+
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $this->assertNotNull(
+            $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start failed unexpectedly'),
+            'the timer callback must swallow engine errors too'
+        );
+    }
+
+    /**
+     * phlix-trakt-011: the scrobble path consumes its 429 hint as a window.
+     */
+    public function testTestScrobbleRateLimitArmNotesWindow(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')
+            ->willThrowException(new TraktRateLimitException('limited', 42));
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Title', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $context = $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start rate limited; defer window noted');
+        $this->assertNotNull($context);
+        $this->assertSame(42, $context['retry_after']);
+        $this->assertTrue(TraktPlugin::rateLimitActive());
+    }
+
+    /**
+     * phlix-trakt-011: a 429 mid-walk keeps the fetched pages, notes the
+     * window, and the frozen watermark forces a re-walk on the next tick.
+     */
+    public function testTestMidWalk429KeepsPagesAndFreezesWatermark(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $startAts = [];
+        $pool = [];
+        for ($n = 0; $n < 1000; $n++) {
+            $pool[] = ['movie' => ['ids' => ['tmdb' => 1000 + $n]], 'watched_at' => '2024-01-01T00:00:00Z'];
+        }
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')
+            ->willReturnCallback(
+                /** @return array<int, array<string, mixed>> */
+                function (
+                    string $username,
+                    string $token,
+                    int $page,
+                    int $limit,
+                    ?int $startAt = null
+                ) use (
+                    &$startAts,
+                    $pool
+                ): array {
+                    $startAts[] = $startAt;
+                    if ($page === 1) {
+                        return $pool;
+                    }
+                    throw new TraktRateLimitException('limited', 42);
+                }
+            );
+
+        $watchHistory = $this->createMock(WatchHistory::class);
+        $db = $this->createMock(Connection::class);
+        $settings = new TraktSettings(
+            accessToken: 'a',
+            refreshToken: 'r',
+            expiresAt: time() + 3600,
+            username: 'walker',
+            syncEnabled: true
+        );
+
+        $first = new TraktHistorySync($api, $watchHistory, $settings, $db, $logger);
+        $first->syncTraktToPhlix('default');
+
+        $this->assertTrue(TraktPlugin::rateLimitActive(), 'the mid-walk 429 opened the defer window');
+        $this->assertGreaterThan(time() + 41, (int) TraktPlugin::rateLimitedUntil());
+
+        $context = $this->logContext(
+            $logs,
+            'warning',
+            'Trakt history sync: rate limited mid-history walk; keeping the fetched pages'
+        );
+        $this->assertNotNull($context);
+        $this->assertSame(42, $context['retry_after']);
+        $this->assertSame(1, $context['pages_fetched']);
+        $this->assertSame(1000, $context['items_kept']);
+
+        $this->assertSame([null, null], $startAts);
+
+        // Truncated walks must not advance the watermark: the next tick
+        // re-walks from scratch instead of skipping the unfetched tail.
+        $second = new TraktHistorySync($api, $watchHistory, $settings, $db, $logger);
+        $second->syncTraktToPhlix('default');
+
+        $this->assertCount(4, $startAts);
+        $this->assertSame([null, null, null, null], $startAts);
+    }
+
+    /**
+     * phlix-trakt-011/014: a 429 on the push is consumed (window noted) and
+     * reported as false so the journal keeps the completion.
+     */
+    public function testTestPushRateLimitArmNotesWindowAndReturnsFalse(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('addToHistory')
+            ->willThrowException(new TraktRateLimitException('limited', 42));
+
+        $watchHistory = $this->createStub(WatchHistory::class);
+        $watchHistory->method('getForMediaItem')
+            ->willReturn([
+                'media_name' => 'M',
+                'media_type' => 'movie',
+                'metadata' => [],
+                'progress_percent' => 100.0,
+                'last_watched_at' => '2026-12-01T12:00:00',
+                'duration_ticks' => 123,
+            ]);
+        $db = $this->createMock(Connection::class);
+        $settings = new TraktSettings(
+            accessToken: 'a',
+            refreshToken: 'r',
+            expiresAt: time() + 3600,
+            username: 'pusher',
+            syncEnabled: true
+        );
+
+        $sync = new TraktHistorySync($api, $watchHistory, $settings, $db, $logger);
+
+        $this->assertFalse($sync->syncPhlixToTrakt('mi-push', '2026-12-01T12:00:00', 123));
+        $this->assertTrue(TraktPlugin::rateLimitActive());
+
+        $context = $this->logContext($logs, 'warning', 'Trakt history sync: push rate limited; window noted');
+        $this->assertNotNull($context);
+        $this->assertSame('mi-push', $context['media_item_id']);
+        $this->assertSame(42, $context['retry_after']);
+    }
+
+    /**
+     * phlix-trakt-014: the journal dedupes per media item, preserves attempt
+     * counters across re-enqueues, and evicts the oldest entry at capacity.
+     */
+    public function testTestJournalDedupesAndEvictsOldestAtCapacity(): void
+    {
+        $this->assertNull(TraktPushJournal::enqueue('mi-a', 'now', null));
+        $this->assertNull(TraktPushJournal::enqueue('mi-b', 'now', 5));
+        $this->assertSame(2, TraktPushJournal::count());
+
+        $this->assertSame(1, TraktPushJournal::registerAttempt('mi-a'));
+        $this->assertNull(TraktPushJournal::enqueue('mi-a', 'later', 7));
+        $this->assertSame(2, TraktPushJournal::count());
+
+        $byId = [];
+        foreach (TraktPushJournal::entries() as $entry) {
+            $byId[$entry['mediaItemId']] = $entry;
+        }
+        $this->assertSame(1, $byId['mi-a']['attempts']);
+        $this->assertSame('later', $byId['mi-a']['watchedAt']);
+        $this->assertSame(7, $byId['mi-a']['durationTicks']);
+
+        TraktPushJournal::resetForTests();
+        for ($n = 0; $n < TraktPushJournal::MAX_ENTRIES; $n++) {
+            TraktPushJournal::enqueue('k' . $n, 'now', null);
+        }
+        $this->assertSame(TraktPushJournal::MAX_ENTRIES, TraktPushJournal::count());
+
+        $evicted = TraktPushJournal::enqueue('overflow', 'now', null);
+        $this->assertNotNull($evicted);
+        $this->assertSame('k0', $evicted['mediaItemId']);
+        $this->assertSame(TraktPushJournal::MAX_ENTRIES, TraktPushJournal::count());
+    }
+
+    /**
+     * phlix-trakt-014: a failed push is journaled, replayed exactly once on
+     * the next scheduled tick, and forgotten after success.
+     */
+    public function testTestFailedPushIsJournaledAndReplayedExactlyOnce(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [false, true]);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-j');
+        $this->assertSame(1, $pushes);
+        $this->assertSame(1, TraktPushJournal::count());
+
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(2, $pushes);
+        $this->assertSame(0, TraktPushJournal::count());
+        $this->assertNotNull($this->logContext($logs, 'info', 'Trakt plugin: queued history completion replayed'));
+
+        // The success forgets the entry; a later tick replays nothing.
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(2, $pushes, 'replay must be exactly-once after success');
+        $this->assertSame(0, TraktPushJournal::count());
+    }
+
+    /**
+     * phlix-trakt-014: repeated replay failures drop the entry at the cap
+     * with an error log rather than retrying forever.
+     */
+    public function testTestAttemptCapDropsEntryAfterRepeatedFailures(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, []);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-cap');
+        $this->assertSame(1, TraktPushJournal::count());
+
+        for ($tick = 0; $tick < TraktPushJournal::MAX_ATTEMPTS; $tick++) {
+            $this->invokeRunScheduledSync($plugin);
+        }
+
+        $this->assertSame(0, TraktPushJournal::count());
+        $this->assertSame(TraktPushJournal::MAX_ATTEMPTS + 1, $pushes);
+
+        $dropped = $this->logContext(
+            $logs,
+            'error',
+            'Trakt plugin: queued history completion dropped after repeated push failures'
+        );
+        $this->assertNotNull($dropped);
+        $this->assertSame(TraktPushJournal::MAX_ATTEMPTS, $dropped['attempts']);
+
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(TraktPushJournal::MAX_ATTEMPTS + 1, $pushes);
+    }
+
+    /**
+     * phlix-trakt-011/014: inside an open window a completion push is queued
+     * without touching HTTP, instead of burning a request on the limiter.
+     */
+    public function testTestOpenWindowQueuesPushWithoutHttpAttempt(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, []);
+
+        TraktPlugin::noteRateLimit(600);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-x');
+        $this->assertSame(0, $pushes, 'no push attempt while the window is open');
+        $this->assertSame(1, TraktPushJournal::count());
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'debug',
+            'Trakt plugin: history push queued for replay — Trakt rate-limit window is active'
+        ));
+    }
+
+    /**
+     * phlix-trakt-011: an open window defers the scheduled tick (unstamped,
+     * so the next tick can still run) and drains journaled pushes once it ends.
+     */
+    public function testTestScheduledTickIsDeferredWhileWindowIsOpen(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [true]);
+
+        TraktPlugin::noteRateLimit(600);
+
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(0, $pulls);
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'debug',
+            'Trakt plugin: scheduled sync tick deferred — Trakt rate-limit window is active'
+        ));
+
+        TraktPlugin::resetRateLimit();
+
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(1, $pulls);
+    }
+
+    /**
+     * phlix-trakt-011: the process-wide window also shields the on-demand
+     * pull entry; it reports "nothing synced" rather than hitting the limiter.
+     */
+    public function testTestHistoryPullReturnsZeroWhileWindowIsOpen(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, []);
+
+        TraktPlugin::noteRateLimit(600);
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'pullHistoryWithAuthRecovery');
+        $method->setAccessible(true);
+
+        $this->assertSame(0, $method->invoke($plugin, 'default'));
+        $this->assertSame(0, $pulls);
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'debug',
+            'Trakt plugin: history pull deferred — Trakt rate-limit window is active'
+        ));
+    }
+
+    /**
+     * phlix-trakt-014: inside a window, syncToTrakt queues once and does not
+     * forget — a journaled completion survives the success path only via the
+     * replay actually landing on Trakt.
+     */
+    public function testTestWindowQueuePreservesExistingJournalEntry(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, []);
+
+        TraktPushJournal::enqueue('mi-q', 'earlier', 11);
+        TraktPlugin::noteRateLimit(600);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-q');
+        $this->assertSame(1, TraktPushJournal::count());
+
+        $byId = [];
+        foreach (TraktPushJournal::entries() as $entry) {
+            $byId[$entry['mediaItemId']] = $entry;
+        }
+        $this->assertSame('2026-12-01T12:00:00', $byId['mi-q']['watchedAt']);
+        $this->assertSame(123, $byId['mi-q']['durationTicks']);
+    }
+
+    private function makePlugin(NullLogger $logger, TraktApi $api): TraktPlugin
+    {
+        $settings = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser'
+        );
+
+        return new TraktPlugin($settings, $logger, $api);
+    }
+
+    /**
+     * @param array<string, mixed> $logs
+     * @param array<int, bool>     $pushResults
+     */
+    private function makeJournalPlugin(array &$logs, int &$pulls, int &$pushes, array $pushResults): TraktPlugin
+    {
+        $watchHistory = $this->createStub(WatchHistory::class);
+        $watchHistory->method('getForMediaItem')
+            ->willReturn([
+                'media_name' => 'M',
+                'media_type' => 'movie',
+                'metadata' => [],
+                'progress_percent' => 100.0,
+                'last_watched_at' => '2026-12-01T12:00:00',
+                'duration_ticks' => 123,
+            ]);
+
+        $settings = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser',
+            syncEnabled: true
+        );
+
+        $logger = new RateLimitTestLogger($logs);
+
+        $plugin = new RateLimitSeamPlugin(
+            $settings,
+            $logger,
+            $this->createStub(TraktApi::class)
+        );
+
+        $seam = $this->createStub(TraktHistorySync::class);
+        $seam->method('syncTraktToPhlix')
+            ->willReturnCallback(function (string $profileId) use (&$pulls): int {
+                $pulls++;
+                return 0;
+            });
+        $seam->method('syncPhlixToTrakt')
+            ->willReturnCallback(
+                function (
+                    string $id,
+                    string $watchedAt,
+                    ?int $duration
+                ) use (
+                    &$pushes,
+                    $pushResults
+                ): bool {
+                    $pushes++;
+                    return $pushResults[$pushes - 1] ?? false;
+                }
+            );
+        $plugin->syncSeam = $seam;
+
+        $container = new RateLimitMapContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+            WatchHistory::class => $watchHistory,
+            Connection::class => $this->createStub(Connection::class),
+        ]);
+
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->onEnable($container);
+
+        return $plugin;
+    }
+
+    private function invokeSyncToTrakt(TraktPlugin $plugin, string $mediaItemId): void
+    {
+        $method = new \ReflectionMethod(TraktPlugin::class, 'syncToTrakt');
+        $method->setAccessible(true);
+        $method->invoke($plugin, $mediaItemId);
+    }
+
+    private function invokeRunScheduledSync(TraktPlugin $plugin): void
+    {
+        $method = new \ReflectionMethod(TraktPlugin::class, 'runScheduledSync');
+        $method->setAccessible(true);
+        $method->invoke($plugin);
+    }
+
+    /**
+     * @param array<int, array{level:string,message:string,context:array<string,mixed>}> $logs
+     * @return array<string, mixed>|null
+     */
+    private function logContext(array $logs, string $level, string $message): ?array
+    {
+        foreach ($logs as $entry) {
+            if ($entry['level'] === $level && $entry['message'] === $message) {
+                return $entry['context'];
+            }
+        }
+
+        return null;
+    }
+}
+
+final class RateLimitSeamPlugin extends TraktPlugin
+{
+    public ?TraktHistorySync $syncSeam = null;
+
+    protected function makeHistorySync(): TraktHistorySync
+    {
+        return $this->syncSeam ?? parent::makeHistorySync();
+    }
+}
+
+/**
+ * Minimal PSR-3 recorder covering the levels this feature logs at.
+ */
+final class RateLimitTestLogger extends NullLogger
+{
+    /** @var array<int, array{level:string,message:string,context:array<string,mixed>}> */
+    private array $events = [];
+
+    /** @var array<int, array{level:string,message:string,context:array<string,mixed>}> */
+    private array $sinkRef = [];
+
+    /** @param array<int, array{level:string,message:string,context:array<string,mixed>}> $sink */
+    public function __construct(array &$sink)
+    {
+        $this->sinkRef = &$sink;
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    public function debug($message, array $context = []): void
+    {
+        $this->events[] = ['level' => 'debug', 'message' => (string) $message, 'context' => $context];
+        $this->sinkRef[] = $this->events[count($this->events) - 1];
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    public function info($message, array $context = []): void
+    {
+        $this->events[] = ['level' => 'info', 'message' => (string) $message, 'context' => $context];
+        $this->sinkRef[] = $this->events[count($this->events) - 1];
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    public function warning($message, array $context = []): void
+    {
+        $this->events[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+        $this->sinkRef[] = $this->events[count($this->events) - 1];
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    public function error($message, array $context = []): void
+    {
+        $this->events[] = ['level' => 'error', 'message' => (string) $message, 'context' => $context];
+        $this->sinkRef[] = $this->events[count($this->events) - 1];
+    }
+}
+
+/**
+ * @implements \Psr\Container\ContainerInterface
+ */
+final class RateLimitMapContainer implements \Psr\Container\ContainerInterface
+{
+    /** @param array<class-string, mixed> $services */
+    public function __construct(private array $services)
+    {
+    }
+
+    public function has(string $id): bool
+    {
+        return array_key_exists($id, $this->services);
+    }
+
+    /** @return mixed */
+    public function get(string $id)
+    {
+        // PSR-11: unknown ids throw — wireServices relies on the throw to
+        // keep the constructor-injected logger when none is bound.
+        if (!array_key_exists($id, $this->services)) {
+            throw new \RuntimeException('no binding for ' . $id);
+        }
+
+        return $this->services[$id];
+    }
+}

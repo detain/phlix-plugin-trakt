@@ -253,16 +253,22 @@ by finding id in the settings copy above.
 ## Rate Limits and Scheduling
 
 Trakt throttles by request rate and answers HTTP 429 with a
-`Retry-After` hint. The plugin parses it and surfaces it as
-`TraktRateLimitException::$retryAfter`, but **deliberately does not
-auto-retry**: a scrobble
-that hits 429 is logged and dropped, and the next history pull simply
-waits for its regular tick — a blind deferred retry against a sustained
-rate limiter would queue load instead of relieving it. For the same
-reason the `X-Ratelimit-*` headers on successful (2xx) responses are not
+`Retry-After` hint. The plugin **consumes** it: any 429 opens a
+process-wide defer window of `Retry-After` plus a 60-second floor
+(`TraktRateLimitException::$retryAfter` → `TraktPlugin::noteRateLimit()`).
+While the window is open, scheduled sync ticks and on-demand history pulls
+defer without stamping completion, scrobbles that hit the limiter are
+logged and dropped (scrobbles are ephemeral), and completed-history pushes
+are queued instead of attempted. A page-walk cut short by a 429 keeps and
+processes the pages fetched so far and — like any truncated walk — does
+not advance the sync watermark, so the next tick re-walks from the last
+trusted point. Failed or deferred completion pushes are journaled and
+replayed once per scheduled tick (Trakt's `/sync/history` endpoint is
+idempotent, so a replay is never a double count); the journal is
+process-lifetime and does not survive a restart. For the same reason as
+before, the `X-Ratelimit-*` headers on successful (2xx) responses are not
 carried: nothing in the plugin budgets against them today, so surfacing
-them would be theater. `retryAfter` stays on the typed exception as an
-informational value for hosts that choose to consume it.
+them would be theater.
 
 History pulling also has **two independent schedulers**: the plugin's own
 periodic timer (armed from `sync_interval_minutes` on enable, and
@@ -344,9 +350,11 @@ Every failure the plugin cannot recover from by itself is logged with the
   placeholder, which cannot match a real Trakt app registration on any other
   host; the exchange fails at Trakt, not here. See the `redirect_uri`
   warning under **Install**.
-- **HTTP 429** responses are logged with the parsed `Retry-After` hint and
-  dropped by design — the next scheduled tick resumes normally (see **Rate
-  Limits and Scheduling**).
+- **HTTP 429** responses are logged with the parsed `Retry-After` hint, and
+  the hint opens a process-wide defer window: scheduled pulls, on-demand
+  pulls, scrobbles and history pushes all defer during it, and queued
+  completions replay on the next scheduled tick (see **Rate Limits and
+  Scheduling**).
 
 ## Development
 

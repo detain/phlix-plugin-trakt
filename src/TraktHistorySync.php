@@ -78,6 +78,15 @@ class TraktHistorySync
     private static array $historyWatermarks = [];
 
     /**
+     * phlix-trakt-011: set when a page-walk was cut short by an HTTP 429.
+     * The walk's fetched pages are still processed, but the truncated walk
+     * must not advance the watermark — the next tick re-walks from the last
+     * trusted point. Per-instance (a fresh sync instance runs every tick),
+     * unlike the process-lifetime watermark map above.
+     */
+    private bool $rateLimitTruncatedWalk = false;
+
+    /**
      * @param TraktApi $api Trakt API client
      * @param WatchHistory $watchHistory Local watch history repository
      * @param TraktSettings $settings User settings
@@ -147,7 +156,27 @@ class TraktHistorySync
         $all = [];
 
         for ($page = 1; $page <= self::HISTORY_MAX_PAGES; $page++) {
-            $batch = $fetchPage($page);
+            try {
+                $batch = $fetchPage($page);
+            } catch (TraktRateLimitException $e) {
+                // phlix-trakt-011: a mid-walk 429 no longer discards the walk.
+                // The window is noted for the whole process, the pages fetched
+                // so far are kept and processed normally, and the truncated
+                // walk below must not advance the watermark (re-walk next tick).
+                TraktPlugin::noteRateLimit($e->retryAfter);
+                $this->rateLimitTruncatedWalk = true;
+
+                $this->logger->warning(
+                    'Trakt history sync: rate limited mid-' . $what . ' walk; keeping the fetched pages',
+                    [
+                        'retry_after' => $e->retryAfter,
+                        'pages_fetched' => $page - 1,
+                        'items_kept' => count($all),
+                    ]
+                );
+
+                break;
+            }
 
             $count = count($batch);
             if ($count === 0) {
@@ -458,7 +487,12 @@ class TraktHistorySync
 
         // phlix-trakt-007: only a walk that completed without truncating may
         // move the watermark; the delta start point is computed strictly.
-        $this->advanceHistoryWatermark($this->settings->username, $history);
+        // phlix-trakt-011: a walk cut short by an HTTP 429 is a truncated
+        // walk — the kept pages are processed, but next tick re-walks from
+        // the last trusted point instead of skipping the un-fetched tail.
+        if (!$this->rateLimitTruncatedWalk) {
+            $this->advanceHistoryWatermark($this->settings->username, $history);
+        }
 
         $this->logger->info('Trakt history sync: completed Trakt→Phlix sync', [
             'profile_id' => $profileId,
@@ -550,6 +584,18 @@ class TraktHistorySync
             // parent-class catch — made a dead token a silent, permanent
             // push death (review trakt__secaudit #1 / trakt__srphp #12).
             throw $e;
+        } catch (TraktRateLimitException $e) {
+            // phlix-trakt-011/014: consume the hint for the whole process,
+            // then return false so the caller's push journal keeps the
+            // completion for replay on a later tick.
+            TraktPlugin::noteRateLimit($e->retryAfter);
+
+            $this->logger->warning('Trakt history sync: push rate limited; window noted', [
+                'media_item_id' => $mediaItemId,
+                'retry_after' => $e->retryAfter,
+            ]);
+
+            return false;
         } catch (TraktApiException $e) {
             $this->logger->warning('Trakt history sync: failed to push to Trakt', [
                 'media_item_id' => $mediaItemId,
