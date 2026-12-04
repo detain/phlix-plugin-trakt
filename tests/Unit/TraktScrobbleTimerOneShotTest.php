@@ -600,12 +600,28 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
     {
         $budgetMs = (int) (new \ReflectionClass(TraktPlugin::class))->getConstant('REFRESH_AWAIT_TIMEOUT_MS');
         $connectSeconds = (int) (new \ReflectionClass(\Phlix\Plugins\Scrobbler\Trakt\HttpClient::class))->getConstant('CONNECT_TIMEOUT_SECONDS');
-        $transferSeconds = (int) (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Trakt\HttpClient::class, 'timeout'))->getDefaultValue();
+
+        // S-trakt-05b r1: HttpClient::$timeout is a PROMOTED readonly property —
+        // ReflectionProperty::getDefaultValue() returns NULL for that shape on
+        // PHP 8.3, silently dropping this leg's lower bound from the connect +
+        // transfer ceiling to the connect half alone. Read the default where it
+        // actually lives: the constructor parameter.
+        $transferSeconds = null;
+        $constructor = new \ReflectionMethod(\Phlix\Plugins\Scrobbler\Trakt\HttpClient::class, '__construct');
+        foreach ($constructor->getParameters() as $parameter) {
+            if ($parameter->getName() === 'timeout') {
+                $transferSeconds = (int) $parameter->getDefaultValue();
+                break;
+            }
+        }
+        if ($transferSeconds === null || $transferSeconds < 1) {
+            throw new \LogicException('HttpClient must keep a positive default on its constructor timeout parameter for this pin to bind');
+        }
 
         $this->assertGreaterThanOrEqual(
             ($connectSeconds + $transferSeconds) * 1000,
             $budgetMs,
-            'the await budget must be at least the full transport ceiling (connect + transfer)',
+            'the await budget must cover the transport ceiling (connect + transfer default)',
         );
         $this->assertLessThan(
             120 * 1000,
