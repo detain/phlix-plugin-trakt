@@ -1169,8 +1169,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * process uses {@see TraktPlugin::getSettingsForSpa()} (redacted
      * projection) instead.
      *
-     * Visibility stays public only because the host seam has not been proven
-     * free of a public `getSettings()` expectation; treat it as non-API.
+     * phlix-trakt-025 (S-trakt-15): the accessor is `protected`, not public.
+     * The host seam was proven free of a public expectation — the only
+     * host-side `$plugin->getSettings()` call site (phlix-server
+     * AuthProviderBootstrapper's settings fingerprint) is match-limited to
+     * the OIDC/LDAP/GitHub auth plugins, neither shared plugin interface
+     * (ConfigurableInterface, LifecycleInterface) declares the method, and
+     * no host consumer ever passes a TraktPlugin through it. The raw form
+     * therefore sits off the public surface entirely; the redacted
+     * {@see TraktPlugin::getSettingsForSpa()} projection is the only
+     * settings view the plugin exposes publicly (pinned by the
+     * TraktPluginTest reflection walk).
      *
      * @internal Raw token-bearing settings; never expose outside the plugin.
      *           Use {@see TraktPlugin::getSettingsForSpa()} for any
@@ -1180,7 +1189,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * @since 1.1.0
      */
-    public function getSettings(): TraktSettings
+    protected function getSettings(): TraktSettings
     {
         return $this->settings;
     }

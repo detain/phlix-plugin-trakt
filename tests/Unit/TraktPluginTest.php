@@ -14,6 +14,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use Phlix\Plugins\Scrobbler\Trakt\SodiumTokenCipher;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\RawSettingsSeam;
 use Phlix\Shared\Events\Playback\PlaybackPaused;
 use Phlix\Shared\Events\Playback\PlaybackResumed;
 use Phlix\Shared\Events\Playback\PlaybackStarted;
@@ -21,9 +22,14 @@ use Phlix\Shared\Events\Playback\PlaybackStopped;
 use Phlix\Shared\Plugin\ConfigurableInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
+use ReflectionClass;
+use ReflectionMethod;
+use ReflectionNamedType;
 
 final class TraktPluginTest extends TestCase
 {
+    use RawSettingsSeam;
+
     /**
      * TRAKT_* names quarantined for the phlix-trakt-003 env-tier pins
      * (see setUp/tearDown); TRAKT_SYNC_INTERVAL is cleared for hygiene.
@@ -163,7 +169,7 @@ final class TraktPluginTest extends TestCase
             'scrobble_enabled' => true,
         ]);
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('testuser', $settings->username);
         $this->assertSame('test-access', $settings->accessToken);
     }
@@ -177,7 +183,7 @@ final class TraktPluginTest extends TestCase
         );
         $plugin = new TraktPlugin($settings, new NullLogger());
 
-        $result = $plugin->getSettings();
+        $result = $this->rawSettings($plugin);
 
         $this->assertSame('stored-access', $result->accessToken);
         $this->assertSame('stored-refresh', $result->refreshToken);
@@ -190,7 +196,7 @@ final class TraktPluginTest extends TestCase
 
         $plugin->setAccessToken('new-access-token');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('new-access-token', $settings->accessToken);
     }
 
@@ -200,7 +206,7 @@ final class TraktPluginTest extends TestCase
 
         $plugin->setRefreshToken('new-refresh-token');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('new-refresh-token', $settings->refreshToken);
     }
 
@@ -208,7 +214,7 @@ final class TraktPluginTest extends TestCase
     {
         $plugin = new TraktPlugin(new TraktSettings(), new NullLogger());
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
 
         $this->assertTrue($settings->syncEnabled);
         $this->assertSame(30, $settings->syncIntervalMinutes);
@@ -227,7 +233,7 @@ final class TraktPluginTest extends TestCase
             'scrobble_enabled' => false,
         ]);
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertFalse($settings->scrobbleEnabled);
     }
 
@@ -243,7 +249,7 @@ final class TraktPluginTest extends TestCase
             'sync_enabled' => false,
         ]);
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertFalse($settings->syncEnabled);
     }
 
@@ -283,12 +289,12 @@ final class TraktPluginTest extends TestCase
         // Before onEnable the cipher is null by loader design: the envelope is
         // all the plugin can hold at this point (verbatim — that alone is not
         // the bug; the bug is that it stayed this way).
-        $this->assertStringStartsWith('ENC(', (string) $plugin->getSettings()->accessToken);
+        $this->assertStringStartsWith('ENC(', (string) $this->rawSettings($plugin)->accessToken);
 
         // The host resolves the cipher exactly here — after configure() ran.
         $plugin->onEnable(new StubContainer([TokenCipher::class => $cipher]));
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame(
             'boot-access',
             $settings->accessToken,
@@ -318,8 +324,8 @@ final class TraktPluginTest extends TestCase
 
         $plugin->onEnable(new StubContainer([TokenCipher::class => $cipher]));
 
-        $this->assertSame('injected-access', $plugin->getSettings()->accessToken);
-        $this->assertSame('injected-refresh', $plugin->getSettings()->refreshToken);
+        $this->assertSame('injected-access', $this->rawSettings($plugin)->accessToken);
+        $this->assertSame('injected-refresh', $this->rawSettings($plugin)->refreshToken);
     }
 
     /**
@@ -349,7 +355,7 @@ final class TraktPluginTest extends TestCase
             'sync_enabled' => false,
         ]);
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertFalse($settings->hasTokens(), 'undecryptable envelopes must not count as token custody');
         $this->assertFalse($settings->isConfigured(), 'the account must read as needing a fresh link');
         $this->assertNull($settings->accessToken);
@@ -584,7 +590,7 @@ final class TraktPluginTest extends TestCase
         $this->assertSame(1, $api->refreshCalls, 'expected exactly one refresh');
         $this->assertSame(1, $api->scrobbleStopCalls, 'scrobble should still be submitted');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('rotated-access', $settings->accessToken);
         $this->assertSame('rotated-refresh', $settings->refreshToken);
         $this->assertNotNull($settings->expiresAt);
@@ -644,7 +650,7 @@ final class TraktPluginTest extends TestCase
         $this->assertSame(1, $api->refreshCalls, 'one refresh after the 401');
         $this->assertSame(2, $api->scrobbleStopCalls, 'first call (401) + exactly one retry');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('recovered-access', $settings->accessToken);
         $this->assertSame('recovered-refresh', $settings->refreshToken);
 
@@ -686,7 +692,7 @@ final class TraktPluginTest extends TestCase
         $this->assertSame(0, $api->refreshCalls, 'custody gate refuses the exchange without a writer');
         $this->assertSame(0, $api->scrobbleStopCalls, 'declined credential short-circuits the scrobble');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('old-access', $settings->accessToken);
         $this->assertSame('old-refresh', $settings->refreshToken);
     }
@@ -822,9 +828,9 @@ final class TraktPluginTest extends TestCase
 
         $this->assertSame([], $repo->saved, 'TRK-4: no plaintext credential may be minted at rest');
         // TRK-S4: the refused tokens are dropped in memory (fail closed).
-        $this->assertFalse($plugin->getSettings()->hasTokens());
-        $this->assertNull($plugin->getSettings()->accessToken);
-        $this->assertNull($plugin->getSettings()->refreshToken);
+        $this->assertFalse($this->rawSettings($plugin)->hasTokens());
+        $this->assertNull($this->rawSettings($plugin)->accessToken);
+        $this->assertNull($this->rawSettings($plugin)->refreshToken);
     }
 
     /**
@@ -1055,7 +1061,7 @@ final class TraktPluginTest extends TestCase
         );
 
         // The owning caller rotated the tokens.
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('rotated-access', $settings->accessToken);
         $this->assertSame('rotated-refresh', $settings->refreshToken);
     }
@@ -1095,7 +1101,7 @@ final class TraktPluginTest extends TestCase
         $this->assertTrue($plugin->ensureFreshToken());
         $this->assertSame(2, $api->refreshCalls, 'guard must be released so a later refresh proceeds');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('second-access', $settings->accessToken);
     }
 
@@ -1127,7 +1133,7 @@ final class TraktPluginTest extends TestCase
         $this->assertTrue($plugin->ensureFreshToken());
         $this->assertSame(2, $api->refreshCalls, 'guard released on the exception path');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('recovered-access', $settings->accessToken);
     }
 
@@ -1174,7 +1180,7 @@ final class TraktPluginTest extends TestCase
         $this->assertTrue($results['b'] ?? false, 'coroutine B obtains the rotated token via double-check');
         $this->assertSame(1, $api->refreshCalls, 'exactly one /oauth/token exchange across both coroutines');
 
-        $settings = $plugin->getSettings();
+        $settings = $this->rawSettings($plugin);
         $this->assertSame('coro-access', $settings->accessToken);
         $this->assertSame('coro-refresh', $settings->refreshToken);
     }
@@ -1223,7 +1229,7 @@ final class TraktPluginTest extends TestCase
         // outer 401 + re-entrant 401 + the owner's single retry.
         $this->assertSame(3, $api->scrobbleStopCalls);
 
-        $rotated = $plugin->getSettings();
+        $rotated = $this->rawSettings($plugin);
         $this->assertSame('rotated-access', $rotated->accessToken);
         $this->assertSame('rotated-refresh', $rotated->refreshToken);
         $this->assertNotEmpty($repo->saved, 'the rotated pair is persisted once');
@@ -1264,7 +1270,7 @@ final class TraktPluginTest extends TestCase
         $this->assertSame(1, $api->refreshCalls, 'exactly one /oauth/token exchange across both coroutines');
         // two first-pass 401s + two retries with the rotated token.
         $this->assertSame(4, $api->scrobbleStopCalls);
-        $this->assertSame('rotated-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('rotated-access', $this->rawSettings($plugin)->accessToken);
     }
 
     // --- S1: encrypt tokens at rest on the persist path ---------------------
@@ -1311,7 +1317,7 @@ final class TraktPluginTest extends TestCase
         $this->assertContains('rotated-refresh', $cipher->encrypted);
 
         // In-memory settings keep the decrypted token for the next scrobble.
-        $this->assertSame('rotated-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('rotated-access', $this->rawSettings($plugin)->accessToken);
 
         // And the stored ciphertext round-trips back through the cipher.
         $this->assertSame('rotated-access', $cipher->decrypt((string) $last['access_token']));
@@ -1376,6 +1382,54 @@ final class TraktPluginTest extends TestCase
         $this->assertArrayNotHasKey('refresh_token', $spa);
         $this->assertTrue($spa['has_tokens']);
         $this->assertSame('carol', $spa['username']);
+    }
+
+    /**
+     * phlix-trakt-025 (S-trakt-15): the raw token-bearing accessor must stay
+     * off the public surface. It is protected in-process state for the
+     * plugin's own hierarchy (tests reach it through the RawSettingsSeam
+     * reflection trait); the redacted getSettingsForSpa() projection is the
+     * only settings view the plugin exposes publicly. This pin reddens the
+     * moment getSettings() drifts back to public.
+     */
+    public function testRawSettingsAccessorIsNotPublic(): void
+    {
+        $method = new ReflectionMethod(TraktPlugin::class, 'getSettings');
+
+        $this->assertFalse(
+            $method->isPublic(),
+            'phlix-trakt-025: getSettings() must not return to the public surface',
+        );
+        $this->assertTrue($method->isProtected());
+    }
+
+    /**
+     * phlix-trakt-025 (S-trakt-15): no PUBLIC method on the plugin may hand
+     * out the raw TraktSettings object, under any name — walking the whole
+     * public reflection surface keeps a future `public function anything()`
+     * from silently re-opening the exposure this step closed. Anti-vacuity:
+     * the redacted projection must itself be public, or the sweep proves
+     * nothing about the surface it walks.
+     */
+    public function testNoPublicMethodReturnsRawSettingsObject(): void
+    {
+        $class = new ReflectionClass(TraktPlugin::class);
+
+        foreach ($class->getMethods(ReflectionMethod::IS_PUBLIC) as $publicMethod) {
+            $returnType = $publicMethod->getReturnType();
+
+            if ($returnType instanceof ReflectionNamedType && $returnType->getName() === TraktSettings::class) {
+                $this->fail(sprintf(
+                    'phlix-trakt-025: public method %s() declares a raw TraktSettings return type',
+                    $publicMethod->getName(),
+                ));
+            }
+        }
+
+        $this->assertTrue(
+            $class->getMethod('getSettingsForSpa')->isPublic(),
+            'the redacted projection must stay public for this sweep to bind',
+        );
     }
 
     /**
@@ -1781,7 +1835,7 @@ final class TraktPluginTest extends TestCase
         $this->assertSame(2, $written, 'the re-pull result reaches the caller');
         $this->assertSame(1, $api->refreshCalls, 'exactly one gated refresh after the 401');
         $this->assertSame(2, $seam->pullCalls, 'one pull, one re-pull — never a retry loop');
-        $this->assertSame('rotated-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('rotated-access', $this->rawSettings($plugin)->accessToken);
     }
 
     /**
@@ -2388,7 +2442,7 @@ final class TraktPluginTest extends TestCase
 
         $this->assertSame([], $repo->saved, 'ciphertext storage form must not be clobbered with plaintext');
         $this->assertNull(
-            $plugin->getSettings()->accessToken,
+            $this->rawSettings($plugin)->accessToken,
             'fail closed in memory: the pair that cannot be custodied is dropped',
         );
         $this->assertTrue(

@@ -13,6 +13,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsReader;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\RawSettingsSeam;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use ReflectionMethod;
@@ -44,6 +45,8 @@ use ReflectionMethod;
  */
 final class CrossProcessRefreshRaceTest extends TestCase
 {
+    use RawSettingsSeam;
+
     /**
      * Rotation persists ciphertext; the NEXT generation — same stored bytes,
      * no cipher available at all — must (a) report token_encrypted from the
@@ -101,7 +104,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
         $genB->setAccessToken('post-loss-plaintext');
 
         $this->assertSame([], $repoB->saved, 'ciphertext row must not be clobbered with plaintext');
-        $this->assertNull($genB->getSettings()->accessToken, 'fail closed in memory on refusal');
+        $this->assertNull($this->rawSettings($genB)->accessToken, 'fail closed in memory on refusal');
         $this->assertFalse($genB->getSettingsForSpa()['has_tokens']);
     }
 
@@ -157,7 +160,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
 
         $this->assertTrue($genB->ensureFreshToken());
         $this->assertSame(0, $apiB->refreshCalls, 'next generation must not re-rotate');
-        $this->assertSame('rotated-access', $genB->getSettings()->accessToken);
+        $this->assertSame('rotated-access', $this->rawSettings($genB)->accessToken);
         $this->assertFalse(
             $genB->getSettingsForSpa()['token_encrypted'],
             'plaintext-stored row reports its true form',
@@ -258,7 +261,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
 
             $this->assertSame(0, $api->refreshCalls, 'cross-process gate must refuse the 401-path exchange');
             $this->assertSame(1, $api->scrobbleStopCalls, 'a refused recovery must not retry the scrobble');
-            $this->assertSame('current-refresh', $plugin->getSettings()->refreshToken, 'credential untouched');
+            $this->assertSame('current-refresh', $this->rawSettings($plugin)->refreshToken, 'credential untouched');
             $this->assertSame([], $repo->saved);
 
             self::releaseLock($holder);
@@ -267,7 +270,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
 
             $this->assertSame(1, $api->refreshCalls, 'once the gate clears, 401 recovery rotates exactly once');
             $this->assertSame(3, $api->scrobbleStopCalls, '401 + retry after the rotation');
-            $this->assertSame('post-401-access', $plugin->getSettings()->accessToken);
+            $this->assertSame('post-401-access', $this->rawSettings($plugin)->accessToken);
             $this->assertCount(1, $repo->saved, 'the rotated pair is persisted');
         } finally {
             @unlink($lockPath);
@@ -393,7 +396,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
         $this->assertTrue($plugin->ensureFreshToken(), 'the adopted stored pair serves the caller');
         $this->assertSame(0, $api->refreshCalls, 'storage is ahead — the exchange must not fire at all');
         $this->assertSame([], $repo->saved, 'adoption writes nothing back; storage is already current');
-        $this->assertSame('advanced-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('advanced-access', $this->rawSettings($plugin)->accessToken);
         $this->assertTrue($logger->hasWarningContaining('adopted credential state from storage'));
     }
 
@@ -443,7 +446,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
 
         $this->assertSame(0, $api->refreshCalls, 'advanced storage serves the 401; no POST of the dead pair');
         $this->assertSame(2, $api->scrobbleStopCalls, '401, then the retry runs on the adopted pair');
-        $this->assertSame('advanced-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('advanced-access', $this->rawSettings($plugin)->accessToken);
         $this->assertSame([], $repo->saved, 'adoption alone persists nothing');
     }
 
@@ -495,7 +498,7 @@ final class CrossProcessRefreshRaceTest extends TestCase
             'dropping a credential we failed to persist is ERROR-loud'
         );
         $this->assertSame(1, $api->refreshCalls, 'adoption served the fresh pair — no second exchange');
-        $this->assertSame('sibling-access', $plugin->getSettings()->accessToken);
+        $this->assertSame('sibling-access', $this->rawSettings($plugin)->accessToken);
     }
 
     /**

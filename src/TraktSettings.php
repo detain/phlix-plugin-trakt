@@ -33,10 +33,12 @@ final class TraktSettings
     private const TOKEN_REFRESH_BUFFER_SECONDS = 300;
 
     /**
-     * The token properties are public readonly for in-process use only. An
-     * instance obtained via {@see TraktPlugin::getSettings()} (internal, non-API)
-     * must never be serialized to a client — {@see self::toSpaArray()} is
-     * the only admin-facing projection and it omits the raw tokens.
+     * The token properties are public readonly for in-process use only. The
+     * raw accessor {@see TraktPlugin::getSettings()} is protected
+     * (phlix-trakt-025: no public plugin surface hands out this object), and
+     * an instance obtained through it must never be serialized to a client —
+     * {@see self::toSpaArray()} is the only admin-facing projection and it
+     * omits the raw tokens.
      *
      * @param string|null $accessToken OAuth access token (null when not authenticated)
      * @param string|null $refreshToken OAuth refresh token (null when not authenticated)
@@ -105,6 +107,12 @@ final class TraktSettings
      * verbatim to the database — use {@see TraktSettings::toStorageArray()} for
      * the at-rest payload — and MUST NOT be returned to the admin SPA — use
      * {@see TraktSettings::toSpaArray()} for that.
+     *
+     * Exposure law (phlix-trakt-025): this shape stays public ONLY as the
+     * {@see TraktPlugin::configure()} round-trip form. The plugin never hands
+     * out it, nor the object behind it, from any public method — the raw
+     * accessor is protected and the TraktPluginTest reflection walk pins
+     * that every public plugin surface stays off the raw token state.
      *
      * @return array<string, mixed>
      *
