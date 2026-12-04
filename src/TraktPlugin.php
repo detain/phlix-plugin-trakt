@@ -273,6 +273,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private $refreshProcessLock = null;
 
+    /**
+     * Whether the "writer binds no reader" degrade note has been logged.
+     *
+     * @see self::persistSettings() — S-trakt-04c stale-aware custody law.
+     */
+    private bool $readSeamNoted = false;
+
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
 
@@ -1318,6 +1325,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 return false;
             }
 
+            // S-trakt-04c (phlix-trakt-004, read-seam half): a sibling
+            // process may have rotated AND persisted a newer credential
+            // generation since this one hydrated. Trakt consumes refresh
+            // tokens once, so the pair the POST below would spend may
+            // already be dead inventory — adopting what storage holds now
+            // both avoids the doomed exchange and heals the deferred
+            // contention path S-trakt-04b left behind.
+            $this->adoptAdvancedStorage();
+
             // Re-check under the gate in case a refresh completed between our
             // initial expiry check and acquiring ownership.
             if (!$this->settings->isTokenExpired()) {
@@ -1641,6 +1657,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 return false;
             }
 
+            // S-trakt-04c: the 401 may have killed a pair a sibling has
+            // ALREADY replaced on disk — adopt the advanced storage rather
+            // than POSTing the dead generation's refresh token. After a
+            // real adoption the pair-unchanged re-check below answers true,
+            // so recovery completes without an exchange.
+            $this->adoptAdvancedStorage();
+
             // Re-check under the gate: a rotation may have completed between
             // the checks above and acquiring ownership.
             if ($this->settings->refreshToken !== $refreshToken) {
@@ -1754,6 +1777,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $carriesToken = self::carriesToken($this->settings->accessToken, $this->settings->refreshToken);
 
+        // S-trakt-04c: a writer-only binding gives this generation nothing to
+        // compare its in-memory snapshot against, so every stale-aware
+        // protection below is structurally inactive. Name that posture once
+        // per instance (loud, non-blocking) rather than letting operators
+        // believe the custody guards are live.
+        if (!$this->settingsRepository instanceof TraktSettingsReader) {
+            if (!$this->readSeamNoted) {
+                $this->readSeamNoted = true;
+                $this->logger->warning(
+                    'Trakt plugin: no settings reader bound; stale-aware custody protections inactive'
+                );
+            }
+        }
+
         if ($this->tokenCipher === null && $carriesToken) {
             if (!$this->storedLinked) {
                 // TRK-4: hard precondition — mirrors the PG-139 refusal in
@@ -1798,8 +1835,18 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // the whole-column write below preserves `enabled`, host-added
         // keys, and any field this plugin does not model; the model's
         // 7 keys and the live gate win where they overlap.
+        // S-trakt-04c: when the read seam is live, the merge base is the
+        // CURRENT document, not just the configure()-time copy — host keys
+        // that arrived after our last snapshot ride the write instead of
+        // being silently reverted by it.
+        $base = is_array($this->configuredSettings) ? $this->configuredSettings : [];
+        $stored = $this->readStoredDocument();
+        if ($stored !== null) {
+            $base = array_merge($base, $stored);
+        }
+
         $payload = array_merge(
-            is_array($this->configuredSettings) ? $this->configuredSettings : [],
+            $base,
             $this->settings->toStorageArray($this->tokenCipher),
             ['enabled' => $this->enabled]
         );
@@ -1858,6 +1905,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $pending = $this->pendingPersist;
 
+        // S-trakt-04c: a newer credential generation may have landed in
+        // storage while ours sat queued — the flush must not bury it with
+        // an already-consumed pair. adoptAdvancedStorage() sees the drift,
+        // discards the park with an ERROR, and boots us from the row.
+        if ($this->adoptAdvancedStorage()) {
+            return;
+        }
+
         try {
             $this->settingsRepository->save($pending);
         } catch (\Throwable $e) {
@@ -1891,6 +1946,104 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     {
         return (is_string($accessToken) && $accessToken !== '')
             || (is_string($refreshToken) && $refreshToken !== '');
+    }
+
+    /**
+     * Adopt the stored credential generation when storage has advanced past
+     * this instance's snapshot (S-trakt-04c, phlix-trakt-004 read-seam half).
+     *
+     * Trakt refresh tokens are single-use, so a document written by another
+     * process means OUR pair is already spent inventory: exchanging it again
+     * is the account-invalidating double-rotation the whole custody law
+     * exists to prevent. Re-hydrating from the advanced row instead restores
+     * a live pair with zero exchanges, and a queued write of our older pair
+     * loses the race — discarded loudly, never flushed over the newer row.
+     *
+     * @return bool True when storage advanced and this generation now boots
+     *              from it; false when there is nothing to adopt.
+     */
+    private function adoptAdvancedStorage(): bool
+    {
+        $saved = $this->readAdvancedStoredDocument();
+        if ($saved === null) {
+            return false;
+        }
+
+        if ($this->pendingPersist !== null) {
+            $this->pendingPersist = null;
+            $this->logger->error(
+                'Trakt plugin: deferred credential write discarded; storage holds a newer credential generation'
+            );
+        }
+
+        $this->hydrateSettings($saved);
+        $this->configuredSettings = $saved;
+        $this->logger->warning(
+            'Trakt plugin: adopted credential state from storage; the in-memory credential was stale'
+        );
+
+        return true;
+    }
+
+    /**
+     * The current stored document IFF its credential bytes differ from this
+     * generation's last-observed baseline (drift).
+     *
+     * A row without tokens carries no adoption signal — host clears re-enter
+     * through configure() delivery, and treating a transient empty read as a
+     * clear would strand live credentials. Byte comparison is sound because
+     * both sides are stored-form: the baseline is exactly the document this
+     * instance last wrote or read.
+     *
+     * @return array<string, mixed>|null The advanced document, or null when
+     *                                   there is no drift signal.
+     */
+    private function readAdvancedStoredDocument(): ?array
+    {
+        $saved = $this->readStoredDocument();
+        if ($saved === null) {
+            return null;
+        }
+
+        if (!self::carriesToken($saved['access_token'] ?? null, $saved['refresh_token'] ?? null)) {
+            return null;
+        }
+
+        $baseline = is_array($this->configuredSettings) ? $this->configuredSettings : [];
+        if (
+            ($saved['access_token'] ?? null) === ($baseline['access_token'] ?? null)
+            && ($saved['refresh_token'] ?? null) === ($baseline['refresh_token'] ?? null)
+        ) {
+            return null;
+        }
+
+        return $saved;
+    }
+
+    /**
+     * Read the CURRENT stored document through the read seam.
+     *
+     * Fails OPEN to null when no reader is bound or the read itself throws:
+     * a settings-store flake must never become a credential-custody outage —
+     * the plugin keeps operating on its last-observed document (and the
+     * ordinary rotation guards still hold), with the failure named.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function readStoredDocument(): ?array
+    {
+        if (!$this->settingsRepository instanceof TraktSettingsReader) {
+            return null;
+        }
+
+        try {
+            return $this->settingsRepository->current();
+        } catch (\Throwable $e) {
+            $this->logger->warning('Trakt plugin: settings read seam failed; custody checks degraded', [
+                'error' => $e->getMessage(),
+            ]);
+            return null;
+        }
     }
 
     /**

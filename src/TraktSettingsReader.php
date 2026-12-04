@@ -1,0 +1,68 @@
+<?php
+
+/**
+ * Phlix media server component: Trakt.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Plugins\Scrobbler\Trakt;
+
+/**
+ * Read seam for the CURRENT stored Trakt settings document.
+ *
+ * Companion to {@see TraktSettingsRepository}: the writer tells the plugin
+ * where settings GO, this seam tells it what is at REST right now. The host
+ * rewrites the whole `plugins.settings_json` column wholesale and other
+ * plugin processes rotate the same one-time refresh credential concurrently
+ * (phlix-trakt-004), so a write-only view forces the plugin to treat its
+ * configure()-time snapshot as the truth of storage — exactly the stale
+ * assumption that lets a last-writer-wins clobber bury a newer credential
+ * generation, and that made a host save of unmodelled keys invisible until
+ * the next restart (S-trakt-04 deferred half, S-trakt-04c).
+ *
+ * The plugin holds one repository object and asks it for both roles
+ * (`instanceof`), so a host binds a single reader/writer instance; an older
+ * writer-only binding keeps working, only without the stale-aware custody
+ * protections (the plugin logs that degradation once, loudly, at its first
+ * persist through such a writer).
+ *
+ * Implementations return the document in its STORED form: cipher envelopes
+ * exactly as written, never decrypted and never normalized — the plugin's
+ * drift comparison byte-compares against the stored bytes IT last wrote, so
+ * both sides of every comparison are storage-shaped. An empty array means
+ * "no observable row" (fresh install, or storage the plugin cannot see);
+ * it is deliberately NOT treated as "the row was cleared", because host
+ * clears re-enter the plugin through {@see ConfigurableInterface} delivery
+ * on the next save, and reading a transient empty as a clear would discard
+ * live in-memory credentials.
+ *
+ * A read that cannot be answered should throw: the plugin fails OPEN to its
+ * last-observed document (a read flake must never become a custody outage)
+ * and logs a warning naming the error.
+ *
+ * @package Phlix\Plugins\Scrobbler\Trakt
+ * @since 1.6.0
+ */
+interface TraktSettingsReader
+{
+    /**
+     * The current stored settings document, in stored form.
+     *
+     * @return array<string, mixed> The whole stored map (the same shape
+     *                              {@see TraktSettingsRepository::save()}
+     *                              receives), or [] when no row is
+     *                              observable. Keys the plugin does not
+     *                              model must be carried verbatim — they
+     *                              are the host's, and the merge in
+     *                              {@see TraktPlugin::persistSettings()}
+     *                              protects them on the next write.
+     *
+     * @throws \Throwable When storage cannot be answered; the plugin
+     *                    degrades to its last-observed document.
+     */
+    public function current(): array;
+}

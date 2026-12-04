@@ -12,6 +12,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
+use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsReader;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use ReflectionMethod;
@@ -36,6 +37,10 @@ use ReflectionMethod;
  *   mid-exchange makes this process refuse the POST (never a concurrent
  *   double-rotation of the one-time refresh token), on both the proactive
  *   and the 401-recovery owner paths.
+ * - phlix-trakt-004 (S-trakt-04c, the 04b-deferred read-seam half): a
+ *   generation whose in-memory credential is stale against storage ADOPTS
+ *   the advanced stored pair instead of exchanging (or clobbering) it — on
+ *   both owner paths, at park-flush time, and in the write-time merge base.
  */
 final class CrossProcessRefreshRaceTest extends TestCase
 {
@@ -344,6 +349,231 @@ final class CrossProcessRefreshRaceTest extends TestCase
         }
     }
 
+    /**
+     * S-trakt-04c (phlix-trakt-004, the 04b-deferred read-seam half): a
+     * second process rotated AND persisted while this generation idled —
+     * storage now holds a newer pair than this instance's stale, already-
+     * expired in-memory one. ensureFreshToken() must ADOPT the advanced
+     * stored pair under the exchange lock instead of POSTing the (stale)
+     * refresh token it still carries: Trakt has already consumed it once,
+     * a second exchange of the same generation is exactly what invalidates
+     * the account. Adoption writes nothing back — storage is current.
+     */
+    public function testStaleGenerationAdoptsAdvancedStorageInsteadOfExchanging(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceRotateApi();
+        $logger = new RaceCapturingLogger();
+
+        $stale = new TraktSettings(
+            accessToken: 'genA-access',
+            refreshToken: 'genA-refresh',
+            expiresAt: time() - 60,
+            username: 'nora',
+        );
+
+        // Generation A persisted its rotated pair; this (B) generation
+        // hydrated a stale document (configure-time copy) and storage has
+        // since advanced past it.
+        $advanced = array_merge(
+            $stale->toArray(),
+            [
+                'enabled' => true,
+                'client_id' => 'cid-adv',
+                'access_token' => 'advanced-access',
+                'refresh_token' => 'advanced-refresh',
+                'expires_at' => time() + 7200,
+            ]
+        );
+        $repo->stored = $advanced;
+
+        $plugin = new TraktPlugin($stale, $logger, $api, $repo, null, self::scratchLockPath('adopt'));
+        $plugin->configure(array_merge($stale->toArray(), ['enabled' => true, 'client_id' => 'cid-adv']));
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'the adopted stored pair serves the caller');
+        $this->assertSame(0, $api->refreshCalls, 'storage is ahead — the exchange must not fire at all');
+        $this->assertSame([], $repo->saved, 'adoption writes nothing back; storage is already current');
+        $this->assertSame('advanced-access', $plugin->getSettings()->accessToken);
+        $this->assertTrue($logger->hasWarningContaining('adopted credential state from storage'));
+    }
+
+    /**
+     * The same stale-aware adoption guards the 401-recovery owner path:
+     * when the live POST's pair is dead AND storage has moved on, recovery
+     * adopts rather thanPOSTing the dead pair's refresh token. The retry
+     * then runs on the adopted access token (a second 401 never happens).
+     */
+    public function testAuthFailureRecoveryAdoptsAdvancedStorageInsteadOfExchanging(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceAuthFailApi();
+
+        $stale = new TraktSettings(
+            accessToken: 'current-access',
+            refreshToken: 'current-refresh',
+            expiresAt: time() + 3600,
+            username: 'gina',
+        );
+
+        // Another process already replaced the pair the 401 just killed.
+        $repo->stored = array_merge(
+            $stale->toArray(),
+            [
+                'enabled' => true,
+                'client_id' => 'cid-adv401',
+                'access_token' => 'advanced-access',
+                'refresh_token' => 'advanced-refresh',
+                'expires_at' => time() + 7200,
+            ]
+        );
+
+        $plugin = new TraktPlugin($stale, new NullLogger(), $api, $repo, null, self::scratchLockPath('adv401'));
+        $plugin->configure(array_merge($stale->toArray(), ['enabled' => true, 'client_id' => 'cid-adv401']));
+
+        $item = MediaItem::fromRow([
+            'id' => 'mi-1',
+            'name' => 'Test Movie',
+            'type' => 'movie',
+            'path' => '/movies/test.mkv',
+            'metadata_json' => '{}',
+        ]);
+        $execute = new ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+
+        $execute->invoke($plugin, 'stop', $item, 50.0, 'current-access', $api);
+
+        $this->assertSame(0, $api->refreshCalls, 'advanced storage serves the 401; no POST of the dead pair');
+        $this->assertSame(2, $api->scrobbleStopCalls, '401, then the retry runs on the adopted pair');
+        $this->assertSame('advanced-access', $plugin->getSettings()->accessToken);
+        $this->assertSame([], $repo->saved, 'adoption alone persists nothing');
+    }
+
+    /**
+     * Park-vs-storage race: a rotate-persist failed (the rotated pair is
+     * queued), and while it sat queued ANOTHER process advanced storage.
+     * The flush must see the newer generation and DISCARD the park (ERROR)
+     * rather than clobber it with our older, already-consumed pair — then
+     * boot from the adopted row, no re-rotation.
+     */
+    public function testQueuedCredentialWriteIsDiscardedWhenStorageAdvancedPastIt(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceRotateApi();
+        $logger = new RaceCapturingLogger();
+
+        $settings = new TraktSettings(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            expiresAt: time() - 3600,
+            username: 'petra',
+        );
+
+        $plugin = new TraktPlugin($settings, $logger, $api, $repo, null, self::scratchLockPath('discard'));
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-dsc']));
+
+        // Rotate succeeds in memory; the persist fails and parks.
+        $repo->failNext = true;
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertSame(1, $api->refreshCalls);
+
+        // A sibling process lands its own newer generation in storage while
+        // our write is queued.
+        $repo->stored = array_merge(
+            $settings->toArray(),
+            [
+                'enabled' => true,
+                'client_id' => 'cid-dsc',
+                'access_token' => 'sibling-access',
+                'refresh_token' => 'sibling-refresh',
+                'expires_at' => time() + 7200,
+            ]
+        );
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'the flushed cycle serves the caller via adoption');
+        $this->assertSame([], $repo->saved, 'the queued pair must never clobber the newer stored generation');
+        $this->assertTrue(
+            $logger->hasErrorContaining('deferred credential write discarded'),
+            'dropping a credential we failed to persist is ERROR-loud'
+        );
+        $this->assertSame(1, $api->refreshCalls, 'adoption served the fresh pair — no second exchange');
+        $this->assertSame('sibling-access', $plugin->getSettings()->accessToken);
+    }
+
+    /**
+     * Write-time merge base is the CURRENT stored document, not only the
+     * configure()-time copy: a host key added to the row after our last
+     * configure() (no credential change, so no drift) must still survive
+     * the whole-column write.
+     */
+    public function testPersistMergeCarriesHostKeysAddedToStorageAfterConfigure(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceRotateApi();
+
+        $settings = new TraktSettings(
+            accessToken: 'same-access',
+            refreshToken: 'same-refresh',
+            expiresAt: time() - 5,
+            username: 'quinn',
+        );
+
+        // Storage holds the SAME credential generation plus a key added
+        // after configure(): no drift (adoption must NOT fire), but the
+        // key is newer than our baseline document.
+        $repo->stored = array_merge(
+            $settings->toArray(),
+            ['enabled' => true, 'client_id' => 'cid-mrg', 'scrobbler_weight' => 7]
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, null, self::scratchLockPath('merge'));
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-mrg']));
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertSame(1, $api->refreshCalls, 'no drift: the ordinary rotation still owns the exchange');
+        $this->assertCount(1, $repo->saved);
+        $this->assertSame(7, $repo->saved[0]['scrobbler_weight'], 'the late host key rides the whole-column write');
+        $this->assertSame('rotated-access', $repo->saved[0]['access_token']);
+    }
+
+    /**
+     * Operator posture (legacy binding): a writer that exposes no read seam
+     * keeps persisting exactly as before — but the stale-aware protections
+     * it cannot serve are named, ONCE, not silently.
+     */
+    public function testWriterWithoutReadSeamDegradesLoudlyOnceAndPersistsAnyway(): void
+    {
+        $repo = new RaceWriterOnlyRepository();
+        $api = new RaceRotateApi();
+        $logger = new RaceCapturingLogger();
+
+        $settings = new TraktSettings(
+            accessToken: 'legacy-access',
+            refreshToken: 'legacy-refresh',
+            expiresAt: time() - 5,
+            username: 'walt',
+        );
+
+        $plugin = new TraktPlugin($settings, $logger, $api, $repo, null, self::scratchLockPath('legacy'));
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-lgy']));
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertSame(1, $api->refreshCalls, 'the ordinary rotation proceeds');
+        $this->assertCount(1, $repo->saved, 'legacy write proceeds unchanged');
+        $this->assertSame(
+            1,
+            $logger->countWarningsContaining('no settings reader bound'),
+            'the inactive-protection note fires once per generation'
+        );
+
+        // A second persist through the same writer must not repeat the note.
+        $plugin->setAccessToken('later-access');
+        $this->assertCount(2, $repo->saved, 'the second write proceeds unchanged');
+        $this->assertSame(
+            1,
+            $logger->countWarningsContaining('no settings reader bound'),
+            'still one note — it is a posture, not a per-write event'
+        );
+    }
+
     private static function scratchLockPath(string $key): string
     {
         return sys_get_temp_dir() . '/phlix-trakt-race-' . $key . '-' . getmypid() . '.lock';
@@ -380,12 +610,20 @@ final class CrossProcessRefreshRaceTest extends TestCase
  * @internal test seam — whole-document recorder with a one-shot failure arm,
  * self-contained so this file never depends on class order across test files.
  */
-final class RaceRecordingRepository implements TraktSettingsRepository
+final class RaceRecordingRepository implements TraktSettingsRepository, TraktSettingsReader
 {
     /** @var array<int, array<string, mixed>> */
     public array $saved = [];
 
     public bool $failNext = false;
+
+    /**
+     * The observable stored row: mirrors every successful save, and tests
+     * overwrite it directly to simulate ANOTHER process advancing storage.
+     *
+     * @var array<string, mixed>|null
+     */
+    public ?array $stored = null;
 
     public function save(array $settings): void
     {
@@ -394,6 +632,84 @@ final class RaceRecordingRepository implements TraktSettingsRepository
             throw new \RuntimeException('simulated write failure');
         }
         $this->saved[] = $settings;
+        $this->stored = $settings;
+    }
+
+    public function current(): array
+    {
+        return $this->stored ?? [];
+    }
+}
+
+/**
+ * @internal test seam — pre-S-trakt-04c writer-only binding (no read seam),
+ * the legacy host posture the degrade note must name once.
+ */
+final class RaceWriterOnlyRepository implements TraktSettingsRepository
+{
+    /** @var array<int, array<string, mixed>> */
+    public array $saved = [];
+
+    public function save(array $settings): void
+    {
+        $this->saved[] = $settings;
+    }
+}
+
+/**
+ * @internal test seam — PSR-3 recorder for the custody log law. Local to
+ * this file so it never depends on class order across test files.
+ */
+final class RaceCapturingLogger extends NullLogger
+{
+    /** @var list<string> */
+    public array $warnings = [];
+
+    /** @var list<string> */
+    public array $errors = [];
+
+    public function warning($message, array $context = []): void
+    {
+        $this->warnings[] = (string) $message;
+    }
+
+    public function error($message, array $context = []): void
+    {
+        $this->errors[] = (string) $message;
+    }
+
+    public function hasWarningContaining(string $needle): bool
+    {
+        foreach ($this->warnings as $message) {
+            if (str_contains($message, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function hasErrorContaining(string $needle): bool
+    {
+        foreach ($this->errors as $message) {
+            if (str_contains($message, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function countWarningsContaining(string $needle): int
+    {
+        $count = 0;
+        foreach ($this->warnings as $message) {
+            if (str_contains($message, $needle)) {
+                $count++;
+            }
+        }
+
+        return $count;
     }
 }
 

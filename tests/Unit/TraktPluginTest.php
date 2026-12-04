@@ -808,7 +808,12 @@ final class TraktPluginTest extends TestCase
         $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
         $logger->expects($this->exactly(2))->method('error')
             ->with($this->stringContains('refusing to persist a newly linked account unencrypted'));
-        $logger->expects($this->never())->method('warning');
+        // S-trakt-04c re-pin (measured red at tip bf5f5c28): this fixture's
+        // repository is writer-only, so the one-shot degrade note is now the
+        // first warning of the refusal story; the plaintext warning itself
+        // must still never appear behind a refusal.
+        $logger->expects($this->once())->method('warning')
+            ->with($this->stringContains('no settings reader bound'));
 
         $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), $repo, null);
 
@@ -847,7 +852,14 @@ final class TraktPluginTest extends TestCase
     {
         $repo = new RecordingSettingsRepository();
         $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
-        $logger->expects($this->once())->method('warning')->with($this->stringContains('unencrypted'));
+        // S-trakt-04c re-pin (measured red at tip bf5f5c28): the writer-only
+        // fixture now opens with the one-shot "no settings reader bound"
+        // note; the legacy plaintext-degrade warning still carries on.
+        $messages = [];
+        $logger->expects($this->exactly(2))->method('warning')
+            ->willReturnCallback(function ($message, array $context = []) use (&$messages): void {
+                $messages[] = (string) $message;
+            });
         $logger->expects($this->never())->method('error');
 
         $plugin = new TraktPlugin(null, $logger, new FakeTraktApi(), $repo, null);
@@ -858,6 +870,16 @@ final class TraktPluginTest extends TestCase
         $this->assertCount(1, $repo->saved);
         $this->assertSame('rotated-a', $repo->saved[0]['access_token']);
         $this->assertSame('old-r', $repo->saved[0]['refresh_token']);
+        $this->assertSame(
+            1,
+            count(array_filter($messages, static fn (string $m): bool => str_contains($m, 'no settings reader bound'))),
+            'the degrade note names the writer-only posture exactly once'
+        );
+        $this->assertSame(
+            1,
+            count(array_filter($messages, static fn (string $m): bool => str_contains($m, 'unencrypted'))),
+            'the legacy plaintext-degrade warning still rides the write'
+        );
     }
 
     /**
