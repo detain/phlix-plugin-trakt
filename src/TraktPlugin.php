@@ -206,6 +206,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * the same flag serialises the in-process call path. The guard is keyed by
      * this instance because each plugin instance is scoped to one account's
      * settings.
+     *
+     * S-trakt-04b extended the law across processes: resident workers and
+     * fresh-per-tick instances hydrate the SAME stored pair, so the in-memory
+     * flag alone left concurrent processes free to double-POST the one-time
+     * refresh token. Every owner section now also holds an advisory flock on
+     * a per-account lock file ({@see self::acquireProcessRefreshLock()});
+     * contention refuses the exchange (deferred, never blocking) exactly as
+     * the synchronous re-entry arm does.
      */
     private bool $refreshInProgress = false;
 
@@ -245,6 +253,26 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private bool $storedTokensEncrypted = false;
 
+    /**
+     * Explicit lock-file override (constructor seam, phlix-trakt-004
+     * S-trakt-04b). Null on the production path — the real posture resolves
+     * env tier then identity default in {@see self::resolveTokenLockPath()}.
+     */
+    private ?string $processLockPath = null;
+
+    /**
+     * Open handle holding the cross-process token-exchange lock for the
+     * duration of an owner section; null when this instance holds nothing.
+     *
+     * The lock (advisory flock, {@see self::acquireProcessRefreshLock()})
+     * serializes the OAuth exchange across every process of the install that
+     * hydrates the same stored credential — the cross-process half of the
+     * phlix-trakt-004 single-flight law the in-memory gate cannot reach.
+     *
+     * @var resource|null
+     */
+    private $refreshProcessLock = null;
+
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
 
@@ -270,6 +298,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *                                     (test seam; production resolves it from the container)
      * @param TokenCipher|null $tokenCipher Cipher used to encrypt tokens at rest
      *                                     (test seam; production resolves it from the container)
+     * @param string|null $processLockPath Explicit cross-process exchange lock file
+     *                                     (test/operator seam; null resolves env tier
+     *                                     then the identity default — phlix-trakt-004)
      */
     public function __construct(
         ?TraktSettings $settings = null,
@@ -277,12 +308,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         ?TraktApi $api = null,
         ?TraktSettingsRepository $settingsRepository = null,
         ?TokenCipher $tokenCipher = null,
+        ?string $processLockPath = null,
     ) {
         $this->settings = $settings ?? new TraktSettings();
         $this->logger = $logger ?? new NullLogger();
         $this->api = $api;
         $this->settingsRepository = $settingsRepository;
         $this->tokenCipher = $tokenCipher;
+        $this->processLockPath = $processLockPath;
         // TRK-4: constructor settings are the stored state ("loaded from DB").
         $this->storedLinked = self::carriesToken($this->settings->accessToken, $this->settings->refreshToken);
     }
@@ -1222,7 +1255,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * refresh; concurrent callers AWAIT it (yielding inside a coroutine) and
      * then re-evaluate expiry (double-checked locking) so they reuse the
      * freshly-rotated token instead of issuing a second, account-invalidating
-     * refresh. The gate is always released (try/finally) — including when the
+     * refresh. The gate is process-wide as well as in-memory: the owner
+     * section takes a shared advisory lock before any POST, and a sibling
+     * process that cannot take it defers the exchange to its next call.
+     * The gate is always released (try/finally) — including when the
      * refresh throws — so a failed refresh never wedges future refreshes.
      *
      * @return bool True when a valid (fresh or freshly-refreshed) token is
@@ -1271,9 +1307,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // expired, gate released). Fall through and attempt our own refresh.
         }
 
-        // We are the single-flight owner for this refresh cycle.
+        // We are the single-flight owner for this refresh cycle — in THIS
+        // process. phlix-trakt-004 (S-trakt-04b): the owner section first
+        // takes the cross-process exchange lock; a sibling process already
+        // mid-exchange makes the POST below the exact double-rotation the
+        // gate exists to prevent, so the cycle is deferred to the next call.
         $this->beginRefresh();
         try {
+            if (!$this->acquireProcessRefreshLock()) {
+                return false;
+            }
+
             // Re-check under the gate in case a refresh completed between our
             // initial expiry check and acquiring ownership.
             if (!$this->settings->isTokenExpired()) {
@@ -1282,6 +1326,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
             return $this->performTokenRefresh();
         } finally {
+            $this->releaseProcessRefreshLock();
             $this->endRefresh();
         }
     }
@@ -1418,6 +1463,114 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Resolve the shared token-exchange lock file for an install (S-trakt-04b).
+     *
+     * Precedence: explicit override (constructor seam) → operator env
+     * TRAKT_TOKEN_REFRESH_LOCK (read through the same three-channel helper
+     * as every other operator value, empty string meaning unset) → a default
+     * under the system temp dir keyed by the OAuth client_id. The identity
+     * makes the lock per-account: two processes hydrating the same stored
+     * row compute the same path (and serialize), while distinct accounts on
+     * one box never queue behind each other. The raw id is hashed so no
+     * credential material names a filesystem path.
+     *
+     * @param string|null $clientId Configured OAuth client_id (identity tier)
+     * @param string|null $override Explicit path (seam tier)
+     *
+     * @return string Absolute lock-file path
+     */
+    public static function resolveTokenLockPath(?string $clientId = null, ?string $override = null): string
+    {
+        $override ??= TraktOperatorConfig::envValue('TRAKT_TOKEN_REFRESH_LOCK');
+        if ($override !== null && $override !== '') {
+            return $override;
+        }
+
+        $identity = $clientId !== null && $clientId !== '' ? $clientId : 'trakt';
+
+        return sys_get_temp_dir() . '/phlix-trakt-refresh-' . substr(hash('sha256', $identity), 0, 16) . '.lock';
+    }
+
+    /**
+     * The lock path for this instance: seam override, then env tier, then the
+     * identity default derived from the configured client_id.
+     */
+    private function tokenLockPath(): string
+    {
+        $clientId = is_string($this->configuredSettings['client_id'] ?? null)
+            ? $this->configuredSettings['client_id']
+            : null;
+
+        return self::resolveTokenLockPath($clientId, $this->processLockPath);
+    }
+
+    /**
+     * Take the cross-process token-exchange lock at owner-section entry.
+     *
+     * LOCK_EX|LOCK_NB: the refuse arm must never block a Workerman event
+     * loop, so contention reports failure and the next playback event
+     * retries — the same posture the in-process synchronous re-entry arm
+     * has always had. When the lock file itself cannot be opened the gate
+     * DEGRADES to the process-local single-flight (a missing /tmp is not a
+     * reason to stop all credential custody).
+     *
+     * @return bool True when the caller may proceed with the exchange (lock
+     *              held or degraded); false when a sibling process owns it.
+     */
+    private function acquireProcessRefreshLock(): bool
+    {
+        if ($this->refreshProcessLock !== null) {
+            return true;
+        }
+
+        $path = $this->tokenLockPath();
+        $handle = @fopen($path, 'c');
+        if ($handle === false) {
+            $this->logger->warning(
+                'Trakt plugin: token refresh lock file unavailable; falling back to the process-local gate',
+                ['path' => $path]
+            );
+
+            return true;
+        }
+
+        if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+            $this->logger->warning(
+                'Trakt plugin: another process is exchanging Trakt tokens; refresh deferred to the next call',
+                ['path' => $path]
+            );
+
+            return false;
+        }
+
+        $this->refreshProcessLock = $handle;
+
+        return true;
+    }
+
+    /**
+     * Release the cross-process exchange lock (owner-section `finally`).
+     *
+     * No-op when nothing is held (degraded arm or a refusal, which closed its
+     * own probe handle). Closing the descriptor also drops the advisory lock
+     * at process exit, so a crashed owner cannot wedge the box.
+     *
+     * @return void
+     */
+    private function releaseProcessRefreshLock(): void
+    {
+        $handle = $this->refreshProcessLock;
+        $this->refreshProcessLock = null;
+        if ($handle === null) {
+            return;
+        }
+
+        flock($handle, LOCK_UN);
+        fclose($handle);
+    }
+
+    /**
      * Recover from a 401 raised mid-scrobble by forcing a single token refresh.
      *
      * Unlike {@see TraktPlugin::ensureFreshToken()} this does not consult the
@@ -1480,6 +1633,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $this->beginRefresh();
         try {
+            // Same cross-process exchange lock as the proactive owner path
+            // (phlix-trakt-004, S-trakt-04b): a sibling process mid-exchange
+            // means this 401's pair may already be rotating elsewhere, so the
+            // recovery is refused and the caller skips its retry.
+            if (!$this->acquireProcessRefreshLock()) {
+                return false;
+            }
+
             // Re-check under the gate: a rotation may have completed between
             // the checks above and acquiring ownership.
             if ($this->settings->refreshToken !== $refreshToken) {
@@ -1500,6 +1661,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
             return true;
         } finally {
+            $this->releaseProcessRefreshLock();
             $this->endRefresh();
         }
     }
@@ -1674,11 +1836,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Retry a credential payload whose last write failed (phlix-trakt-004).
      *
-     * Called from {@see self::ensureFreshToken()} BEFORE any further
-     * rotation, so storage never lags behind a second consumed token. A
-     * successful flush clears the dirty flag; another failure keeps it
-     * queued — at most one credential generation is ever at risk instead
-     * of a silently resurrected older one on every boot.
+     * Called from {@see self::ensureFreshToken()} at entry, so the proactive
+     * path never rotates on top of a generation storage has not received.
+     * The 401-recovery path ({@see self::refreshAfterAuthFailure()}) may
+     * rotate without a preceding flush, and that is safe by construction:
+     * its persistSettings() either lands and clears the park, or fails and
+     * OVERWRITES {@see self::$pendingPersist} with the newest document — a
+     * later flush therefore always writes the latest known generation and
+     * can never resurrect a consumed older one. A successful flush clears
+     * the dirty flag; another failure keeps it queued — at most one
+     * credential generation is ever at risk instead of a silently
+     * resurrected older one on every boot.
      *
      * @return void
      */

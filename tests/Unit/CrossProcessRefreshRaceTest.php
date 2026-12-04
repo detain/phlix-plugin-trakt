@@ -4,14 +4,17 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
+use Phlix\Media\Library\MediaItem;
 use Phlix\Plugins\Scrobbler\Trakt\HttpClientInterface;
 use Phlix\Plugins\Scrobbler\Trakt\SodiumTokenCipher;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
+use ReflectionMethod;
 
 /**
  * Second-plugin-generation (restart-simulating) custody pins for the
@@ -28,6 +31,11 @@ use Psr\Log\NullLogger;
  * - phlix-trakt-004: a failed rotate-persist parks (dirty flag) and is
  *   flushed before any further rotation, so the next generation boots from
  *   the CURRENT pair rather than resurrecting the consumed one.
+ * - phlix-trakt-004 (S-trakt-04b): the exchange itself is serialized ACROSS
+ *   processes by an advisory flock on a shared lock file — a sibling process
+ *   mid-exchange makes this process refuse the POST (never a concurrent
+ *   double-rotation of the one-time refresh token), on both the proactive
+ *   and the 401-recovery owner paths.
  */
 final class CrossProcessRefreshRaceTest extends TestCase
 {
@@ -150,6 +158,222 @@ final class CrossProcessRefreshRaceTest extends TestCase
             'plaintext-stored row reports its true form',
         );
     }
+
+    /**
+     * S-trakt-04b (phlix-trakt-004, cross-process half): while a sibling
+     * process holds the advisory exchange lock, ensureFreshToken() must
+     * REFUSE the rotation outright — no POST of the one-time refresh token
+     * into a concurrent exchange. Once the sibling releases, the very next
+     * call rotates, and a successful exchange releases the lock again (no
+     * leaked fd that would deadlock the box until process exit).
+     */
+    public function testRotationIsRefusedWhileAnotherProcessHoldsTheExchangeLock(): void
+    {
+        $lockPath = self::scratchLockPath('rotate');
+        $holder = self::holdLock($lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $settings = new TraktSettings(
+                accessToken: 'stale-access',
+                refreshToken: 'stale-refresh',
+                expiresAt: time() - 60,
+                username: 'hank',
+            );
+
+            $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, null, $lockPath);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-rt']));
+
+            $this->assertFalse(
+                $plugin->ensureFreshToken(),
+                'a sibling process mid-exchange must block this rotation',
+            );
+            $this->assertSame(0, $api->refreshCalls, 'refused by the gate: no concurrent POST of the one-time token');
+            $this->assertSame([], $repo->saved, 'a refused exchange persists nothing');
+
+            self::releaseLock($holder);
+
+            $this->assertTrue($plugin->ensureFreshToken(), 'once the sibling finishes, the retry rotates');
+            $this->assertSame(1, $api->refreshCalls);
+            $this->assertCount(1, $repo->saved);
+
+            // After the successful owner section the lock must be free again.
+            $probe = fopen($lockPath, 'c');
+            $this->assertNotFalse($probe);
+            $this->assertTrue(
+                flock($probe, LOCK_EX | LOCK_NB),
+                'a completed exchange must release the process lock (no leaked handle)',
+            );
+            flock($probe, LOCK_UN);
+            fclose($probe);
+        } finally {
+            @unlink($lockPath);
+        }
+    }
+
+    /**
+     * The 401-recovery owner path runs THROUGH the same process-wide gate:
+     * while a sibling holds the lock, the auth-failure exchange is refused
+     * (no second rotation, no retry), and the credential stays untouched.
+     * After release the same path rotates once and retries the scrobble.
+     *
+     * executeScrobble() is reached by reflection because the full event
+     * wiring (container, item repository alias) belongs to TraktPluginTest's
+     * harness; the gate behaviour under test lives entirely in the plugin.
+     */
+    public function testAuthFailureExchangeIsRefusedWhileAnotherProcessIsRotating(): void
+    {
+        $lockPath = self::scratchLockPath('authfail');
+        $holder = self::holdLock($lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceAuthFailApi();
+            $settings = new TraktSettings(
+                accessToken: 'current-access',
+                refreshToken: 'current-refresh',
+                expiresAt: time() + 3600,
+                username: 'gina',
+            );
+
+            $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, null, $lockPath);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-af']));
+
+            $item = MediaItem::fromRow([
+                'id' => 'mi-1',
+                'name' => 'Test Movie',
+                'type' => 'movie',
+                'path' => '/movies/test.mkv',
+                'metadata_json' => '{}',
+            ]);
+            $execute = new ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+
+            $execute->invoke($plugin, 'stop', $item, 50.0, 'current-access', $api);
+
+            $this->assertSame(0, $api->refreshCalls, 'cross-process gate must refuse the 401-path exchange');
+            $this->assertSame(1, $api->scrobbleStopCalls, 'a refused recovery must not retry the scrobble');
+            $this->assertSame('current-refresh', $plugin->getSettings()->refreshToken, 'credential untouched');
+            $this->assertSame([], $repo->saved);
+
+            self::releaseLock($holder);
+
+            $execute->invoke($plugin, 'stop', $item, 50.0, 'current-access', $api);
+
+            $this->assertSame(1, $api->refreshCalls, 'once the gate clears, 401 recovery rotates exactly once');
+            $this->assertSame(3, $api->scrobbleStopCalls, '401 + retry after the rotation');
+            $this->assertSame('post-401-access', $plugin->getSettings()->accessToken);
+            $this->assertCount(1, $repo->saved, 'the rotated pair is persisted');
+        } finally {
+            @unlink($lockPath);
+        }
+    }
+
+    /**
+     * Operator posture: TRAKT_TOKEN_REFRESH_LOCK points every process of
+     * the install at ONE shared lock file. Read through the env tier (no
+     * constructor seam), the gate serializes against the env path.
+     */
+    public function testTokenRefreshLockEnvOverrideSelectsTheSharedLockFile(): void
+    {
+        $lockPath = self::scratchLockPath('env');
+        putenv('TRAKT_TOKEN_REFRESH_LOCK=' . $lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $settings = new TraktSettings(
+                accessToken: 'env-access',
+                refreshToken: 'env-refresh',
+                expiresAt: time() - 30,
+                username: 'iris',
+            );
+
+            // No lock-path seam: resolution must fall to the env tier.
+            $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, null);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-env']));
+
+            $holder = self::holdLock($lockPath);
+            $this->assertFalse(
+                $plugin->ensureFreshToken(),
+                'the env-named lock file is the one the gate takes',
+            );
+            $this->assertSame(0, $api->refreshCalls);
+            self::releaseLock($holder);
+
+            $this->assertTrue($plugin->ensureFreshToken());
+            $this->assertSame(1, $api->refreshCalls);
+        } finally {
+            putenv('TRAKT_TOKEN_REFRESH_LOCK');
+            @unlink($lockPath);
+        }
+    }
+
+    /**
+     * With neither seam nor env, the default lock file is derived from the
+     * configured OAuth client_id (identity-scoped so distinct accounts on
+     * one box never queue behind each other, while same-row processes do).
+     * The expected path is computed independently here — a pin, not a
+     * re-call of the implementation.
+     */
+    public function testDefaultLockFileIsDerivedFromTheAccountId(): void
+    {
+        $expected = sys_get_temp_dir() . '/phlix-trakt-refresh-'
+            . substr(hash('sha256', 'cid-default'), 0, 16) . '.lock';
+
+        $holder = self::holdLock($expected);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $settings = new TraktSettings(
+                accessToken: 'def-access',
+                refreshToken: 'def-refresh',
+                expiresAt: time() - 5,
+                username: 'june',
+            );
+
+            $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, null);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-default']));
+
+            $this->assertFalse($plugin->ensureFreshToken(), 'the client_id-derived default gate is in force');
+            $this->assertSame(0, $api->refreshCalls);
+        } finally {
+            self::releaseLock($holder);
+            @unlink($expected);
+        }
+    }
+
+    private static function scratchLockPath(string $key): string
+    {
+        return sys_get_temp_dir() . '/phlix-trakt-race-' . $key . '-' . getmypid() . '.lock';
+    }
+
+    /**
+     * @return resource an open handle holding LOCK_EX on $path
+     */
+    private static function holdLock(string $path)
+    {
+        $handle = fopen($path, 'c');
+        if ($handle === false) {
+            throw new \RuntimeException('cannot open scratch lock ' . $path);
+        }
+        if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+            throw new \RuntimeException('scratch lock already held: ' . $path);
+        }
+
+        return $handle;
+    }
+
+    /**
+     * @param resource $handle
+     */
+    private static function releaseLock($handle): void
+    {
+        flock($handle, LOCK_UN);
+        fclose($handle);
+    }
 }
 
 /**
@@ -190,6 +414,48 @@ final class RaceRotateApi extends TraktApi
     public function __construct()
     {
         parent::__construct(new RaceNullClient(), 'client-id', 'client-secret', new NullLogger());
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->refreshCalls++;
+
+        return $this->refreshResult;
+    }
+}
+
+/**
+ * @internal test seam — scrobbles 401 while the OLD access token is in use
+ * (server-side revocation shape) and rotate on demand, so the auth-failure
+ * recovery path can be driven deterministically.
+ */
+final class RaceAuthFailApi extends TraktApi
+{
+    public int $refreshCalls = 0;
+
+    public int $scrobbleStopCalls = 0;
+
+    /** @var array<string, mixed> */
+    public array $refreshResult = [
+        'access_token' => 'post-401-access',
+        'refresh_token' => 'post-401-refresh',
+        'expires_in' => 7200,
+    ];
+
+    public function __construct()
+    {
+        parent::__construct(new RaceNullClient(), 'client-id', 'client-secret', new NullLogger());
+    }
+
+    public function scrobbleStop(MediaItem $item, float $progress, string $accessToken): array
+    {
+        $this->scrobbleStopCalls++;
+
+        if ($accessToken === 'current-access') {
+            throw new TraktAuthenticationException('token revoked', 401);
+        }
+
+        return [];
     }
 
     public function refreshAccessToken(string $refreshToken): array
