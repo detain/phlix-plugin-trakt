@@ -1357,21 +1357,65 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
-     * PG-143: the flag follows the plugin's actual cipher posture — an
-     * enabled plugin holding a TokenCipher reports true, one without a
-     * usable key reports false rather than leaving the portal guessing.
+     * S-trakt-04 (phlix-trakt-015): the flag answers "is the stored form of
+     * the tokens encrypted?", NOT "did a TokenCipher resolve?". A wired cipher
+     * over legacy plaintext storage reports false; an absent cipher over
+     * envelope storage reports true. The SPA mirror must never promise a
+     * protection the storage does not carry.
      */
-    public function testGetSettingsForSpaAdvertisesCipherPosture(): void
+    public function testTokenEncryptedReportsStoredFormNotPosture(): void
     {
-        $unciphered = new TraktPlugin(new TraktSettings(), new NullLogger());
-        $this->assertFalse($unciphered->getSettingsForSpa()['token_encrypted']);
+        $real = new SodiumTokenCipher(str_repeat("\x0f", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
 
-        $ciphered = new TraktPlugin(
-            settings: new TraktSettings(),
+        // Cipher wired, but the observed state is plaintext credentials
+        // (constructor path — no encrypted stored form has been seen).
+        $cipheredPlain = new TraktPlugin(
+            settings: new TraktSettings(
+                accessToken: 'plain-access',
+                refreshToken: 'plain-refresh',
+                expiresAt: time() + 3600,
+                username: 'erin',
+            ),
             logger: new NullLogger(),
-            tokenCipher: new SodiumTokenCipher(str_repeat("\x0f", SODIUM_CRYPTO_SECRETBOX_KEYBYTES)),
+            tokenCipher: $real,
         );
-        $this->assertTrue($ciphered->getSettingsForSpa()['token_encrypted']);
+        $this->assertFalse(
+            $cipheredPlain->getSettingsForSpa()['token_encrypted'],
+            'a configured cipher must not impersonate an encrypted stored form',
+        );
+
+        // Envelope storage, NO cipher resolved: storage genuinely holds
+        // ciphertext, so the honest report is true.
+        $stored = [
+            'access_token' => $real->encrypt('frank-access'),
+            'refresh_token' => $real->encrypt('frank-refresh'),
+            'expires_at' => time() + 3600,
+            'username' => 'frank',
+        ];
+        $uncipheredEnvelope = new TraktPlugin(TraktSettings::fromArray($stored), new NullLogger());
+        $uncipheredEnvelope->configure($stored);
+        $this->assertTrue(
+            $uncipheredEnvelope->getSettingsForSpa()['token_encrypted'],
+            'stored envelopes are ciphertext even with no cipher resolved',
+        );
+
+        // Legacy plaintext storage with a cipher wired: still plaintext at
+        // rest until a persist actually rewrites it through the cipher.
+        $legacy = [
+            'access_token' => 'legacy-access',
+            'refresh_token' => 'legacy-refresh',
+            'expires_at' => time() + 3600,
+            'username' => 'gina',
+        ];
+        $legacyStored = new TraktPlugin(
+            TraktSettings::fromArray($legacy),
+            new NullLogger(),
+            null,
+            null,
+            $real,
+        );
+        $legacyStored->configure($legacy);
+        $this->assertFalse($legacyStored->getSettingsForSpa()['token_encrypted']);
     }
 
     // --- A3: scrobble progress is a percentage (0-100), not raw seconds -----
@@ -2207,6 +2251,129 @@ final class TraktPluginTest extends TestCase
 
         return $plugin;
     }
+
+    // --- S-trakt-04: persist integrity (phlix-trakt-004/015/016) ---------------
+
+    /**
+     * phlix-trakt-016: the host UPDATEs the WHOLE settings_json column with
+     * whatever the repository is handed, and the settings VO carries only the
+     * seven credential/preference keys — no `enabled`, no unmodeled host keys.
+     * A plugin-side persist must therefore merge over the last configuration
+     * map (read-modify-write), preserving the gate and unrelated keys, or the
+     * next boot reads enabled absent -> false and the sync timer never arms.
+     */
+    public function testPersistMergesEnabledAndUnrelatedHostKeysIntoPayload(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $api = new FakeTraktApi();
+        $api->refreshResult = [
+            'access_token' => 'rotated-access',
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 7200,
+        ];
+        $cipher = new RecordingCipher();
+
+        $settings = $this->expiredSettings();
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, $cipher);
+        $container = new StubContainer([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+        ]);
+        $plugin->onEnable($container);
+        $plugin->configure(array_merge(
+            $settings->toArray(),
+            ['enabled' => true, 'client_id' => 'cid-42', 'note' => ['keep' => 'me']],
+        ));
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertSame(1, $api->refreshCalls);
+        $this->assertNotEmpty($repo->saved, 'persistence writer must be invoked');
+        $last = $repo->saved[count($repo->saved) - 1];
+
+        $this->assertTrue($last['enabled'], 'the plugin must never persist its own gate away');
+        $this->assertSame('cid-42', $last['client_id'], 'unrelated host keys survive the write');
+        $this->assertSame(['keep' => 'me'], $last['note']);
+        $this->assertSame('testuser', $last['username']);
+        $this->assertStringStartsWith('ENC(', (string) $last['access_token'], 'merge must not bypass encryption');
+    }
+
+    /**
+     * phlix-trakt-004: a persist failure AFTER a successful rotation is
+     * credential-custody loss on the next boot — the rotated refresh token was
+     * already consumed upstream, while storage still holds the spent pair.
+     * Warning-only was the defect: the write is now flagged dirty (ERROR
+     * logged) and retried on the next ensureFreshToken() entry.
+     */
+    public function testPersistFailureAfterRotationIsErrorLoggedAndRetried(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $repo->failNext = true;
+        $api = new FakeTraktApi();
+        $api->refreshResult = [
+            'access_token' => 'rotated-access',
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 7200,
+        ];
+        $logger = new CapturingLogger();
+
+        $settings = $this->expiredSettings();
+        $plugin = new TraktPlugin($settings, $logger, $api, $repo, null);
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'rotation completes in memory');
+        $this->assertSame(1, $api->refreshCalls);
+        $this->assertSame([], $repo->saved, 'the failing write recorded nothing');
+        $this->assertTrue(
+            $logger->hasErrorContaining('not durably stored'),
+            'a credential-bearing persist failure is ERROR, not a warning',
+        );
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertCount(1, $repo->saved, 'the deferred write must be retried');
+        $this->assertSame('rotated-access', $repo->saved[0]['access_token']);
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertCount(1, $repo->saved, 'a flushed write is not rewritten');
+    }
+
+    /**
+     * phlix-trakt-015: TRK-4 refused to MINT a fresh plaintext credential, but
+     * a pre-existing link whose STORED form is a cipher envelope still degraded
+     * to plaintext on re-persist when the cipher went missing. Silent
+     * downgrade of existing ciphertext is now refused the same way (ERROR,
+     * nothing written), and the in-memory pair the plugin cannot custody is
+     * dropped (TRK-S4 fail-closed) rather than advertised as linked.
+     */
+    public function testEncryptedStoredLinkRefusesSilentPlaintextRepersist(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x22", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $stored = [
+            'access_token' => $cipher->encrypt('linked-access'),
+            'refresh_token' => $cipher->encrypt('linked-refresh'),
+            'expires_at' => time() + 3600,
+            'username' => 'dave',
+            'enabled' => true,
+        ];
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+
+        // No cipher available to the plugin while storage holds envelopes.
+        $plugin = new TraktPlugin(TraktSettings::fromArray($stored), $logger, null, $repo, null);
+        $plugin->configure($stored);
+
+        $plugin->setAccessToken('brand-new-plaintext');
+
+        $this->assertSame([], $repo->saved, 'ciphertext storage form must not be clobbered with plaintext');
+        $this->assertNull(
+            $plugin->getSettings()->accessToken,
+            'fail closed in memory: the pair that cannot be custodied is dropped',
+        );
+        $this->assertTrue(
+            $logger->hasErrorContaining('refusing'),
+            'the refusal is loud (ERROR), naming the fix',
+        );
+    }
 }
 
 /**
@@ -2542,8 +2709,15 @@ final class RecordingSettingsRepository implements TraktSettingsRepository
     /** @var array<int, array<string, mixed>> */
     public array $saved = [];
 
+    /** S-trakt-04: make the NEXT save() throw (simulated write failure). */
+    public bool $failNext = false;
+
     public function save(array $settings): void
     {
+        if ($this->failNext) {
+            $this->failNext = false;
+            throw new \RuntimeException('simulated write failure');
+        }
         $this->saved[] = $settings;
     }
 }
@@ -2741,8 +2915,27 @@ final class CapturingLogger extends NullLogger
     /** @var list<string> */
     public array $warnings = [];
 
+    /** @var list<string> */
+    public array $errors = [];
+
     public function warning($message, array $context = []): void
     {
         $this->warnings[] = (string) $message;
+    }
+
+    public function error($message, array $context = []): void
+    {
+        $this->errors[] = (string) $message;
+    }
+
+    public function hasErrorContaining(string $needle): bool
+    {
+        foreach ($this->errors as $message) {
+            if (str_contains($message, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

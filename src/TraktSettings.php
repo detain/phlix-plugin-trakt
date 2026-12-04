@@ -159,6 +159,27 @@ final class TraktSettings
     }
 
     /**
+     * Whether a raw stored settings map holds tokens in ENCRYPTED form.
+     *
+     * S-trakt-04 (phlix-trakt-015): reads the stored fields themselves (no
+     * decryption) so the plugin can tell ciphertext-at-rest from legacy
+     * plaintext. Either token field carrying the cipher envelope marks the
+     * row as encrypted — a half-ciphertext row still holds credentials
+     * whose form must not be silently rewritten, and the SPA's
+     * `token_encrypted` flag must never claim a form storage does not
+     * actually have.
+     *
+     * @param array<string, mixed> $stored The raw stored settings map
+     *
+     * @return bool True when at least one token field carries the v1: envelope
+     */
+    public static function storageFormIsEncrypted(array $stored): bool
+    {
+        return SodiumTokenCipher::isEnvelope($stored['access_token'] ?? null)
+            || SodiumTokenCipher::isEnvelope($stored['refresh_token'] ?? null);
+    }
+
+    /**
      * Convert settings to a REDACTED projection safe to return to the admin SPA.
      *
      * The raw OAuth token strings are NEVER included; instead a `has_tokens`

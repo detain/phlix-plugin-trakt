@@ -563,6 +563,79 @@ final class TraktSettingsTest extends TestCase
         $this->assertFalse($next->scrobbleEnabled);
         $this->assertSame('tester', $next->username);
     }
+
+    // --- S-trakt-04: stored-form awareness + manifest truth -------------------
+
+    /**
+     * phlix-trakt-015: stored-form awareness needs a public predicate.
+     * SodiumTokenCipher::isEnvelope names exactly the values this cipher
+     * produced — legacy plaintext and foreign encoders are not envelopes.
+     */
+    public function testCipherIsEnvelopeRecognisesOnlyMarkedValues(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x2a", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+
+        $this->assertTrue(SodiumTokenCipher::isEnvelope($cipher->encrypt('token')));
+        $this->assertTrue(SodiumTokenCipher::isEnvelope('v1:anything'));
+        $this->assertFalse(SodiumTokenCipher::isEnvelope('plain-legacy-token'));
+        $this->assertFalse(SodiumTokenCipher::isEnvelope('ENC(not-a-v1-envelope)'));
+        $this->assertFalse(SodiumTokenCipher::isEnvelope(null));
+        $this->assertFalse(SodiumTokenCipher::isEnvelope(42));
+    }
+
+    /**
+     * phlix-trakt-015: the settings model must answer "is the stored form
+     * encrypted?" from the raw storage map alone — one marked field is enough,
+     * because a plaintext re-persist would clobber the ciphertext that exists.
+     */
+    public function testStorageFormIsEncryptedReadsTheStoredFields(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x2a", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+
+        $this->assertTrue(TraktSettings::storageFormIsEncrypted([
+            'access_token' => $cipher->encrypt('access'),
+            'refresh_token' => $cipher->encrypt('refresh'),
+        ]));
+        $this->assertTrue(
+            TraktSettings::storageFormIsEncrypted([
+                'access_token' => $cipher->encrypt('access'),
+                'refresh_token' => 'legacy-plaintext-refresh',
+            ]),
+            'one marked field is enough — the write would still clobber ciphertext',
+        );
+        $this->assertFalse(TraktSettings::storageFormIsEncrypted([
+            'access_token' => 'legacy-plaintext-access',
+            'refresh_token' => 'legacy-plaintext-refresh',
+        ]));
+        $this->assertFalse(TraktSettings::storageFormIsEncrypted([]));
+        $this->assertFalse(TraktSettings::storageFormIsEncrypted([
+            'access_token' => null,
+            'refresh_token' => null,
+        ]));
+    }
+
+    /**
+     * phlix-trakt-035: expires_at was labelled secret:true although
+     * toStorageArray encrypts ONLY the access/refresh tokens and the SPA
+     * projection carries token_expires_at. The label promised protection that
+     * is not applied — it must not come back without the encryption.
+     */
+    public function testPluginJsonDoesNotLabelUnencryptedFieldsSecret(): void
+    {
+        $manifest = json_decode(
+            (string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'),
+            true,
+            512,
+            JSON_THROW_ON_ERROR,
+        );
+
+        $this->assertIsArray($manifest['settings']['expires_at']);
+        $this->assertArrayNotHasKey(
+            'secret',
+            $manifest['settings']['expires_at'],
+            'expires_at is stored plaintext and SPA-visible — secret:true was a lie',
+        );
+    }
 }
 
 /**

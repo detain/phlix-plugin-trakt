@@ -50,7 +50,6 @@
         "expires_at": {
             "type": "integer",
             "default": null,
-            "secret": true,
             "required": false,
             "tier": "advanced",
             "label": "Token expiry",

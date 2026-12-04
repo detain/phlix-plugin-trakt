@@ -139,6 +139,25 @@ final class SodiumTokenCipher implements TokenCipher
     }
 
     /**
+     * Whether a stored value carries this cipher's envelope marker.
+     *
+     * S-trakt-04 (phlix-trakt-015): the persist/hydrate paths need to know
+     * the STORED form of a token — whether it sits at rest inside a v1:
+     * envelope or as legacy plaintext — without attempting decryption. The
+     * marker is the only reliable signal: {@see self::decrypt()} passes
+     * unmarked values through verbatim, so plaintext and ciphertext can
+     * otherwise coexist silently in the same row.
+     *
+     * @param mixed $value A raw stored field value
+     *
+     * @return bool True when the value is a string carrying the v1: marker
+     */
+    public static function isEnvelope(mixed $value): bool
+    {
+        return is_string($value) && str_starts_with($value, self::PREFIX);
+    }
+
+    /**
      * @inheritDoc
      */
     public function encrypt(string $plain): string

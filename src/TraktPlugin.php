@@ -221,6 +221,30 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private ?\Swoole\Coroutine\Channel $refreshLock = null;
 
+    /**
+     * Last credential-bearing storage payload whose write FAILED.
+     *
+     * phlix-trakt-004: a dropped rotate-persist is not a cosmetic miss —
+     * storage still holds the pair Trakt has already consumed, so the next
+     * boot would resurrect a dead credential. The payload is parked here
+     * and retried by the next persist path that reaches a writer; while it
+     * is set the plugin knows its rotated tokens are NOT durably stored.
+     *
+     * @var array<string, mixed>|null
+     */
+    private ?array $pendingPersist = null;
+
+    /**
+     * Whether the STORED form of the tokens (as observed at hydrate, or
+     * written by the last successful persist) is encrypted.
+     *
+     * phlix-trakt-015: kept separate from cipher availability — a
+     * configured cipher says nothing about rows already at rest, and both
+     * the SPA `token_encrypted` flag and the plaintext-downgrade gate in
+     * persistSettings() need the storage truth, not the posture.
+     */
+    private bool $storedTokensEncrypted = false;
+
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
 
@@ -350,6 +374,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // before (and independently of) decryption — an envelope that fails
         // to open is still a stored link, not a new one.
         $this->storedLinked = self::carriesToken($settings['access_token'] ?? null, $settings['refresh_token'] ?? null);
+
+        // S-trakt-04 (phlix-trakt-015): the SPA's `token_encrypted` and the
+        // plaintext-downgrade gate in persistSettings() both read the
+        // STORED form — envelopes at rest stay envelopes regardless of
+        // what the current cipher configuration can decrypt.
+        $this->storedTokensEncrypted = TraktSettings::storageFormIsEncrypted($settings);
 
         try {
             $this->settings = TraktSettings::fromArray($settings, $this->tokenCipher);
@@ -1120,8 +1150,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Never includes the raw OAuth token strings — only the editable
      * preferences plus a `has_tokens` connection flag and `token_expires_at`
-     * status. `token_encrypted` mirrors this plugin's actual cipher posture
-     * (PG-143): true only when a TokenCipher was resolved. Use this
+     * status. `token_encrypted` reports the STORED FORM of the tokens at
+     * rest (phlix-trakt-015): true only when the row actually holds cipher
+     * envelopes — never merely because a cipher is configured, since a
+     * cipher can come and go while the stored bytes stay the same. Use this
      * (NOT {@see TraktPlugin::getSettings()}) anywhere settings are
      * serialized for the admin Plugins page.
      *
@@ -1131,7 +1163,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function getSettingsForSpa(): array
     {
-        return $this->settings->toSpaArray($this->tokenCipher !== null);
+        return $this->settings->toSpaArray($this->storedTokensEncrypted);
     }
 
     /**
@@ -1200,6 +1232,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function ensureFreshToken(): bool
     {
+        // phlix-trakt-004: before anything else rotates or reuses a token,
+        // give a previously failed credential write its retry — storage
+        // must never be asked to hold a newer pair than one it has not yet
+        // received at all.
+        $this->flushPendingPersist();
+
         if ($this->api === null) {
             return false;
         }
@@ -1504,6 +1542,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Persist the current settings via the host-provided writer.
      *
+     * phlix-trakt-016: the host rewrites the WHOLE `plugins.settings_json`
+     * column on save, and its own admin paths merge over the previous
+     * document before writing — so a plugin-side write must carry that
+     * merged document too. The payload is built over the last settings
+     * document configure() observed (plus the live `enabled` gate): a
+     * plugin-initiated save can never re-persist a row that dropped
+     * `enabled` or unrelated host keys, which would silently disarm the
+     * sync timer on the next boot.
+     *
      * Tolerates the absence of a {@see TraktSettingsRepository} for an
      * UNLINKED plugin (nothing to custody — a warning-level no-op). Once
      * the settings carry a token pair, a dropped write is credential
@@ -1513,10 +1560,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * TRK-4: a token cipher is a HARD PRECONDITION of the first persist of a
      * newly linked account — without one the write is refused (ERROR, nothing
-     * stored) rather than minting a fresh plaintext credential at rest. Only
-     * a link that already sits in storage (see {@see self::$storedLinked})
-     * keeps the legacy warn-and-continue degrade, because refusing there
-     * would strand a working account behind a missing or rotated key.
+     * stored) rather than minting a fresh plaintext credential at rest. A
+     * link that already sits in storage keeps the legacy degrade ONLY while
+     * its stored form is already plaintext (phlix-trakt-015): a row stored
+     * as cipher envelopes is never silently rewritten as plaintext when the
+     * cipher disappears — that write is refused, because a working account
+     * relinking behind a restored key beats credentials that quietly change
+     * protection form at rest (and beat the SPA's `token_encrypted` flag
+     * lying about it).
+     *
+     * phlix-trakt-004: a FAILED write of a credential-bearing payload is
+     * logged at ERROR and parked in {@see self::$pendingPersist} for retry
+     * ({@see self::flushPendingPersist()}) — never a bare warning that lets
+     * the next boot resurrect a refresh token Trakt has already consumed.
      *
      * @return void
      */
@@ -1552,23 +1608,103 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 $this->settings = $this->settings->withTokenPair(null, null, null);
                 return;
             }
-            // Graceful degrade (S1) for a PRE-EXISTING link only: the tokens
-            // already sit in storage as-is, so we keep persisting them (losing
-            // a working link on restart would be worse), but warn so the
-            // operator can configure a key.
+            if ($this->storedTokensEncrypted) {
+                // phlix-trakt-015: the row at rest holds cipher envelopes.
+                // Writing now (cipher gone) would silently DOWNGRADE that
+                // ciphertext to plaintext and leave `token_encrypted`
+                // reporting a form storage no longer has. Refuse it with
+                // the same TRK-S4 in-memory fail-closed as first-persist —
+                // restoring the key revives the link; a half-rewritten row
+                // would strand it mid-flight.
+                $this->logger->error(
+                    'Trakt plugin: refusing to re-persist a token stored encrypted while no token cipher is'
+                    . ' available (restore token_encryption_key or re-bind ' . TokenCipher::class
+                    . ' to keep the stored ciphertext, then re-link)'
+                );
+                $this->settings = $this->settings->withTokenPair(null, null, null);
+                return;
+            }
+            // Graceful degrade (S1) for a PRE-EXISTING link whose stored
+            // form is already plaintext: the tokens already sit in storage
+            // unencrypted, so re-writing them as-is is not a downgrade, and
+            // refusing would strand a working account behind a missing key.
+            // Warn so the operator can configure a key.
             $this->logger->warning('Trakt plugin: no token cipher available; storing OAuth tokens unencrypted');
         }
+
+        // phlix-trakt-016: merge over the last observed stored document so
+        // the whole-column write below preserves `enabled`, host-added
+        // keys, and any field this plugin does not model; the model's
+        // 7 keys and the live gate win where they overlap.
+        $payload = array_merge(
+            is_array($this->configuredSettings) ? $this->configuredSettings : [],
+            $this->settings->toStorageArray($this->tokenCipher),
+            ['enabled' => $this->enabled]
+        );
 
         try {
             // Encrypt tokens at rest (S1): the storage payload carries ciphertext
             // for access/refresh tokens, never the raw long-lived credentials.
-            $this->settingsRepository->save($this->settings->toStorageArray($this->tokenCipher));
+            $this->settingsRepository->save($payload);
             $this->storedLinked = $carriesToken;
+            $this->storedTokensEncrypted = $carriesToken
+                && TraktSettings::storageFormIsEncrypted($payload);
+            $this->pendingPersist = null;
+            // The document we just wrote becomes the merge baseline.
+            $this->configuredSettings = $payload;
         } catch (\Throwable $e) {
+            if ($carriesToken) {
+                // phlix-trakt-004: a dropped credential write must not fade
+                // into a warning — park the payload and retry it before the
+                // next rotation reaches Trakt.
+                $this->logger->error(
+                    'Trakt plugin: failed to persist settings; the rotated credential is not durably stored'
+                    . ' (kept for retry; Trakt may already have consumed it)',
+                    ['error' => $e->getMessage()]
+                );
+                $this->pendingPersist = $payload;
+                return;
+            }
             $this->logger->warning('Trakt plugin: failed to persist settings', [
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * Retry a credential payload whose last write failed (phlix-trakt-004).
+     *
+     * Called from {@see self::ensureFreshToken()} BEFORE any further
+     * rotation, so storage never lags behind a second consumed token. A
+     * successful flush clears the dirty flag; another failure keeps it
+     * queued — at most one credential generation is ever at risk instead
+     * of a silently resurrected older one on every boot.
+     *
+     * @return void
+     */
+    private function flushPendingPersist(): void
+    {
+        if ($this->pendingPersist === null || $this->settingsRepository === null) {
+            return;
+        }
+
+        $pending = $this->pendingPersist;
+
+        try {
+            $this->settingsRepository->save($pending);
+        } catch (\Throwable $e) {
+            $this->logger->error(
+                'Trakt plugin: deferred credential write still failing; keeping it queued for retry',
+                ['error' => $e->getMessage()]
+            );
+            return;
+        }
+
+        $this->pendingPersist = null;
+        $this->storedLinked = self::carriesToken($pending['access_token'] ?? null, $pending['refresh_token'] ?? null);
+        $this->storedTokensEncrypted = TraktSettings::storageFormIsEncrypted($pending);
+        $this->configuredSettings = $pending;
+        $this->logger->info('Trakt plugin: deferred credential write flushed to storage');
     }
 
     /**
