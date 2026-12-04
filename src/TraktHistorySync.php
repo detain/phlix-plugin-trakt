@@ -36,7 +36,10 @@ use Psr\Log\NullLogger;
  * the local-duration fallback batches its metadata reads into one query.
  * Both external-id lookup paths (single and batch) compare in the same
  * JSON_UNQUOTE'd string domain, so numeric-stored and string-stored
- * metadata ids resolve identically regardless of which path runs.
+ * metadata ids resolve identically regardless of which path runs. The
+ * watermark advances past entries that failed to resolve, so an entry for
+ * media added to the library later is retried at the next full pull (a
+ * process restart) — the documented trade of the delta walk.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
@@ -57,6 +60,11 @@ class TraktHistorySync
      * the honest scope — it is lost on restart and the first walk after a
      * restart is a full pull again, which is exactly what every walk was
      * before this law existed.
+     *
+     * Keyed by username only: every current pull call site passes
+     * DEFAULT_PROFILE_ID, so all profiles ride one account's watermark.
+     * Sound for today's single-profile sync; a future multi-profile pull
+     * must key by (profile, username) instead.
      *
      * @var array<string, int>
      */
@@ -296,6 +304,13 @@ class TraktHistorySync
         // batched prefetch in pass B — the ids are all known before any write.
         $candidates = [];
         $needMetadata = [];
+        // Intra-tick dedup (r1): media items already staged for this tick.
+        // Trakt returns several history rows per item (rewatches); the old
+        // single pass caught the second row via a fresh re-read hitting the
+        // 90%+ guard AFTER the first row's write. Pass A stages everything
+        // before any write, so the staged id set replaces that re-read: a
+        // duplicate takes the same one-skip, no-second-write shape.
+        $stagedIds = [];
 
         foreach ($history as $itemKey => $item) {
             if (!is_array($item)) {
@@ -311,6 +326,13 @@ class TraktHistorySync
                 $this->logger->debug('Trakt history sync: history entry resolved to no local media item, dropped', [
                     'entry_key' => $itemKey,
                 ]);
+                continue;
+            }
+            if (isset($stagedIds[$mediaItemId])) {
+                $this->logger->debug(
+                    'Trakt history sync: duplicate history entry already staged in this tick, skipping',
+                    ['media_item_id' => $mediaItemId]
+                );
                 continue;
             }
 
@@ -362,6 +384,7 @@ class TraktHistorySync
             }
 
             $candidates[] = [$mediaItemId, $watchedAt, $durationTicks];
+            $stagedIds[$mediaItemId] = true;
         }
 
         $metadataById = $needMetadata === []
@@ -369,7 +392,8 @@ class TraktHistorySync
             : $this->prefetchMetadataJson(array_keys($needMetadata));
 
         // Pass B: the writes, in the original entry order, sized from the
-        // staged values — behaviour byte-ident to the old single pass.
+        // staged values — one write per media item per tick, the shape the
+        // old single pass reached via its post-write re-read.
         foreach ($candidates as [$mediaItemId, $watchedAt, $durationTicks]) {
             if ($durationTicks <= 0) {
                 $durationTicks = $this->metadataDurationTicks($metadataById[$mediaItemId] ?? null);

@@ -835,4 +835,85 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
             'the single lookup must apply the identical comparison rule as the batch path'
         );
     }
+
+    /**
+     * CONSEQUENCE (S-trakt-06 r1, sole [Minor]): Trakt genuinely returns
+     * multiple history rows for the same media item (rewatches). The old
+     * single pass re-read the row for the second entry AFTER the first
+     * entry's write, so it hit the 90%+ skip arm — one write per item per
+     * tick. The two-phase pass staged both entries before anything wrote,
+     * inflating items_written and doubling the 'wrote entry' debug. Pass A
+     * must dedup already-staged media item ids so counts and skip behaviour
+     * match the old pass: exactly one updateProgress, one counted write, and
+     * a logged skip for the duplicate.
+     */
+    public function testDuplicateHistoryEntriesForOneItemWithinATickProduceExactlyOneWrite(): void
+    {
+        // One movie, two history rows (a rewatch), payload without runtime.
+        $traktHistory = [
+            ['movie' => ['ids' => ['tmdb' => 555]], 'watched_at' => '2024-04-01T10:00:00Z'],
+            ['movie' => ['ids' => ['tmdb' => 555]], 'watched_at' => '2024-04-05T10:00:00Z'],
+        ];
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+        $db = new TestableConnection();
+        $db->setResults([
+            [['id' => 'dup-item', 'ext_id' => '555']], // batch pass 1 resolves both keys to one item
+            [['id' => 'dup-item', 'metadata_json' => '{"duration_seconds":5400}']], // one prefetch
+        ]);
+
+        $watchHistory = $this->getMockBuilder(WatchHistory::class)
+            ->onlyMethods(['getForMediaItem', 'updateProgress'])
+            ->getMock();
+        $watchHistory->method('getForMediaItem')->willReturn(null);
+
+        $watchHistory->expects($this->once())->method('updateProgress')->with(
+            'default',
+            'dup-item',
+            5400 * WatchHistory::TICKS_PER_SECOND,
+            5400 * WatchHistory::TICKS_PER_SECOND,
+            WatchHistory::STATUS_COMPLETED,
+        );
+
+        $debugs = [];
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->method('debug')->willReturnCallback(
+            /** @param array<string, mixed> $context */
+            static function (string $message, array $context = []) use (&$debugs): void {
+                $debugs[] = ['message' => $message, 'context' => $context];
+            }
+        );
+
+        $sync = new TraktHistorySync(
+            $api,
+            $watchHistory,
+            new TraktSettings(
+                accessToken: 'a',
+                refreshToken: 'r',
+                username: 'dedup-tick-user',
+                syncEnabled: true,
+            ),
+            $db,
+            $logger
+        );
+
+        $this->assertSame(
+            1,
+            $sync->syncTraktToPhlix('default'),
+            'a same-tick rewatch duplicate must be counted once'
+        );
+
+        $dedupSkips = array_values(array_filter(
+            $debugs,
+            static fn (array $d): bool => str_contains($d['message'], 'duplicate')
+                && ($d['context']['media_item_id'] ?? null) === 'dup-item'
+        ));
+        $this->assertCount(
+            1,
+            $dedupSkips,
+            'the second entry must take a logged intra-tick dedup skip arm'
+        );
+    }
 }

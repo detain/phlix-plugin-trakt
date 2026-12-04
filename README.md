@@ -224,7 +224,10 @@ that need a duration are sized from a single batched metadata read rather
 than one query per entry. History entries that resolve to no local media item
 are no longer silent: each is debug-logged, and a tick that dropped any
 warns once with the count and carries `items_unresolved` in its completion
-line, so `items_written: 0` is distinguishable from "nothing new".
+line, so `items_written: 0` is distinguishable from "nothing new". Delta
+walks advance past entries that failed to resolve, so a history row whose
+media item joined the library only later is retried at the next full pull
+(a process restart).
 
 ## Troubleshooting
 
