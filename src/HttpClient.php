@@ -31,6 +31,27 @@ class HttpClient implements HttpClientInterface
     public const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
     /**
+     * phlix-trakt-006 (S-trakt-05): the connect phase gets its own bound.
+     *
+     * CURLOPT_TIMEOUT caps the WHOLE exchange; without a separate connect
+     * timeout a black-holed TCP handshake (or a stalled TLS negotiation)
+     * burned the entire per-request budget before the API call even began.
+     * Ten seconds is generous for a healthy Trakt endpoint and shorter
+     * than the 15 s total default, so a dead peer fails fast and the
+     * caller's backoff can do its job.
+     */
+    public const CONNECT_TIMEOUT_SECONDS = 10;
+
+    /**
+     * phlix-trakt-037 (S-trakt-05): outbound header shape bounds. Token
+     * strings sourced from upstream JSON become header bytes verbatim;
+     * they must not smuggle CRLF/control sequences or unbounded length
+     * into either transport's request line.
+     */
+    private const MAX_HEADER_NAME_LENGTH = 256;
+    private const MAX_HEADER_VALUE_LENGTH = 8192;
+
+    /**
      * Pooled async HTTP clients, keyed by TLS peer host.
      *
      * PG-125: the client used to be constructed per request (paying the pool
@@ -111,6 +132,20 @@ class HttpClient implements HttpClientInterface
             $requestHeaders[$key] = $value;
         }
 
+        // phlix-trakt-037 (S-trakt-05): validate every outbound header
+        // BEFORE either transport serialises it. Token material arrives
+        // here from upstream JSON; a name or value carrying CR/LF/control
+        // bytes is an injection primitive, not a header.
+        self::assertSafeRequestHeaders($requestHeaders);
+
+        // phlix-trakt-036 (S-trakt-05): the async transport hands us the
+        // vendor's fully-buffered body, so a gzip transfer would let the
+        // wire exceed the 4 MiB ceiling long before our post-buffer strlen
+        // gate could see it. Declaring identity keeps wire bytes equal to
+        // buffered bytes and makes the ceiling real on both transports;
+        // an overridden caller value is deliberate.
+        $requestHeaders['Accept-Encoding'] = 'identity';
+
         if ($this->asyncTransportUsable($url)) {
             return $this->requestAsync($method, $url, $data, $requestHeaders);
         }
@@ -138,6 +173,15 @@ class HttpClient implements HttpClientInterface
      * process; when they are absent (standalone CLI, older host) there is no
      * trustworthy coroutine context, so the safe default is the blocking
      * transport — a slow request beats a permanently false-timed-out one.
+     *
+     * phlix-trakt-036 (S-trakt-05) truth note: on production hosts the
+     * Swoole CURL hook is masked, so EventLoopTls::requiresBlockingCurl
+     * answers true for every https URL and this gate closes the async
+     * path outright — all real Trakt traffic takes blocking curl on the
+     * request worker (the stall finding 006 addresses with its connect
+     * timeout). The async branch's deadline and ceiling laws below still
+     * bind wherever a genuine coroutine + loop host re-enables it; they
+     * are not dead code, they are conditionally live code.
      */
     private function asyncTransportUsable(string $url): bool
     {
@@ -197,10 +241,13 @@ class HttpClient implements HttpClientInterface
      * Only reachable through {@see self::asyncTransportUsable()} — i.e. from
      * a coroutine inside a running event loop, where the wait below yields
      * (1 ms sleeps, which the Swoole runtime hook turns into cooperative
-     * yields) and socket callbacks can genuinely fire. The deadline is driven
-     * by wall-clock time, never by counting sleep iterations (PG-125:
-     * `waited += 0.001` under-counted once a yield took longer than the
-     * nominal 1 ms, so the reported timeout lied).
+     * yields) and socket callbacks can genuinely fire. The deadline is
+     * monotonic nanosecond time (hrtime), never wall-clock and never a
+     * count of sleep iterations: PG-125 killed the iteration tally (a
+     * yield longer than the nominal 1 ms made the reported timeout lie)
+     * and phlix-trakt-031 (S-trakt-05) kills the wall-clock successor —
+     * an NTP step or DST correction during the wait could stretch or
+     * truncate the effective deadline, which hrtime cannot.
      *
      * @param string $method HTTP method
      * @param string $url Full URL
@@ -270,11 +317,12 @@ class HttpClient implements HttpClientInterface
 
         $client->request($url, $options);
 
-        // Cooperative wait against a wall-clock deadline: yields to the event
-        // loop so other tasks proceed, and measures real elapsed time rather
-        // than tallying sleep iterations (PG-125).
-        $deadline = microtime(true) + (float) $this->timeout;
-        while (!$state['done'] && microtime(true) < $deadline) {
+        // Cooperative wait against a monotonic deadline: yields to the event
+        // loop so other tasks proceed, measures real elapsed time via hrtime
+        // (PG-125 against iteration counting; phlix-trakt-031 against the
+        // old wall-clock microtime deadline, which an NTP step could bend).
+        $deadlineNs = (int) hrtime(true) + $this->timeout * 1000000000;
+        while (!$state['done'] && (int) hrtime(true) < $deadlineNs) {
             usleep(1000);
         }
 
@@ -315,6 +363,38 @@ class HttpClient implements HttpClientInterface
         }
 
         $httpCode = (int) $response->getStatusCode();
+
+        // phlix-trakt-036 (S-trakt-05): refuse a body the peer DECLARES as
+        // over-ceiling before reading it at all. A true wire-level
+        // pre-buffer cap is vendor-unreachable here (the async client
+        // hands back a fully-buffered Response), but Content-Length is
+        // checked first, and the identity Accept-Encoding law set in
+        // request() removes the gzip-amplification vector that let the
+        // wire exceed the buffered figure. The cURL transport keeps its
+        // real streaming cap (curlBodySink()).
+        $responseHeaders = [];
+        if (method_exists($response, 'getHeaders')) {
+            $responseHeaders = (array) $response->getHeaders();
+        }
+
+        $declaredLength = null;
+        foreach ($responseHeaders as $headerName => $headerValues) {
+            if (strtolower((string) $headerName) !== 'content-length') {
+                continue;
+            }
+
+            $first = is_array($headerValues) ? ($headerValues[0] ?? null) : $headerValues;
+            if (is_numeric($first)) {
+                $declaredLength = (int) $first;
+            }
+
+            break;
+        }
+
+        if ($declaredLength !== null && $declaredLength > self::MAX_RESPONSE_BYTES) {
+            throw new TraktApiException(self::oversizedBodyMessage());
+        }
+
         $raw = (string) $response->getBody();
 
         // PG-144: ceiling-gate before parse. The vendored async client has
@@ -323,11 +403,6 @@ class HttpClient implements HttpClientInterface
         // transport enforces the same ceiling streaming (curlBodySink()).
         if (!self::bodyWithinCeiling(0, strlen($raw))) {
             throw new TraktApiException(self::oversizedBodyMessage());
-        }
-
-        $responseHeaders = [];
-        if (method_exists($response, 'getHeaders')) {
-            $responseHeaders = (array) $response->getHeaders();
         }
 
         return $this->parseResponse($httpCode, $raw, $responseHeaders);
@@ -379,27 +454,25 @@ class HttpClient implements HttpClientInterface
         /** @var array{buffered: int, overflow: bool, body: string} $bodyState */
         $bodyState = ['buffered' => 0, 'overflow' => false, 'body' => ''];
 
-        curl_setopt_array($ch, [
-            CURLOPT_TIMEOUT => $this->timeout,
-            CURLOPT_HTTPHEADER => $requestHeaders,
-            CURLOPT_WRITEFUNCTION => static function (mixed $ch, string $chunk) use (&$bodyState): int {
-                return self::curlBodySink($bodyState, $chunk);
-            },
-            CURLOPT_HEADERFUNCTION => static function (mixed $ch, string $line) use (&$responseHeaders): int {
-                $header = self::parseHeaderLine($line);
-                if ($header !== null) {
-                    $responseHeaders[$header[0]] = $header[1];
-                }
+        // phlix-trakt-006 (S-trakt-05): the security/timeout option set —
+        // including the connect-phase bound — is extracted into
+        // curlBaseOptions() so unit tests can capture transport options
+        // without opening a socket. Per-call capture callbacks layer on top.
+        $options = $this->curlBaseOptions($requestHeaders);
 
-                return strlen($line);
-            },
-            // TLS verification - explicitly enabled for security
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
-            // HTTPS-only redirects - prevent redirect to insecure protocols
-            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-        ]);
+        $options[CURLOPT_WRITEFUNCTION] = static function (mixed $ch, string $chunk) use (&$bodyState): int {
+            return self::curlBodySink($bodyState, $chunk);
+        };
+        $options[CURLOPT_HEADERFUNCTION] = static function (mixed $ch, string $line) use (&$responseHeaders): int {
+            $header = self::parseHeaderLine($line);
+            if ($header !== null) {
+                $responseHeaders[$header[0]] = $header[1];
+            }
+
+            return strlen($line);
+        };
+
+        curl_setopt_array($ch, $options);
 
         if ($body !== null) {
             curl_setopt($ch, CURLOPT_POST, true);
@@ -427,6 +500,101 @@ class HttpClient implements HttpClientInterface
         }
 
         return $this->parseResponse((int) $httpCode, $bodyState['body'], $responseHeaders);
+    }
+
+    /**
+     * The blocking-curl transport option set minus per-call callbacks.
+     *
+     * Extracted for S-trakt-05 (phlix-trakt-006): unit tests capture the
+     * security/timeout posture — HTTPS-only protocols, verifier flags and
+     * the connect-phase bound — without opening a socket. Behaviour-
+     * identical to the options the inline literal carried before.
+     *
+     * @param list<string> $requestHeaders Header lines for CURLOPT_HTTPHEADER
+     *
+     * @return array<int|string, mixed> curl option map
+     */
+    private function curlBaseOptions(array $requestHeaders): array
+    {
+        return [
+            CURLOPT_TIMEOUT => $this->timeout,
+            // phlix-trakt-006 (S-trakt-05): bound the connect phase on its
+            // own so a black-holed peer fails in CONNECT_TIMEOUT_SECONDS
+            // instead of burning the whole exchange budget pre-first-byte.
+            CURLOPT_CONNECTTIMEOUT => min(self::CONNECT_TIMEOUT_SECONDS, $this->timeout),
+            CURLOPT_HTTPHEADER => $requestHeaders,
+            // TLS verification - explicitly enabled for security
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            // HTTPS-only redirects - prevent redirect to insecure protocols
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        ];
+    }
+
+    /**
+     * Reject outbound header names/values that are not HTTP field lines.
+     *
+     * phlix-trakt-037 (S-trakt-05): header maps carry remote token strings
+     * (access tokens from upstream JSON land in Authorization) plus local
+     * config. A CR/LF/NUL/control byte or a megabyte-long value is not a
+     * header — it is request-splitting or memory pressure arriving from a
+     * hostile or proxy-swollen answer. Names must be RFC 7230 tchar-only;
+     * values must be printable (tabs allowed, obs-text passes). The thrown
+     * message names the offending header after sanitising and bounding —
+     * and never echoes a value, per the S-trakt-15 redaction law.
+     *
+     * @param array<array-key, mixed> $headers Header name => value map
+     *
+     * @throws TraktApiException When any entry cannot be a legal header.
+     */
+    private static function assertSafeRequestHeaders(array $headers): void
+    {
+        foreach ($headers as $name => $value) {
+            $name = (string) $name;
+
+            if (
+                $name === ''
+                || strlen($name) > self::MAX_HEADER_NAME_LENGTH
+                || preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/', $name) !== 1
+            ) {
+                throw new TraktApiException(
+                    'Refusing Trakt request: outbound header rejected (name "'
+                    . self::redactForMessage($name) . '")'
+                );
+            }
+
+            if (!is_string($value) && !is_int($value) && !is_float($value)) {
+                throw new TraktApiException(
+                    'Refusing Trakt request: outbound header rejected (name "'
+                    . self::redactForMessage($name) . '", non-scalar value)'
+                );
+            }
+
+            $value = (string) $value;
+
+            if (
+                strlen($value) > self::MAX_HEADER_VALUE_LENGTH
+                || preg_match('/[^\x20-\x7E\x09\x80-\xFF]/', $value) === 1
+            ) {
+                // Values are never echoed: the rejected material is often
+                // exactly the secret the transport was about to send.
+                throw new TraktApiException(
+                    'Refusing Trakt request: outbound header rejected (name "'
+                    . self::redactForMessage($name) . '", illegal or overlong value)'
+                );
+            }
+        }
+    }
+
+    /**
+     * Sanitise a header name for safe embedding in an exception message.
+     */
+    private static function redactForMessage(string $name): string
+    {
+        $clean = preg_replace('/[^!#$%&\'*+.^_`|~0-9A-Za-z-]/', '?', $name);
+
+        return substr((string) $clean, 0, 64);
     }
 
     /**

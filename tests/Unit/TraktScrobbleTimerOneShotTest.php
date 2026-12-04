@@ -177,7 +177,19 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         }
 
         $this->assertCount(2, $callSites, 'expected exactly the one-shot scrobble arm and the periodic pull arm');
-        $this->assertContains('\Workerman\Timer::add(0, $task, [], false);', $callSites);
+
+        // phlix-trakt-036 (S-trakt-05) census update: the one-shot arm no
+        // longer passes the bare `$task` — it wraps the task in a fired-marker
+        // closure so the RETAINED id (also new) can be cancelled at disable
+        // only when it has not fired. The census pins the new shapes.
+        $this->assertContains(
+            '$timerId = (int) \Workerman\Timer::add(0, function () use ($task, &$fired): void {',
+            $callSites,
+            'the one-shot arm must wrap $task in the fired-marker closure (phlix-trakt-036)'
+        );
+        $this->assertStringContainsString('}, [], false);', $src);
+        $this->assertStringContainsString('$this->scrobbleTimerMarkers[$timerId] = &$fired;', $src);
+
         // The periodic arm is captured into $this->periodicSyncTimerId so
         // onDisable/re-arm can cancel it (review trakt__srphp m14) — match on
         // the call fragment, not the whole assignment line.
@@ -194,13 +206,36 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
                 continue; // Not an interval-0 arm (the periodic pull uses a real delay).
             }
 
-            $this->assertStringContainsString(
-                '[], false)',
-                $line,
-                'an interval-0 arm without the trailing `false` is a PERSISTENT '
-                . '0ms loop — the scrobble-spammer defect (review trakt__srphp C3)'
-            );
+            // The argument list now spans lines (closure body in between), so
+            // the persistent=false proof lives in the window following the
+            // opening line rather than on that line alone.
+            $segment = explode("\n", $src);
+            foreach ($segment as $index => $candidate) {
+                if (trim($candidate) !== $line) {
+                    continue;
+                }
+
+                $window = implode("\n", array_slice($segment, $index, 6));
+                $this->assertStringContainsString(
+                    '[], false)',
+                    $window,
+                    'an interval-0 arm without the trailing `false` is a PERSISTENT '
+                    . '0ms loop — the scrobble-spammer defect (review trakt__srphp C3)'
+                );
+            }
         }
+
+        // phlix-trakt-036: retained ids must have a cancel routine, and
+        // onDisable must invoke it (the post-onDisable fire is the defect).
+        $this->assertStringContainsString('cancelPendingScrobbleTimers', $src);
+        $afterDisable = explode('function onDisable', $src);
+        $this->assertIsArray($afterDisable);
+        $disableBody = explode("\n    }", (string) $afterDisable[1])[0];
+        $this->assertStringContainsString(
+            '$this->cancelPendingScrobbleTimers();',
+            (string) $disableBody,
+            'onDisable must cancel retained-but-un-fired scrobble timers'
+        );
     }
 
     /**
@@ -292,5 +327,144 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         );
         $this->assertSame([], Timer::$arms, 'with the master off, onEnable must arm nothing');
         $this->assertSame(0, $api->scrobbleStartCalls);
+    }
+
+    /**
+     * phlix-trakt-036 (S-trakt-05): the loop-back stub fires non-persistent
+     * timers synchronously, so after a dispatched event the retained marker
+     * says FIRED — onDisable must cancel only the periodic timer and never
+     * phantom-del an already-consumed id (which under real Workerman would
+     * clobber a later timer reusing the slot).
+     */
+    public function testDisableAfterAFiredOneShotCancelsOnlyThePeriodicTimer(): void
+    {
+        Timer::reset();
+
+        $api = new FakeTraktApi();
+        $plugin = $this->wiredPlugin($api);
+
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
+        $this->assertSame(1, $api->scrobbleStartCalls, 'the one-shot fired through the stub');
+
+        $plugin->onDisable();
+
+        $this->assertSame([1], Timer::$cancels, 'a fired one-shot must not be re-cancelled');
+
+        $markers = new \ReflectionProperty(TraktPlugin::class, 'scrobbleTimerMarkers');
+        $markers->setAccessible(true);
+        $this->assertSame([], $markers->getValue($plugin), 'the retention map must be cleared by disable');
+    }
+
+    /**
+     * phlix-trakt-036 (S-trakt-05): a retained-but-NOT-yet-fired one-shot id
+     * is cancelled at disable — the post-onDisable fire is the defect. The
+     * stub always fires, so the pending state is injected directly: the
+     * behaviour pinned here is the plugin's cancel routine, not the stub's.
+     */
+    public function testDisableCancelsRetainedButUnfiredScrobbleTimers(): void
+    {
+        Timer::reset();
+
+        $plugin = new TraktPlugin(
+            new TraktSettings(
+                accessToken: 'fresh-access',
+                refreshToken: 'fresh-refresh',
+                expiresAt: time() + 3600,
+                username: 'testuser',
+            ),
+            new NullLogger(),
+            new FakeTraktApi(),
+        );
+
+        $pending = false;
+        $fired = true;
+        $markers = new \ReflectionProperty(TraktPlugin::class, 'scrobbleTimerMarkers');
+        $markers->setAccessible(true);
+        $markers->setValue($plugin, [7 => &$pending, 9 => &$fired]);
+
+        $plugin->onDisable();
+
+        $this->assertSame([7], Timer::$cancels, 'only the un-fired one-shot id may be cancelled');
+        $this->assertSame([], $markers->getValue($plugin), 'the retention map must be cleared');
+    }
+
+    /**
+     * phlix-trakt-012 (S-trakt-05): a FAILED refresh exchange arms a
+     * cooldown; while armed, playback-event dispatch must not re-attempt the
+     * synchronous exchange at all — an expired-token storm must not stall the
+     * request worker once per event. First event attempts (fast path runs);
+     * second event is measured: no exchange, no scrobble, sub-second.
+     */
+    public function testFailedRefreshArmsCooldownAndDispatchStopsAttempting(): void
+    {
+        Timer::reset();
+
+        $api = new FakeTraktApi();
+        $api->throwOnFirstRefresh = true;
+        $plugin = $this->expiredPlugin($api);
+
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
+        $this->assertSame(1, $api->refreshCalls, 'the first event attempts the exchange once');
+        $this->assertSame(0, $api->scrobbleStartCalls, 'a failed refresh suppresses the scrobble');
+
+        $cooldown = new \ReflectionProperty(TraktPlugin::class, 'refreshCooldownUntilMs');
+        $cooldown->setAccessible(true);
+        $this->assertGreaterThan(0, (int) $cooldown->getValue($plugin), 'a failed exchange arms the cooldown');
+
+        $start = hrtime(true);
+        $plugin->onPlaybackPaused(new PlaybackPaused('sess-1', 'user-1', 'mi-1', 'dev-1', 500));
+        $elapsedMs = intdiv((int) (hrtime(true) - $start), 1000000);
+
+        $this->assertLessThan(250, $elapsedMs, 'dispatch during cooldown must not perform synchronous refresh work');
+        $this->assertSame(1, $api->refreshCalls, 'the cooldown suppresses repeated exchanges');
+        $this->assertSame(0, $api->scrobblePauseCalls, 'the leg is skipped along with the refresh');
+    }
+
+    /**
+     * phlix-trakt-012 (S-trakt-05): once the window has passed the next
+     * event retries the exchange, and a SUCCESS must clear the cooldown.
+     */
+    public function testExpiredCooldownAllowsRetryAndSuccessClearsIt(): void
+    {
+        Timer::reset();
+
+        $api = new FakeTraktApi();
+        $api->throwOnFirstRefresh = true;
+        $plugin = $this->expiredPlugin($api);
+
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
+        $this->assertSame(1, $api->refreshCalls);
+
+        $cooldown = new \ReflectionProperty(TraktPlugin::class, 'refreshCooldownUntilMs');
+        $cooldown->setAccessible(true);
+        $cooldown->setValue($plugin, 1); // window "in the past": gate re-opened
+
+        $plugin->onPlaybackPaused(new PlaybackPaused('sess-1', 'user-1', 'mi-1', 'dev-1', 500));
+
+        $this->assertSame(2, $api->refreshCalls, 'an expired window allows exactly one retry');
+        $this->assertSame(1, $api->scrobblePauseCalls, 'the successful retry lets the leg proceed');
+        $this->assertSame(0, (int) $cooldown->getValue($plugin), 'a successful exchange clears the cooldown');
+    }
+
+    /**
+     * An enabled, wired plugin whose token is EXPIRED and whose settings have
+     * a recorder as persist sink (performTokenRefresh needs one to run the
+     * exchange at all). Same shape as TraktPluginTest's guard-test wiring.
+     */
+    private function expiredPlugin(FakeTraktApi $api): TraktPlugin
+    {
+        $settings = new TraktSettings(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            expiresAt: time() - 3600,
+            username: 'testuser',
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api, new RecordingSettingsRepository());
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+
+        $plugin->onEnable($this->stubContainer());
+
+        return $plugin;
     }
 }

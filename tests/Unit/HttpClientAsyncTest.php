@@ -200,7 +200,7 @@ final class HttpClientAsyncTest extends TestCase
         ];
 
         $this->expectException(TraktApiException::class);
-        $this->expectExceptionMessageMatches('/Refusing Trakt response body larger than the 4 MiB ceiling \(4194304 bytes\)/');
+        $this->expectExceptionMessageMatches('/larger than the 4 MiB ceiling \(4194304 bytes\)/');
 
         (new HttpClient(timeout: 1))->get('https://api.trakt.tv/users/me');
     }
@@ -410,5 +410,87 @@ final class HttpClientAsyncTest extends TestCase
 
         $this->assertTrue($reflection->hasMethod('requestAsync'), 'requestAsync must exist');
         $this->assertTrue($reflection->getMethod('requestAsync')->isPrivate());
+    }
+
+    /**
+     * phlix-trakt-036 (S-trakt-05): the async transport must advertise
+     * `Accept-Encoding: identity` so the bytes on the wire equal the bytes
+     * that get buffered. Without it a gzip bomb answers small on the wire and
+     * explodes past the ceiling after decompression — the ceiling would then
+     * police the wrong quantity. The stub client records the built options;
+     * the pin is against that record.
+     */
+    public function testAsyncRequestsDeclareIdentityEncoding(): void
+    {
+        Client::$responses['https://example.test/api'] = [
+            'status' => 200,
+            'headers' => ['Content-Type' => ['application/json']],
+            'body' => '{"ok":true}',
+        ];
+
+        $client = new HttpClient(timeout: 1);
+
+        $decoded = $client->get('https://example.test/api');
+
+        $this->assertSame(['ok' => true], $decoded);
+
+        $this->assertSame(
+            'identity',
+            Client::$lastRequest['options']['headers']['Accept-Encoding'] ?? null,
+            'the async path must pin Accept-Encoding: identity (phlix-trakt-036)'
+        );
+    }
+
+    /**
+     * phlix-trakt-036 (S-trakt-05): a declared Content-Length beyond the
+     * ceiling is refused BEFORE the body is touched. True wire-level
+     * pre-buffer capping is vendor-unreachable on this path (the client hands
+     * back a fully buffered Response — disclosed honestly in the transport
+     * docblock); this is the declared-length tripwire.
+     */
+    public function testAsyncDeclaredOversizeBodyIsRefusedBeforeTheBodyIsRead(): void
+    {
+        Client::$responses['https://example.test/api'] = [
+            'status' => 200,
+            'headers' => [
+                'Content-Type' => ['text/plain'],
+                'Content-Length' => [(string) (HttpClient::MAX_RESPONSE_BYTES + 1)],
+            ],
+            'body' => 'small',
+        ];
+
+        $client = new HttpClient(timeout: 1);
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessage('4 MiB ceiling');
+
+        $client->get('https://example.test/api');
+    }
+
+    /**
+     * phlix-trakt-031 (S-trakt-05): the async wait deadline must be
+     * monotonic. A wall-clock deadline is stretched or truncated by an NTP
+     * step; hrtime is immune. Pinned at source level because time is the one
+     * input no in-process stub can control honestly.
+     */
+    public function testAsyncDeadlineIsMonotonic(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        // Strip comments first: prose may legitimately NAME the retired
+        // wall-clock deadline (the docblock cites the lesson); code may not
+        // use it.
+        $codeOnly = (string) preg_replace(
+            '#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s',
+            '',
+            $source
+        );
+
+        $this->assertStringContainsString('hrtime(true)', $source, 'the async wait must run on the monotonic clock');
+        $this->assertStringNotContainsString(
+            'microtime',
+            $codeOnly,
+            'no wall-clock deadline may survive in HTTP client code (phlix-trakt-031)'
+        );
     }
 }

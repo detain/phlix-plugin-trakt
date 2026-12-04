@@ -92,6 +92,18 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const SYNC_INTERVAL_SEC = 1800;
 
     /**
+     * phlix-trakt-012 (S-trakt-05): how long a failed token exchange stays
+     * "known bad" before another exchange is attempted.
+     *
+     * Without this window every playback event against an expired token
+     * re-attempted the multi-second synchronous OAuth exchange — play,
+     * pause, resume and stop each paid the stall, forever, while the
+     * refresh was doomed to fail. One attempt per window, monotonic time,
+     * cleared on success.
+     */
+    private const REFRESH_COOLDOWN_MS = 60000;
+
+    /**
      * Upper bound for the admin-facing `sync_interval_minutes` setting (7 days).
      *
      * The setting reaches us as a raw admin int, and an unbounded value would
@@ -287,6 +299,30 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @see self::persistSettings() — S-trakt-04c stale-aware custody law.
      */
     private bool $readSeamNoted = false;
+
+    /**
+     * Monotonic millisecond instant until which token-refresh attempts are
+     * deferred after a failure (phlix-trakt-012, S-trakt-05).
+     *
+     * Zero means unarmed. Arm on a failed exchange, clear on a successful
+     * one; while armed, playback dispatch takes the fast-false path and
+     * never pays the synchronous stall. Monotonic on purpose: wall-clock
+     * jumps must not extend or skip the cooldown window.
+     */
+    private int $refreshCooldownUntilMs = 0;
+
+    /**
+     * One-shot scrobble timer ids => live fired-markers.
+     *
+     * phlix-trakt-036 (S-trakt-05): the ids used to be discarded, so
+     * scrobbles armed in the same tick as a disable still fired AFTER
+     * onDisable had torn the plugin down. Each entry is a by-ref slot the
+     * timer callback flips true when it runs; onDisable cancels the ids
+     * whose marker is still false.
+     *
+     * @var array<int, bool>
+     */
+    private array $scrobbleTimerMarkers = [];
 
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
@@ -731,6 +767,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public function onDisable(): void
     {
         $this->cancelPeriodicSyncTimer();
+        // phlix-trakt-036 (S-trakt-05): one-shot scrobbles armed in this
+        // tick must die with the plugin, not fire against torn-down state.
+        $this->cancelPendingScrobbleTimers();
         $this->armContainer = null;
         $this->itemRepository = null;
         $this->watchHistory = null;
@@ -865,7 +904,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // credential we just PROVED dead — skip the leg loudly, the same law
         // pullHistoryWithAuthRecovery() has always applied to the scheduled
         // sync. (The parent discarded this result at all four handlers.)
-        if (!$this->ensureFreshToken()) {
+        if (!$this->playbackCredentialUsable()) {
             $this->logger->warning(
                 'Trakt plugin: scrobble start skipped; expired access token and refresh failed'
                 . ' (manual re-authorization required)'
@@ -930,7 +969,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // The early return also foregoes the reachedEnd history push below:
         // that push would meet the very same 401 from Trakt, so the law
         // covers both legs of a stopped playback.
-        if (!$this->ensureFreshToken()) {
+        if (!$this->playbackCredentialUsable()) {
             $this->logger->warning(
                 'Trakt plugin: scrobble stop skipped; expired access token and refresh failed'
                 . ' (manual re-authorization required)'
@@ -989,7 +1028,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $progressPercent = $this->computeProgressPercent($mediaItem, $event->positionTicks);
 
         // PG-132: dead credential = doomed round-trip; skip the leg loudly.
-        if (!$this->ensureFreshToken()) {
+        if (!$this->playbackCredentialUsable()) {
             $this->logger->warning(
                 'Trakt plugin: scrobble pause skipped; expired access token and refresh failed'
                 . ' (manual re-authorization required)'
@@ -1041,7 +1080,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // PG-132: dead credential = doomed round-trip; skip the leg loudly.
         // Resume rides the start action (Trakt's 3-state model) — same skip
         // message the start handler carries.
-        if (!$this->ensureFreshToken()) {
+        if (!$this->playbackCredentialUsable()) {
             $this->logger->warning(
                 'Trakt plugin: scrobble start skipped; expired access token and refresh failed'
                 . ' (manual re-authorization required)'
@@ -1119,6 +1158,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * guarded and the task runs inline on that path — which is what the previous
      * `class_exists()` check claimed to do but could not deliver.
      *
+     * phlix-trakt-036 (S-trakt-05): when the arm succeeds the timer id is
+     * RETAINED alongside a by-ref fired-marker, so {@see self::onDisable()}
+     * can cancel scrobbles that have not yet run; fired entries need no
+     * cancel and drop out of the map on their own next sweep.
+     *
      * @param callable $task The scrobble work to defer
      *
      * @return void
@@ -1127,7 +1171,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     {
         if (class_exists(\Workerman\Timer::class)) {
             try {
-                \Workerman\Timer::add(0, $task, [], false);
+                $fired = false;
+                $timerId = (int) \Workerman\Timer::add(0, function () use ($task, &$fired): void {
+                    $fired = true;
+                    $task();
+                }, [], false);
+                $this->scrobbleTimerMarkers[$timerId] = &$fired;
 
                 return;
             } catch (\Throwable) {
@@ -1136,6 +1185,31 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $task();
+    }
+
+    /**
+     * Cancel one-shot scrobble timers that have not fired yet.
+     *
+     * phlix-trakt-036 (S-trakt-05): called from onDisable(). Already-fired
+     * markers are skipped, so the cancel set on the wire stays exactly the
+     * pending ids; del failures (id already reaped by the loop) are
+     * tolerated — the work we are refusing has by definition run or died.
+     */
+    private function cancelPendingScrobbleTimers(): void
+    {
+        foreach ($this->scrobbleTimerMarkers as $timerId => $fired) {
+            if ($fired) {
+                continue;
+            }
+
+            try {
+                \Workerman\Timer::del((int) $timerId);
+            } catch (\Throwable) {
+                // A timer we cannot delete has no pending work to trust.
+            }
+        }
+
+        $this->scrobbleTimerMarkers = [];
     }
 
     /**
@@ -1431,6 +1505,53 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Whether the credential is usable for IMMEDIATE playback dispatch.
+     *
+     * phlix-trakt-012 (S-trakt-05): the refresh-cooldown gate. While a
+     * failed exchange is cooling down the answer is a fast false — the
+     * request worker never pays a second synchronous multi-second attempt
+     * for the same dead credential. Outside the window this is exactly
+     * {@see self::ensureFreshToken()}: first failures still run, and the
+     * guard-release law is untouched (ensureFreshToken itself stays
+     * cooldown-blind for direct owner callers).
+     */
+    private function playbackCredentialUsable(): bool
+    {
+        if ($this->inRefreshCooldown()) {
+            return false;
+        }
+
+        return $this->ensureFreshToken();
+    }
+
+    /** Whether a failed exchange is inside its cooldown window. */
+    private function inRefreshCooldown(): bool
+    {
+        return $this->monotonicNowMs() < $this->refreshCooldownUntilMs;
+    }
+
+    /** Defer further refresh attempts for REFRESH_COOLDOWN_MS. */
+    private function armRefreshCooldown(): void
+    {
+        $this->refreshCooldownUntilMs = $this->monotonicNowMs() + self::REFRESH_COOLDOWN_MS;
+    }
+
+    /** End any cooldown — a rotation just succeeded. */
+    private function clearRefreshCooldown(): void
+    {
+        $this->refreshCooldownUntilMs = 0;
+    }
+
+    /**
+     * Monotonic milliseconds since an arbitrary origin (phlix-trakt-012/031
+     * family: NTP steps and DST must not stretch or skip cooldown windows).
+     */
+    private static function monotonicNowMs(): int
+    {
+        return intdiv((int) hrtime(true), 1000000);
+    }
+
+    /**
      * Perform the actual OAuth refresh (no concurrency control of its own).
      *
      * This is the single refresh implementation wrapped by
@@ -1474,10 +1595,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->warning('Trakt plugin: token refresh failed', [
                 'error' => $e->getMessage(),
             ]);
+            // phlix-trakt-012 (S-trakt-05): the exchange is known-doomed for
+            // the cooldown window; playback dispatch stops paying its stall.
+            $this->armRefreshCooldown();
             return false;
         }
 
         $this->applyRefreshedTokens($tokens);
+        $this->clearRefreshCooldown();
 
         $this->logger->info('Trakt plugin: access token refreshed');
 
@@ -1692,6 +1817,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private function refreshAfterAuthFailure(TraktAuthenticationException $e, string $context): bool
     {
+        // phlix-trakt-012 (S-trakt-05): a 401 whose exchange already failed
+        // inside the cooldown window defers instead of re-burning seconds.
+        if ($this->inRefreshCooldown()) {
+            $this->logger->warning('Trakt plugin: token refresh after auth failure deferred; cooldown active', [
+                'context' => $context,
+            ]);
+
+            return false;
+        }
+
         $this->logger->warning('Trakt plugin: ' . $context . ' failed (auth); attempting token refresh', [
             'error' => $e->getMessage(),
         ]);
@@ -1759,10 +1894,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 $this->logger->warning('Trakt plugin: token refresh after auth failure failed', [
                     'error' => $refreshError->getMessage(),
                 ]);
+                // phlix-trakt-012 (S-trakt-05): failed reactive exchange
+                // arms the same cooldown the proactive path does.
+                $this->armRefreshCooldown();
                 return false;
             }
 
             $this->applyRefreshedTokens($tokens);
+            $this->clearRefreshCooldown();
             $this->logger->info('Trakt plugin: token refreshed after auth failure');
 
             return true;

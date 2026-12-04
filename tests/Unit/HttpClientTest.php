@@ -564,4 +564,141 @@ final class HttpClientTest extends TestCase
         $this->assertSame(1024, $state['buffered'], 'an overflowing chunk must never be counted');
         $this->assertSame($chunk, $state['body'], 'an overflowing chunk must never be buffered');
     }
+
+    /**
+     * phlix-trakt-006 (S-trakt-05): the connect phase is separately bounded.
+     * Without CURLOPT_CONNECTTIMEOUT a black-holed endpoint burns the whole
+     * CURLOPT_TIMEOUT before curl even fails, and — with the async path dead
+     * on production hosts (phlix-trakt-036) — every scrobble pays that on the
+     * request worker. The base options are captured from the extracted seam,
+     * no socket needed.
+     */
+    public function testCurlBaseOptionsBoundTheConnectPhase(): void
+    {
+        $client = new HttpClient(timeout: 15);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, ['X-Test: present']);
+
+        $this->assertArrayHasKey(
+            CURLOPT_CONNECTTIMEOUT,
+            $options,
+            'the connect phase must carry its own bound (phlix-trakt-006)'
+        );
+        $this->assertSame(
+            HttpClient::CONNECT_TIMEOUT_SECONDS,
+            $options[CURLOPT_CONNECTTIMEOUT],
+            'the default connect bound is the named constant'
+        );
+        $this->assertSame(15, $options[CURLOPT_TIMEOUT], 'the transfer bound stays as configured');
+    }
+
+    public function testCurlBaseOptionsNeverLetConnectTimeoutExceedTransferTimeout(): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, []);
+
+        $this->assertSame(
+            1,
+            $options[CURLOPT_CONNECTTIMEOUT],
+            'a sub-constant transfer timeout must not be outlived by the connect bound'
+        );
+        $this->assertLessThanOrEqual($options[CURLOPT_TIMEOUT], $options[CURLOPT_CONNECTTIMEOUT]);
+    }
+
+    /**
+     * phlix-trakt-037 (S-trakt-05): header values sourced from upstream JSON
+     * (access/refresh tokens in the real estate) reach CURLOPT_HTTPHEADER and
+     * the async vendor client with no transport-side splitting defence. A
+     * CR/LF inside such a string would inject arbitrary headers into the
+     * Trakt request; the sanitation seam must refuse BEFORE either transport
+     * runs, and the refusal must never echo the offending value (S-trakt-15
+     * token-custody law).
+     */
+    public function testCrlfInAHeaderValueIsRejectedBeforeTheTransport(): void
+    {
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://127.0.0.1:1/', [], ['X-Trakt' => "abc\r\nX-Injected: yes"]);
+            $this->fail('a CRLF-bearing header value must be refused outright');
+        } catch (TraktApiException $exception) {
+            $this->assertStringContainsString('outbound header rejected', $exception->getMessage());
+            $this->assertStringNotContainsString(
+                'cURL',
+                $exception->getMessage(),
+                'the refusal must happen before the transport runs'
+            );
+            $this->assertStringNotContainsString(
+                'abc',
+                $exception->getMessage(),
+                'the rejection message must not echo the offending value'
+            );
+        }
+    }
+
+    public function testOverlongHeaderValueIsRejected(): void
+    {
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://127.0.0.1:1/', [], ['X-Trakt' => str_repeat('a', 8193)]);
+            $this->fail('an 8193-byte header value must be refused');
+        } catch (TraktApiException $exception) {
+            $this->assertStringContainsString('outbound header rejected', $exception->getMessage());
+        }
+    }
+
+    public function testInvalidHeaderNameIsRejectedAndRedactedInTheMessage(): void
+    {
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://127.0.0.1:1/', [], ['Bad Name' => 'value']);
+            $this->fail('a header name carrying a space (not a tchar) must be refused');
+        } catch (TraktApiException $exception) {
+            $this->assertStringContainsString('outbound header rejected', $exception->getMessage());
+            $this->assertStringContainsString(
+                'Bad?Name',
+                $exception->getMessage(),
+                'the echoed name must be the sanitized projection'
+            );
+        }
+    }
+
+    public function testNonScalarHeaderValueIsRejected(): void
+    {
+        $method = new \ReflectionMethod(HttpClient::class, 'assertSafeRequestHeaders');
+        $method->setAccessible(true);
+
+        try {
+            $method->invoke(null, ['X-Ok' => ['array', 'value']]);
+            $this->fail('a non-scalar header value must be refused');
+        } catch (TraktApiException $exception) {
+            $this->assertStringContainsString('outbound header rejected', $exception->getMessage());
+            $this->assertStringContainsString('non-scalar value', $exception->getMessage());
+        }
+    }
+
+    /**
+     * Boundary honesty: exactly at the value bound, and a tab character
+     * (legal header-fold content), must still reach the transport — proven
+     * by failing on the closed local port instead of on the sanitation
+     * message.
+     */
+    public function testBoundaryHeaderValuesStillReachTheTransport(): void
+    {
+        $client = new HttpClient(timeout: 1);
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessage('cURL error');
+
+        $client->get('https://127.0.0.1:1/', [], ['X-Trakt' => str_repeat('a', 8192)]);
+    }
 }
