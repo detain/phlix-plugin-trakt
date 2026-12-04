@@ -5,6 +5,325 @@ Keep a Changelog; versions follow SemVer. Catalog release entries are built
 from git tags, reading `plugin.json` at the tag; dates below are commit
 dates and SHAs point at the introducing commits on `master`.
 
+## [Unreleased]
+
+Folded verbatim from the changelog bank
+(`reviews/exec/changelog-bank/phlix-plugin-trakt/`) in sorted filename order;
+sha tags name the introducing commits on `master`. S-trakt-09, S-trakt-11 and
+S-trakt-16 are retired without duplication here: their rows already sit in the
+`## [1.6.0]` section below (carried by the S-trakt-19 fold, `ff5a5c6`/`79d2af3`,
+covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
+(honest-zero: no user-facing change).
+
+**S-trakt-03** — `0181997`, `96d2466`, `45693a2` (phlix-trakt-003)
+
+- Operator credential resolution now works in every install shape. The shared
+  config class reads the environment tier itself (`TRAKT_CLIENT_ID`,
+  `TRAKT_CLIENT_SECRET`, `TRAKT_REDIRECT_URI`, `TRAKT_TOKEN_ENCRYPTION_KEY`,
+  checked via `getenv()` then `$_ENV` then `$_SERVER`; an empty value counts
+  as unset), and the plugin applies the admin Settings overlay
+  (`trakt.client_id` / `trakt.client_secret` / `trakt.redirect_uri`) when the
+  host binds its `Phlix\Admin\SettingsRepository` in the plugin container.
+  Effective precedence: saved admin setting beats environment variable beats
+  config-file literal. Previously the plugin path read neither: standard
+  vendored installs resolved an empty config from the dead server-root file
+  path, so the Trakt API client was never initialized, the token-encryption
+  key never reached the cipher fallback, and the documented env/admin tiers
+  applied on the host path only (phlix-trakt-003).
+- A vendored install with credentials supplied by env or admin Settings now
+  constructs the Trakt API client and persists rotated OAuth tokens
+  encrypted, once the host binds a `TraktSettingsRepository` writer (and a key
+  via `TRAKT_TOKEN_ENCRYPTION_KEY`, the config entry, or a bound
+  `TokenCipher`) — previously these tiers were inert-by-design on the plugin
+  path.
+- The boot warning when no token-encryption key resolves now names the fix:
+  set `TRAKT_TOKEN_ENCRYPTION_KEY`, the `token_encryption_key` config entry,
+  or bind a `TokenCipher` implementation.
+- README documents the three credential tiers and what a plugin install must
+  provide for token persistence/encryption; the settings-writer interface
+  docblock records the expectation vs the host census truth (no bound
+  implementation: rotation and first-link fail safe by design, PG-139/TRK-4).
+
+**S-trakt-04** — `c04f7de` (phlix-trakt-004/015/016/035)
+
+- persistSettings writes a full merged document — configured baseline + model keys + enabled — so the wholesale settings_json column UPDATE no longer wipes host keys (phlix-trakt-016).
+- credential-bearing write failure = ERROR + pendingPersist queue, retried by the next ensureFreshToken flush, no Trakt exchange, no plaintext smuggling (phlix-trakt-004).
+- token_encrypted reports the STORED form via SodiumTokenCipher::isEnvelope + TraktSettings::storageFormIsEncrypted; an encrypted-stored link refuses silent plaintext re-persist when the cipher is absent — ERROR 'refusing to re-persist a token stored encrypted...'; plaintext-stored links keep the TRK-4 degrade (phlix-trakt-015).
+- expires_at loses its false secret:true label in plugin.json — the line is REMOVED, not flipped to false; value remains projected to the SPA as token_expires_at (phlix-trakt-035).
+- CrossProcessRefreshRaceTest added as the multi-process custody regression.
+
+**S-trakt-04b** — `bf5f5c2` (phlix-trakt-004, process-wide half)
+
+- Token exchanges are now serialized ACROSS processes (phlix-trakt-004,
+  S-trakt-04b): the refresh owner paths take an advisory flock on a
+  per-account lock file (constructor seam / env TRAKT_TOKEN_REFRESH_LOCK /
+  client-id-hashed default in the system temp dir); a sibling process
+  mid-exchange refuses this process's POST — including on the 401-recovery
+  path — deferring to the next call instead of burning the one-time refresh
+  token, while an unavailable lock file degrades to the process-local gate.
+  The deferred-write flush docblock now states the 401-path arm precisely
+  (newest-document overwrite, no stale resurrection).
+
+**S-trakt-04c** — `f74c2df` (phlix-trakt-004 part 3/3)
+
+- NEW `src/TraktSettingsReader.php` — read seam companion to the repository
+  contract; returns the CURRENT stored document in stored form (envelopes
+  verbatim, never decrypted/normalized) so drift comparisons byte-compare
+  like-for-like. Reads that throw fail OPEN (a settings-store flake must
+  never become a credential-custody outage).
+- `src/TraktPlugin.php` — four custody hooks built on the seam (phlix-trakt-004
+  part 3/3):
+  1. `adoptAdvancedStorage()` under both refresh owner sections (proactive
+     `ensureFreshToken()` and 401-recovery `refreshAfterAuthFailure()`), after
+     the cross-process lock and before the exchange: when storage's credential
+     bytes differ from this generation's last-observed baseline, re-hydrate
+     from the advanced row instead of POSTing an already-consumed refresh
+     token — ZERO exchanges, and the existing re-checks then serve the caller.
+  2. Park-vs-storage race: a queued credential write (failed persist) is
+     DISCARDED with an ERROR when storage advanced to a newer generation while
+     it sat queued; the flush adopts instead of clobbering, then boots from
+     the row.
+  3. Write-time merge base upgraded: when the reader is live, `persistSettings()`
+     merges over the CURRENT stored document (not just the configure()-time
+     snapshot), so host keys added after our last configure() ride the
+     whole-column write rather than being silently reverted (phlix-trakt-016
+     completion).
+  4. Writer-only bindings (no reader) keep working exactly as before, but the
+     inactive stale-aware posture is named ONCE per instance at the first
+     persist (new `readSeamNoted` property) — loud, non-blocking.
+  - Adoption clears any parked write; empty/token-less rows are NOT treated as
+    clears (host clears re-enter via configure() delivery).
+- `tests/Unit/CrossProcessRefreshRaceTest.php` — `RaceRecordingRepository`
+  gains the reader role (`stored` mirror, tests overwrite it to simulate a
+  sibling advancing storage); new fakes `RaceWriterOnlyRepository` and
+  `RaceCapturingLogger`; five new red-first pins: proactive adopt (0 exchanges,
+  no write-back), 401-recovery adopt (retry serves the adopted pair),
+  park-discard ERROR + adoption serves the caller, late host key survives the
+  whole-column write, writer-only degrade note fires once across two persists.
+- `tests/Unit/TraktPluginTest.php` — two TRK-4 mock-logger pins re-pinned from
+  MEASURED red at tip bf5f5c285 (the once/never warning expectations now
+  account for the one-shot degrade note this step adds; assertions extended to
+  prove BOTH the note and the legacy plaintext warning ride the stream).
+
+**S-trakt-05** — `0d37ea5`
+
+- `HttpClient::CONNECT_TIMEOUT_SECONDS` (10) — every blocking curl transport now bounds the
+  connect phase separately from the transfer timeout (phlix-trakt-006); extracted into
+  `curlBaseOptions()` so unit tests capture transport options without a socket.
+- Outbound request-header sanitation (phlix-trakt-037): names must be RFC-7230 tokens
+  (<=256 chars), values printable and <=8192 chars, CR/LF/NUL/control bytes refused before
+  either transport — a compromised metadata value can no longer inject headers (or split the
+  HTTP request) using the token the plugin itself sends. Rejection messages embed only the
+  redacted name, never the value (token custody, S-trakt-15).
+- Async transport now asks for `Accept-Encoding: identity` (both transports), so the 4 MiB
+  response ceiling is enforced over the same bytes that cross the wire (phlix-trakt-036);
+  async additionally refuses a declared `Content-Length` above the ceiling before the body
+  is read.
+- Refresh-failure cooldown (phlix-trakt-012): a failed token exchange arms a 60 s monotonic
+  window; the four playback handlers gate through `playbackCredentialUsable()` and skip the
+  multi-second synchronous exchange while it is active instead of paying it per event. The
+  cooldown clears on any successful exchange; `ensureFreshToken()` itself stays ungated so
+  the guard-release contract (and its existing test) holds.
+- One-shot scrobble timers retain their ids (by-ref fired markers) and `onDisable()` cancels
+  every unfired one (phlix-trakt-036): timers can no longer fire after the plugin is
+  disabled.
+
+- The async cooperative wait deadline is driven by monotonic `hrtime(true)` instead of
+  wall-clock `microtime()` (phlix-trakt-031): an NTP step can no longer stretch or truncate
+  the per-request budget; iteration-counting stays banned (PG-125).
+
+Disclosed limitations (host-gated / vendor):
+
+- True wire-level pre-buffer capping on the async path is vendor-unreachable: the
+  Workerman\Http client hands back a fully-buffered response, so async enforces the declared
+  length + post-buffer strlen gates and removes the gzip-amplification vector via identity
+  encoding; the curl path keeps the real streaming cap. `asyncTransportUsable()` docblock now
+  states plainly that the Swoole CURL-hook masking makes the async path effectively
+  dead-in-prod (finding 006's stall lives in blocking curl until a loop-integrated rewrite —
+  the async branch's ordering laws still bind if it is ever enabled).
+- The scheduled per-tick pull path (`ensureFreshToken()` inside the sync worker) is
+  intentionally NOT cooldown-gated — it is not the request-worker dispatch path; the card
+  scope is event dispatch. `awaitInFlightRefresh` pop()-timeout is S-trakt-05b.
+- Real-wire legs (live Trakt account against api.trakt.tv) remain CI/host-gated as before.
+
+**S-trakt-05b** — `b95b327`, `615ead1`
+
+- `TraktPlugin::awaitInFlightRefresh()` now pops the single-flight signalling
+  channel with a budget instead of forever. `REFRESH_AWAIT_TIMEOUT_MS = 30000`
+  bounds the wait; the wake discriminator is the Swoole channel error code
+  (`SWOOLE_CHANNEL_TIMEOUT`, pinned as `CHANNEL_POP_TIMEOUT = -1` so static
+  analysis stays valid without the extension) — a close-wake
+  (`SWOOLE_CHANNEL_CLOSED`) remains warning-free while a budget expiry logs a
+  redacted warning (integers only: `budget_ms`/`elapsed_ms`, no credential
+  material — custody-arc law) and lets the caller fall into the existing
+  "still in flight -> defer" arm. The defer return value is unchanged, so no
+  caller contract moves: a wedged owner can no longer park awaiters forever,
+  turning the freeze into the same bounded false a synchronous re-entry gets.
+  Budget chosen >= connect ceiling (10 s) + transfer default (15 s) with
+  margin, pinned by test.
+- Constructor gains a final `?int $refreshAwaitBudgetMs = null` seam (positive
+  int required, Fail-Fast `InvalidArgumentException` mirroring the
+  `processLockPath` seam) so tests drive sub-second budgets deterministically.
+- Both "still in flight -> return false" comments now name the second origin
+  (budget elapsed), not only synchronous re-entry.
+
+**S-trakt-06** — `cc6a44d`, `a350ebc`
+
+- perf: the scheduled Trakt→Phlix history pull is now a delta walk — `TraktHistorySync` remembers the newest `watched_at` seen per username in-process and passes it as Trakt's `start_at` history filter via the new optional trailing `?int $startAt` on `TraktApi::getWatchedHistory()` (cold start and cap-truncated walks send nothing; the watermark never rides `parseWatchedAt`'s now-fallback; lost on restart, which safely re-pulls), and pages are requested at Trakt's maximum 1,000 entries with the walk cap lowered to 10 pages — the same bounded 10,000-entry worst case at a tenth of the HTTP requests (finding phlix-trakt-007)
+- perf: completion entries that need a duration fallback are sized from ONE batched `SELECT id, metadata_json FROM media_items WHERE id IN (...)` read (de-duplicated by media item) instead of one metadata query per entry; skip/preserve-local-progress behavior and warning wording are byte-identical (finding phlix-trakt-007)
+- fix: history entries that resolve to no local media item are no longer dropped silently — each is debug-logged, a tick with any drop logs one warning carrying `items_unresolved`, and the completion summary line gained `items_unresolved`, so `items_written: 0` is distinguishable from "nothing new" (finding phlix-trakt-013)
+- fix: the batch and single external-id lookups now compare in the same JSON-quoted domain (`JSON_UNQUOTE(JSON_EXTRACT(...))` on both sides' WHERE with bound params unchanged), so numeric-typed and string-typed external ids resolve identically across both paths; the quoted-form LIKE fallbacks remain documented best-effort only (finding phlix-trakt-013)
+
+Cure note (2026-12-04, r1 sole [Minor]): the bullet above "byte-identical skip / preserve-local-progress" claim was false-to-code for the duplicate-history-entry class (Trakt returns several rows per item on rewatches — the old single pass caught the second row via a post-write re-read hitting the 90%+ guard; the two-phase pass staged both and double-counted). Fixed in [S-trakt-06 fix1]: pass A now dedups media items already staged in the tick — a duplicate takes a logged intra-tick skip arm and exactly one write per item stands, matching the old counts and skip shape (the skip debug wording differs because no row has been written yet at stage time; disclosed). Also per the r1 infos: the watermark docblock states the username-only keying is sound only while every pull passes DEFAULT_PROFILE_ID, and README + class docblock now name the self-heal lag (entries that failed to resolve are retried at the next full pull after restart).
+
+**S-trakt-07** — `2b4ac77`
+
+- `plugin.json` — `sync_enabled.description` now discloses both limitations in the copy the
+  admin UI renders: pulled completions are stamped at import time, not at their Trakt
+  watched-at moment (finding phlix-trakt-009), so a bulk import can reorder Recently Watched
+  / Continue Watching; and the server connects one Trakt account shared by every Phlix user
+  (finding phlix-trakt-010). `scrobble_enabled.description` names the single-account half:
+  every user's start/pause/resume/stop scrobbles report under the one connected account
+  (phlix-trakt-010). Existing copy (verb set, master-switch note, sizing note) preserved.
+- `README.md` — new section "History and multi-user limitations" (between the persistence
+  subsection and "Rate Limits and Scheduling") stating both findings with their user-visible
+  consequences and the host-side prerequisites for the real fixes; the two Settings-table rows
+  byte-mirror the new manifest descriptions (TraktManifestTest mirror pin kept green).
+- `src/TraktPlugin.php` — comment/docblock-only truth: `DEFAULT_PROFILE_ID` docblock gains the
+  DISCLOSED LIMITATION paragraph (phlix-trakt-010, README pointer); `syncHistoryFromTrakt()`
+  `$profileId` @param names the finding; the `runScheduledSync()` default-profile comment names
+  it; `onPlaybackStarted()` docblock states `$event->userId` is not consulted for account
+  selection (stop/pause/resume identical). No code changed.
+- `src/TraktHistorySync.php` — comment/docblock-only truth: `syncTraktToPhlix()` gains a
+  Chronology-disclosure paragraph (phlix-trakt-009: write-seam has no timestamp, pull rows are
+  import-instant, bulk import reorders recents) beside the existing PG-004 policy; the
+  `updateProgress()` stamp site carries the matching inline note. No code changed.
+- `tests/Unit/TraktPluginTest.php` — three new pins + three readers:
+  `testSyncHistoryCopyDisclosesImportTimeChronology` (manifest copy names import-time
+  stamping + phlix-trakt-009; README row mirrors description byte-exact),
+  `testPlaybackCopyDisclosesSingleAccountConflation` (both descriptions + README limitations
+  section name phlix-trakt-010), and the characterization pin
+  `testPlaybackEventUserIdDoesNotGateScrobbleUnderSingleAccount` (a `user-2` event still
+  scrobbles once under the connected account — flips to an ownership-filter assertion when
+  S-trakt-07b lands per-user linkage, per the card's acceptance line).
+
+**S-trakt-07b** — `fd4d1f5`
+
+- **Added** an optional `linked_user_id` owner binding to the Trakt scrobble
+  link (`src/TraktSettings.php`, `plugin.json` tier `advanced`, README
+  settings table). When set, playback start/pause/resume/stop events whose
+  acting user differs are refused loudly — no scrobble, no completion push —
+  and each refusal is logged as a warning naming the bound owner
+  (`src/TraktPlugin.php`, gate `playbackEventAllowedForLink()` consulted in
+  all four event handlers).
+- **Addressed** finding phlix-trakt-010 on the scrobble leg: user B's event
+  no longer scrobbles under user A's link while the binding is set. Unset
+  preserves the disclosed single-account legacy mode; per-user linkage
+  (one account per user) and the timestamped-import fix (phlix-trakt-009)
+  remain host-gated and stay disclosed in README
+  "History and multi-user limitations".
+- Replaced the part-1 characterization pin
+  (`testPlaybackEventUserIdDoesNotGateScrobbleUnderSingleAccount`) with six
+  ownership-filter tests (bound reject/gate/stop-push legs, legacy-unbound
+  pin, persist round-trip, SPA projection) plus coercion/emit pins in
+  `tests/Unit/TraktSettingsTest.php` and a new
+  `testLinkedUserIdCoercesToNullUnlessDeclared`.
+
+**S-trakt-08** — `33f424a`, `db61dfe` (phlix-trakt-011/014/024)
+
+phlix-trakt-011 (429 Retry-After parsed, never consumed; mid-pull discards fetched pages):
+
+- `TraktPlugin::noteRateLimit(int $retryAfter, ?int $now=null)` opens a process-lifetime defer window = hint + 60s floor (`RATE_LIMIT_BACKOFF_FLOOR_SEC`); a later 429 can extend, never shorten. Gates: `runScheduledSync` (whole tick deferred, NOT stamped), `pullHistoryWithAuthRecovery` (returns 0 — covers the on-demand sync entry too), `syncToTrakt` (queues instead of attempting), `executeScrobble` arms (outer + post-refresh retry), `replayPushJournal` per-entry.
+- `TraktHistorySync::fetchAllPages` catches `TraktRateLimitException` mid-walk: keeps + processes the fetched pages, warns with retry_after/pages_fetched/items_kept, and the truncated walk does NOT advance the history watermark (same law as the page-cap truncation; next tick re-walks from scratch). Ratings walk inherits pages-keep via the shared fetchAllPages.
+- Push arm: `syncPhlixToTrakt` consumes the hint, notes the window, returns false so the journal keeps the completion.
+
+phlix-trakt-014 (push fire-and-forget; transient failure loses credit):
+
+- NEW `src/TraktPushJournal.php`: process-lifetime static replay queue keyed by media item (dedupe refreshes payload, MAX_ENTRIES=100 evict-oldest, MAX_ATTEMPTS=10 drop+error; no credentials in entries — custody law). `syncToTrakt` success forgets / failure (incl. defer-gate queue and the three auth-recovery arms) enqueues; `runScheduledSync` drains the journal once per tick after the pull via `pushCompletedHistory` (Trakt /sync/history is idempotent, replay is safe).
+
+phlix-trakt-024 (executeScrobble catch arms too narrow; escaped \Error fatal in event-loop regimes):
+
+- `executeScrobble` gains a final `catch (\Throwable)` arm: escaped engine errors (e.g. \Error) are logged (`exception` + `error` context) and dropped — non-fatal in both the Workerman timer and inline regimes — parity with `runScheduledSync`'s \Throwable arm. Scrobbles stay ephemeral (not journaled) by design.
+
+README:
+
+- "Rate Limits and Scheduling" section rewritten: the deliberate non-retry posture is replaced by window consumption (defer + page-keeping + journal replay), with the 2xx X-Ratelimit-* non-carriage rationale preserved. Troubleshooting HTTP 429 bullet updated to match.
+
+r1 fix (docs): three sites restated to shipped truth — the defer window pre-gates scheduled ticks, on-demand/scheduled pulls, and history pushes (push gate + per-entry replay check); scrobbles deliberately have NO pre-gate, their 429 arms consume the hint (extending the window) and the scrobble itself drops by design. Fixed: README troubleshooting bullet, TraktPlugin::rateLimitActive() docblock, executeScrobble outer 429-arm comment. README main section (:259-261) was already accurate; left intact.
+
+Deferred legs (disclosed):
+
+- Journal is in-process static: does NOT survive a worker restart (docblock honest; durable persistence would need a phlix-shared settings schema key — out of this step's locked-file scope).
+- Scrobbles intentionally not journaled (ephemeral by design; a scrobble lost to a 429 window is unreplayable value anyway — playback state re-arrives via position events).
+- The failed first push of a just-stopped item is now journaled, but `syncToTrakt` still pushes via `pushCompletedHistory` once inline; the journal drain happens on the next scheduled tick cadence (Trakt-side history timestamps are replay-safe; no time-critical loss).
+
+**S-trakt-12** — `e0cfa18`, `a35fc3a` (phlix-trakt-017/018/019)
+
+- .claude/rules/static-analysis.md: level 9 (not 8); PG-138 enumerated-ignore law with the 7 class.notFound entries listed; corrected phlix-shared autoload-closure claim; bare-object silencer retirement recorded.
+- .claude/rules/trakt-http-transport.md: async gate is the WorkerContext/EventLoopTls flag pair (the Worker::$globalEvent form is the rejected pre-PG-125 shape); monotonic hrtime waiter deadline; 10s connect cap; 4MiB response ceiling; identity encoding; header sanitation + redaction; refresh cooldown + one-shot sweep; 429 no auto-retry. Open owner row retained: usleep(1ms) waiter vs 1ms-spin ceiling law conflict.
+- .claude/rules/unit-test-host-stubs.md: true stub inventory — tests/stubs/Workerman/Worker.php is NOT in the shipped state: a `$globalEvent`-era stub existed historically (added f9cbe48/S254, retired PG-125 at 1ad1c93, never resurrected) and the rules doc states exactly that; flag-stub seam + tearDown reset duties; HostStubFidelityTest anchors.
+- Repo firsts: .claude/ was never tracked here; the three docs are new tracked files (force-added; .gitignore '.claude/' dir rule blocks normal adds — out-of-lock .gitignore fix ('.claude/*') recommended to owner).
+- .claude/rules/trakt-http-transport.md +29/-2: corrected 05b attribution, added the REFRESH_AWAIT_TIMEOUT_MS law (30 s bounded awaiter, CHANNEL_POP_TIMEOUT discriminator, defer arm, (connect+transfer)*1000 <= budget < 120*1000 pin, ctor-parameter default read for promoted readonly).
+
+**S-trakt-15** — `bef7488` (phlix-trakt-025)
+
+- `src/TraktPlugin.php` — `getSettings(): TraktSettings` (the raw-token holder:
+  plaintext `accessToken`/`refreshToken` props) is now **protected**, retiring
+  the public hedge "visibility stays public only because the host seam has not
+  been proven free." The proof is now on the record: the host's one raw
+  consumer, `AuthProviderBootstrapper` (`json_encode($plugin->getSettings())`),
+  is match-restricted to the OIDC/LDAP/GitHub plugin classes and never reaches
+  a Trakt instance; neither shared contract (`ConfigurableInterface` — only
+  `configure()` — nor `LifecycleInterface`) declares the method; and a grep of
+  every other `getSettings` occurrence in server/hub lands in Github/Ldap/Oidc
+  classes' own accessors. The redacted projection `getSettingsForSpa()` stays
+  the sole public view of settings state (and was already asserted to leak
+  neither token nor raw document). Docblock rewritten to state the law and
+  evidence, with the 04-family pointer that custody plumbing (lock + read
+  seam) is unchanged by this step.
+- `src/TraktSettings.php` — class docblock now names the accessor as
+  protected; `toArray()` gained the explicit exposure law (the shape is public
+  only as the `configure()` round-trip form; the plugin never hands it out
+  from a public method — pinned by the new reflection walk).
+- NEW `tests/Unit/Support/RawSettingsSeam.php` — trait `RawSettingsSeam`
+  (`rawSettings(TraktPlugin): TraktSettings`) centralising the white-box
+  reflection read for tests, so the custody assertions keep their raw view
+  without the production surface carrying it.
+- `tests/Unit/TraktPluginTest.php` — 27 raw-read call sites migrated to the
+  seam; TWO pin tests added: `testRawSettingsAccessorIsNotPublic` (reflection:
+  `getSettings` must not be public) and
+  `testNoPublicMethodReturnsRawSettingsObject` (walk of every public method's
+  return type must never name `TraktSettings`; anti-vacuity arm asserts the
+  projection itself is public).
+- `tests/Unit/CrossProcessRefreshRaceTest.php` — 7 raw-read call sites
+  migrated to the seam; 04b/04c custody arms otherwise untouched.
+
+**S-trakt-20** — `9d013dd`, `5f2672d`, `fb221f7`
+
+- README: broke the two-way-sync gate-matrix maze sentence into short
+  sentences (decorative all-caps lowered), glossed "entry instance" at its
+  first use, and added a "Documentation identifiers" section resolving every
+  citation family used in docblocks (M-TRAKT-NN -> fixlog/, phlix-trakt-NNN /
+  PG-NNN / TRK-* / S-trakt-NN -> git log).
+- fixlog: seeded the four entries the census of src citations required
+  (M-TRAKT-13, -16, -19, -20), each truthfully backfilled from the real
+  landing commits 35c9344/2ebce85 (+ ccf5310) and marked as seeded
+  backfills, not historical fixlogs. The compound cite `M-TRAKT-13/19` at
+  the 429 throw site became `M-TRAKT-13 and M-TRAKT-19` so grep census
+  resolves both ids.
+- src (comments/docblocks only, zero behavior change): split the ~100-word
+  transport-choice sentence in HttpClient; corrected the onDisable docblock
+  that listed the container-resolved `$db` as constructor-injected; replaced
+  "no-opping", "dying quiet", and the misplaced ONE-TIME/DOES/SURVIVE caps
+  emphasis; harmonized the token-pair naming (withTokenPair carries the
+  expiry; the "triplet" comments now say so); distinguished
+  TraktPlugin::isConfigured() (run-readiness: enabled AND linked account AND
+  client) from TraktSettings::isConfigured() (credential-only) in both
+  docblocks; reworded the undefined "settings program" provenance in
+  TraktOperatorConfig; gave the 13 src files that lacked the estate license
+  banner one (16/16 now carry it, matching every sibling plugin repo).
+- fix1 (2026-12-04 14:05 UTC, fb221f7b058fda18653ebd5c6babad43c88f6cef): resolved 7 bare TRK-N citations (10 sites) to TRK-S2/S5/S6/S7/S8 commit-id form; re-aimed phlix-trakt-030 -> (S-trakt-09) and phlix-trakt-033 x5 -> (S-trakt-14) per verdict route (a). Docs-only (token_get_all CODE-IDENTICAL x4); phpunit 443/1732 conserved; phpstan L9 + phpcs PSR12 RC=0.
+
 ## Semver-era disclosure (1.6.0)
 
 `plugin.json` declares version **1.6.0**. The newest published git tag is
