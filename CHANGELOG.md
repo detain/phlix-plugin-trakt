@@ -15,6 +15,22 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**PLATE2-TRAKT** — 2026-12-13 (S-trakt-08 r1 INFO-1 cure, owner-funded)
+
+- The completion-push replay journal now only accepts work a replay could
+  actually land. `TraktHistorySync::syncPhlixToTrakt()` reports a three-state
+  outcome (`true` accepted / `false` transient failure / `null` locally-doomed
+  skip), and `TraktPlugin::syncToTrakt()` validates that outcome before
+  enqueueing: only the transient class earns a journal slot. Previously every
+  `false` was journaled, including the `hasAnyId` skip (a media item with no
+  external ID makes zero network attempts and can never be accepted by
+  `/sync/history`) — doomed entries burned `TraktPushJournal::MAX_ATTEMPTS`
+  cycles and evicted recoverable completions under `MAX_ENTRIES`. Locally-
+  doomed completions are now counted in the log (sync-layer skip line plus a
+  caller-side not-journaled note) and never queued; a journaled entry whose
+  IDs vanish before its replay is dropped loudly without an attempt burn.
+  (S-trakt-08 review INFO-1, deferred to the owner at r1; owner funded.)
+
 **S-trakt-03** — `0181997`, `96d2466`, `45693a2` (phlix-trakt-003)
 
 - Operator credential resolution now works in every install shape. The shared

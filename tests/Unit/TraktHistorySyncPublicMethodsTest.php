@@ -454,12 +454,16 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
 
     /**
      * PG-129: when addToHistory reports the hasAnyId skip, the push did NOT
-     * happen — syncPhlixToTrakt must return false. On the parent the doomed
-     * POST 400'd into the exception arm (also false), so this pins that the
-     * cheap skip preserves the observable truth instead of silently
-     * reporting a successful push.
+     * happen — the observable truth that a skipped push is never a
+     * successful one is preserved. PLATE2-TRAKT (S-trakt-08 r1 INFO-1 cure,
+     * owner-funded): the arm now additionally reports null — three-state, so
+     * the caller can tell a LOCAL-VALIDATION DOOM (zero network attempts,
+     * no external ID, replay can never land) from a transient false worth
+     * a replay journal slot. On the parent the doomed POST 400'd into the
+     * exception arm (also false), and the cheap skip kept that conflation:
+     * unjournalable work was burning journal capacity.
      */
-    public function testSyncPhlixToTraktReturnsFalseWhenHistoryPushIsSkipped(): void
+    public function testSyncPhlixToTraktReturnsNullWhenHistoryPushIsSkipped(): void
     {
         $api = $this->createStub(TraktApi::class);
         $api->method('addToHistory')->willReturn(['added' => false, 'skipped' => true]);
@@ -474,7 +478,7 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $this->assertFalse($sync->syncPhlixToTrakt('my-media-id', '2024-06-15T12:00:00Z', null));
+        $this->assertNull($sync->syncPhlixToTrakt('my-media-id', '2024-06-15T12:00:00Z', null));
     }
 
     /**

@@ -461,6 +461,128 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertSame(123, $byId['mi-q']['durationTicks']);
     }
 
+    /**
+     * PLATE2-TRAKT (owner-funded cure of the S-trakt-08 r1 INFO-1 deferral):
+     * a completion whose push was SKIPPED locally — zero network attempts,
+     * the TraktApi::addToHistory hasAnyId arm for media without any external
+     * ID — can never succeed on any replay, so it must never occupy a replay
+     * journal slot. Before the cure the sync layer's `false` conflated that
+     * doomed skip with transient failures, so doomed entries burned
+     * MAX_ATTEMPTS and evicted recoverable completions under MAX_ENTRIES.
+     * The skip is still counted (the sync layer's debug log stands); it is
+     * simply no longer journaled.
+     */
+    public function testLocalDoomedSkipNeverEntersPushJournal(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('addToHistory')->willReturn(['added' => false, 'skipped' => true]);
+
+        $watchHistory = $this->createStub(WatchHistory::class);
+        $watchHistory->method('getForMediaItem')
+            ->willReturn([
+                'media_name' => 'No Ids Movie',
+                'media_type' => 'movie',
+                'metadata' => [],
+                'progress_percent' => 100.0,
+                'last_watched_at' => '2026-12-01T12:00:00',
+                'duration_ticks' => 123,
+            ]);
+
+        $settings = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser',
+            syncEnabled: true
+        );
+
+        // Real sync layer, fake transport: the push reaches the hasAnyId skip
+        // exactly the production push path reaches it.
+        $plugin = new RateLimitSeamPlugin($settings, $logger, $api);
+        $plugin->syncSeam = new TraktHistorySync(
+            $api,
+            $watchHistory,
+            $settings,
+            $this->createStub(Connection::class),
+            $logger
+        );
+
+        $container = new RateLimitMapContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+            WatchHistory::class => $watchHistory,
+            Connection::class => $this->createStub(Connection::class),
+        ]);
+
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->onEnable($container);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-doomed');
+
+        $this->assertSame(
+            0,
+            TraktPushJournal::count(),
+            'a locally-doomed (no-external-id) completion must never burn a replay slot'
+        );
+
+        // Counted where it is classified: the sync layer's skip log stands,
+        // and the caller records that the journal was deliberately spared.
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'debug',
+            'Trakt history sync: Phlix→Trakt push skipped (no external ID)'
+        ));
+        $note = $this->logContext(
+            $logs,
+            'debug',
+            'Trakt plugin: history push not journaled — the item has no external ID,'
+            . ' so a replay could never succeed'
+        );
+        $this->assertNotNull($note);
+        $this->assertSame('mi-doomed', $note['media_item_id']);
+    }
+
+    /**
+     * PLATE2-TRAKT (r1 INFO-1 cure, replay side): an entry that was
+     * legitimately journaled while its failure was transient (false at
+     * enqueue) and turns locally-doomed on a later replay (null — its
+     * external IDs vanished) is dropped LOUD without burning an attempt
+     * slot: the drain's terminal arms are the attempt cap AND the doomed
+     * classification.
+     */
+    public function testEntryTurnedDoomedOnReplayIsDroppedWithoutAttemptBurn(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [false, null]);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-turn');
+        $this->assertSame(1, TraktPushJournal::count(), 'the transient class still earns its replay slot');
+
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(2, $pushes);
+        $this->assertSame(0, TraktPushJournal::count(), 'the doomed classification ends the entry, not the cap');
+
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'warning',
+            'Trakt plugin: queued history completion dropped — the item no longer has an external ID;'
+            . ' replay can never succeed'
+        ));
+        $this->assertNull($this->logContext(
+            $logs,
+            'error',
+            'Trakt plugin: queued history completion dropped after repeated push failures'
+        ), 'the attempt-cap drop is a different terminal arm and must not fire here');
+
+        // And it stays gone: a further tick replays nothing.
+        $this->invokeRunScheduledSync($plugin);
+        $this->assertSame(2, $pushes);
+    }
+
     private function makePlugin(NullLogger $logger, TraktApi $api): TraktPlugin
     {
         $settings = new TraktSettings(
@@ -475,7 +597,9 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
 
     /**
      * @param array<string, mixed> $logs
-     * @param array<int, bool>     $pushResults
+     * @param array<int, bool|null> $pushResults three-state outcomes
+     *                                          (true pushed / false transient
+     *                                          / null locally-doomed)
      */
     private function makeJournalPlugin(array &$logs, int &$pulls, int &$pushes, array $pushResults): TraktPlugin
     {
@@ -521,9 +645,14 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
                 ) use (
                     &$pushes,
                     $pushResults
-                ): bool {
+                ): ?bool {
                     $pushes++;
-                    return $pushResults[$pushes - 1] ?? false;
+                    // PLATE2-TRAKT: array_key_exists, not ?? — the null
+                    // (locally-doomed) class must survive the lookup
+                    // instead of coalescing into a transient false.
+                    return array_key_exists($pushes - 1, $pushResults)
+                        ? $pushResults[$pushes - 1]
+                        : false;
                 }
             );
         $plugin->syncSeam = $seam;

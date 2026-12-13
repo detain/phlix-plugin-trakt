@@ -2588,6 +2588,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * safe. WatchHistory's local row is already persisted by the time this
      * runs, so nothing Phlix-side is lost either way.
      *
+     * PLATE2-TRAKT (S-trakt-08 r1 INFO-1 cure, owner-funded): the sync
+     * layer's null result marks a push that LOCAL validation doomed (the
+     * hasAnyId skip — the item carries no external ID, so no replay could
+     * ever land it). Such completions are counted in the log but never
+     * journaled: they must not burn MAX_ATTEMPTS cycles or evict
+     * recoverable entries from the bounded journal. Only the transient
+     * (false) class is worth a replay slot.
+     *
      * @param string $mediaItemId Media item ID
      *
      * @return void
@@ -2624,16 +2632,26 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            if ($this->pushCompletedHistory($mediaItemId, $watchedAt, $duration)) {
+            $outcome = $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+
+            if ($outcome === null) {
+                $this->noteLocallyDoomedPush($mediaItemId);
+
+                return;
+            }
+
+            if ($outcome === true) {
                 TraktPushJournal::forget($mediaItemId);
 
                 return;
             }
 
-            // phlix-trakt-014: false = the push was refused or transiently
-            // failed (a 429 inside the sync layer surfaces this way). On the
-            // old code that was the end of the item's story; now it is
-            // journaled for replay.
+            // phlix-trakt-014: false = the push transiently failed (a 429
+            // inside the sync layer surfaces this way). On the old code that
+            // was the end of the item's story; now it is journaled for
+            // replay. PLATE2-TRAKT: only this transient class reaches the
+            // journal — the locally-doomed null class is classified above,
+            // never journaled, because no replay of it can ever land.
             $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
 
             return;
@@ -2655,7 +2673,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // Fresh sync on CURRENT settings — the rotated token lives
                 // in $this->settings now; a cached sync would replay the
                 // dead credential the refresh just replaced.
-                if ($this->pushCompletedHistory($mediaItemId, $watchedAt, $duration)) {
+                $outcome = $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+
+                if ($outcome === null) {
+                    $this->noteLocallyDoomedPush($mediaItemId);
+
+                    return;
+                }
+
+                if ($outcome === true) {
                     TraktPushJournal::forget($mediaItemId);
                 } else {
                     $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
@@ -2685,7 +2711,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @param string $watchedAt Last-watched timestamp (string form)
      * @param int|null $durationTicks Total duration when known
      *
-     * @return bool True when Trakt accepted the push.
+     * @return bool|null Three-state outcome straight from the sync layer:
+     *                   true = Trakt accepted the push; false = transient
+     *                   failure, replay can help; null = local validation
+     *                   doomed the push, replay can never succeed
+     *                   (PLATE2-TRAKT).
      *
      * @throws TraktAuthenticationException Propagated for the caller's
      *                                      recovery law (PG-135).
@@ -2694,11 +2724,29 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         string $mediaItemId,
         string $watchedAt,
         ?int $durationTicks
-    ): bool {
+    ): ?bool {
         return $this->makeHistorySync()->syncPhlixToTrakt(
             $mediaItemId,
             $watchedAt,
             $durationTicks
+        );
+    }
+
+    /**
+     * PLATE2-TRAKT (S-trakt-08 r1 INFO-1 cure): the count arm for a
+     * locally-doomed completion push. The sync layer already logged the
+     * skip at its own classification point; this is the caller-side record
+     * that the replay journal was deliberately NOT charged — a media item
+     * with no external ID can never be accepted by /sync/history, so a
+     * journal slot spent on it is a slot stolen from a completion that a
+     * later tick could genuinely land.
+     */
+    private function noteLocallyDoomedPush(string $mediaItemId): void
+    {
+        $this->logger->debug(
+            'Trakt plugin: history push not journaled — the item has no external ID,'
+            . ' so a replay could never succeed',
+            ['media_item_id' => $mediaItemId]
         );
     }
 
@@ -2708,6 +2756,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * enabled) so a disabled plugin never accumulates entries; a journal
      * overflow eviction is logged LOUD — dropping a queued completion is
      * always worth hearing about.
+     *
+     * PLATE2-TRAKT (r1 INFO-1 cure): callers classify before reaching this
+     * door, so only transiently-failed pushes (the false class) are ever
+     * queued. A locally-doomed completion (null class) is counted by
+     * {@see self::noteLocallyDoomedPush()} instead — validate before
+     * enqueue, so doomed entries can neither burn MAX_ATTEMPTS cycles nor
+     * evict recoverable slots under MAX_ENTRIES.
      */
     private function queuePushForReplay(string $mediaItemId, string $watchedAt, ?int $durationTicks): void
     {
@@ -2736,6 +2791,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * credentials are NOT a drop reason: the next tick's
      * {@see self::ensureFreshToken()} recovery runs before the drain, so
      * those entries simply stay queued with their attempts recorded.
+     * PLATE2-TRAKT adds a second terminal arm with no attempt cost: an
+     * entry that reports the locally-doomed null class on replay (its
+     * external IDs vanished after it was legitimately queued) is dropped
+     * LOUD — the journal only ever holds work that can still land.
      * Never throws out into the scheduled tick.
      */
     private function replayPushJournal(): void
@@ -2764,6 +2823,23 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 ]);
 
                 $pushed = false;
+            }
+
+            if ($pushed === null) {
+                // PLATE2-TRAKT: an entry legitimately journaled earlier
+                // (transient class at enqueue time) can turn locally-doomed
+                // on a later replay if the item's external IDs are gone.
+                // It can never land on any future tick either, so forget it
+                // LOUD right here — no slot, no attempt burn.
+                TraktPushJournal::forget($entry['mediaItemId']);
+
+                $this->logger->warning(
+                    'Trakt plugin: queued history completion dropped — the item no longer has an external ID;'
+                    . ' replay can never succeed',
+                    ['media_item_id' => $entry['mediaItemId']]
+                );
+
+                continue;
             }
 
             if ($pushed) {

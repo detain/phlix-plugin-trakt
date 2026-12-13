@@ -514,11 +514,24 @@ class TraktHistorySync
      * TraktPlugin::syncToTrakt() can run its one gated refresh and one
      * re-push. Only transient API failures degrade to a logged false.
      *
+     * PLATE2-TRAKT (S-trakt-08 r1 INFO-1 cure, owner-funded): the result is
+     * three-state so the caller can validate before it enqueues a replay.
+     * A push refused by LOCAL validation — the hasAnyId skip, zero network
+     * attempts made — is terminal for replay purposes and reports null; a
+     * push that failed transiently (limiter window, API error) reports
+     * false and remains worth journaling. The config/disabled/below-90%
+     * guard arms keep reporting false: the plugin's own gate already refuses
+     * to journal those, and the progress arm re-reads fresh data on every
+     * attempt, so a later tick could legitimately land.
+     *
      * @param string $mediaItemId Media item that reached 90%+ completion
      * @param string $lastWatchedAt When the item was last watched
      * @param int|null $durationTicks Total duration
      *
-     * @return bool True when successfully pushed to Trakt
+     * @return bool|null True when successfully pushed to Trakt; false when
+     *                   the failure is transient (replay can help); null
+     *                   when local validation doomed the push (no external
+     *                   ID — replay can never succeed).
      *
      * @throws TraktAuthenticationException When the credential is rejected
      *                                      (401) — caller owns recovery.
@@ -529,7 +542,7 @@ class TraktHistorySync
         string $mediaItemId,
         string $lastWatchedAt,
         ?int $durationTicks
-    ): bool {
+    ): ?bool {
         if (!$this->settings->isConfigured()) {
             $this->logger->debug('Trakt history sync: plugin not configured, skipping Phlix→Trakt');
             return false;
@@ -566,10 +579,14 @@ class TraktHistorySync
                 // parent this path was a doomed POST that 400'd into the
                 // exception arm below (also false) — the cheap skip keeps the
                 // observable truth: a skipped push is NOT a successful one.
+                // PLATE2-TRAKT (r1 INFO-1 cure): that same truth table now
+                // separates the UNRETRYABLE class — zero attempts were made
+                // and none ever could succeed, so null tells the caller to
+                // count the skip instead of journaling a doomed replay.
                 $this->logger->debug('Trakt history sync: Phlix→Trakt push skipped (no external ID)', [
                     'media_item_id' => $mediaItemId,
                 ]);
-                return false;
+                return null;
             }
 
             $this->logger->info('Trakt history sync: pushed to Trakt', [

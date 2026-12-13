@@ -265,7 +265,10 @@ not advance the sync watermark, so the next tick re-walks from the last
 trusted point. Failed or deferred completion pushes are journaled and
 replayed once per scheduled tick (Trakt's `/sync/history` endpoint is
 idempotent, so a replay is never a double count); the journal is
-process-lifetime and does not survive a restart. For the same reason as
+process-lifetime and does not survive a restart. Only failures a replay can
+actually fix take a slot: a completion skipped by local validation — the item
+carries no external ID at all, so nothing was ever sent and nothing ever
+could land — is logged as a skip and deliberately not journaled. For the same reason as
 before, the `X-Ratelimit-*` headers on successful (2xx) responses are not
 carried: nothing in the plugin budgets against them today, so surfacing
 them would be theater.
