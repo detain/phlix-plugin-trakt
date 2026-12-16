@@ -8,7 +8,7 @@ sync over the Trakt OAuth API. PHP `>=8.3` + `ext-curl`, `ext-mbstring`,
 ## Commands
 
 ```bash
-composer install                # install deps (detain/phlix-shared ^0.59.0)
+composer install                # install deps (detain/phlix-shared ^0.60.0)
 vendor/bin/phpunit              # run the Unit suite (config in phpunit.xml)
 vendor/bin/phpunit --testdox    # verbose output
 vendor/bin/phpunit tests/Unit/TraktManifestTest.php                 # one file

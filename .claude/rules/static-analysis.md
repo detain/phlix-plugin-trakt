@@ -30,7 +30,7 @@ paths:
   `Phlix\Auth\*`, `Phlix\Media\Library\*`, `Phlix\Admin\*` classes and the
   Workerman stack the host process supplies at runtime — stub them only via
   `tests/bootstrap.php` (see the unit-test-host-stubs rule). `detain/phlix-shared`
-  is NOT outside the closure: composer requires `^0.59.0` and `vendor/` is
+  is NOT outside the closure: composer requires `^0.60.0` and `vendor/` is
   installed, so `Phlix\Shared\*` types (the plugin lifecycle/configurable
   interfaces) resolve normally and must never appear in `ignoreErrors`.
 - Narrow nullable array access before use: copy `$movie['ids'] ?? []` into a
