@@ -8,7 +8,7 @@ and `ext-sodium`, PSR-4 namespace `Phlix\Plugins\Scrobbler\Trakt\`.
 ## Commands
 
 ```bash
-composer install                                   # deps incl. detain/phlix-shared ^0.59.0
+composer install                                   # deps incl. detain/phlix-shared ^0.60.0
 vendor/bin/phpunit                                 # default suite: deterministic Unit (no network, no swoole)
 vendor/bin/phpunit --testdox                       # verbose output
 vendor/bin/phpunit --testsuite Network             # live httpbin.org TLS round trips — opt-in, flaky third party
@@ -127,7 +127,7 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
 - Keep `composer-audit` LAST in `.github/workflows/test.yml` with no
   `--no-dev`, no `continue-on-error` and no `if:` — the guard test parses
   the workflow and fails on each of those edits.
-- Workflow actions stay SHA-pinned (checkout `d23441a4` v6.1.0,
+- Workflow actions stay SHA-pinned (checkout `3d3c42e5` v7.0.1,
   setup-php `4424c9aa` v2.40.0); do not move hardcoded CI items to
   `secrets.*` unprompted.
 - The `network` job keeps exactly its bounded-attempt loop shape; a
