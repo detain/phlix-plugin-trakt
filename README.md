@@ -185,7 +185,11 @@ The plugin resolves its operator credentials through three tiers, lowest
 precedence first:
 
 1. **Config file** — `<phlix>/config/scrobblers/trakt.php` (`client_id`,
-   `client_secret`, `redirect_uri`, `token_encryption_key`).
+   `client_secret`, `redirect_uri`, `token_encryption_key`). The plugin
+   looks for it five directories above its own `src/`, so in a vendored
+   install (`<srv>/vendor/detain/phlix-plugin-trakt/src`) the path lands
+   ABOVE the server root and this tier typically never loads (finding
+   trakt-038).
 2. **Environment** — `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`,
    `TRAKT_REDIRECT_URI`, `TRAKT_TOKEN_ENCRYPTION_KEY`. These are read by
    the plugin itself (via `getenv()`, then `$_ENV`, then `$_SERVER`), so
@@ -193,13 +197,16 @@ precedence first:
 3. **Admin Settings** — `trakt.client_id`, `trakt.client_secret`,
    `trakt.redirect_uri`, applied when the host binds its
    `Phlix\Admin\SettingsRepository` implementation in the plugin
-   container.
+   container. There is no admin key for `token_encryption_key`.
 
 A saved admin value beats an environment value; an environment value beats
-a file literal. The file path itself resolves relative to the plugin's
-placement — under a standard host install it lands on the server file
-above, but where that path does not exist the env and admin tiers still
-supply everything needed to initialize the Trakt API client.
+a file literal. Where the file tier does not load, the env and admin tiers
+still supply the three credentials needed to initialize the Trakt API
+client — but because the admin tier carries no encryption key, in a
+vendored install `TRAKT_TOKEN_ENCRYPTION_KEY` is the **only** live route to
+`token_encryption_key`. Set that variable (or bind a `TokenCipher`, see
+below); writing a `config/scrobblers/trakt.php` next to the server is read
+by a standard host install only.
 
 ### What a plugin install must provide for persistence
 
@@ -405,9 +412,10 @@ and `Phlix\Media\Library\ItemRepository` is the one host class `src/` names
 without a stub — it is covered by the phpstan baseline above, and the tests
 that need it alias a local fake inside `tests/Unit/TraktPluginTest.php`.
 `tests/Unit/TraktManifestTest.php` re-censuses this list on every run.
-`phpunit.xml` sets the default suite to `Unit` and excludes
-`tests/Network/HttpClientNetworkTest.php`, which talks to a third-party
-service.
+`phpunit.xml` sets the default suite to `Unit` and excludes the whole
+`tests/Network/` directory (its `<exclude>` names the directory, not one
+file), whose tests talk to a third-party service; today that directory
+holds `HttpClientNetworkTest.php` alone.
 
 ## Documentation identifiers
 
