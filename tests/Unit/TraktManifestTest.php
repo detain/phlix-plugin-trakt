@@ -369,6 +369,27 @@ final class TraktManifestTest extends TestCase
     }
 
     /**
+     * S-trakt-061 (finding trakt-088): the admin SPA renders settings
+     * descriptions as plain text, so a literal markdown backtick shipped as
+     * a stray character in operator-facing copy. The two code-span uses
+     * (the sync cadence stamp and the owner-binding key) now read in plain
+     * single quotes; this string pin reddens if a future description
+     * reintroduces one instead of relying on a screenshot check.
+     */
+    public function testSettingDescriptionsCarryNoLiteralBackticks(): void
+    {
+        foreach ($this->manifest()['settings'] as $key => $entry) {
+            $this->assertStringNotContainsString(
+                '`',
+                (string) $entry['description'],
+                "Manifest setting {$key} description carries a literal backtick — the admin SPA"
+                . ' renders this surface without markdown, so it shows as a stray character.'
+                . ' Use plain quotes for identifiers (S-trakt-061, finding trakt-088).'
+            );
+        }
+    }
+
+    /**
      * S-trakt-13 (phlix-trakt-021): the README harness list used to name
      * Workerman\Worker (never stubbed anywhere) and omit two classes that are.
      * The listed set must equal the census parsed from tests/bootstrap.php
