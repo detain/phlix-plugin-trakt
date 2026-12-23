@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
+use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -181,6 +182,25 @@ final class TraktManifestTest extends TestCase
             class_exists($manifest['entry']),
             'The manifest entry class is not autoloadable from the plugin package.'
         );
+    }
+
+    /**
+     * S-trakt-056 (finding trakt-070): the public PLUGIN_TYPE const duplicates
+     * the manifest's `type` value and the host reads only plugin.json, so it
+     * earns its exported-surface keep exactly as long as it agrees with the
+     * manifest. If this reddens, either the const drifted from plugin.json
+     * `type` or the manifest moved under it — reconcile both surfaces, or
+     * delete the const once a grep proves zero consumers estate-wide.
+     */
+    public function testPluginTypeConstEqualsManifestType(): void
+    {
+        $this->assertSame(
+            $this->manifest()['type'],
+            TraktPlugin::PLUGIN_TYPE,
+            'TraktPlugin::PLUGIN_TYPE no longer equals plugin.json "type" — the host dispatches on'
+            . ' the manifest, so the const is a lie to any consumer that reads it (S-trakt-056).'
+        );
+        $this->assertSame('scrobbler', TraktPlugin::PLUGIN_TYPE);
     }
 
     public function testEventListIsStringsAndCarriesThePlaybackCadenceHooks(): void
