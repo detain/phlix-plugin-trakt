@@ -1,0 +1,11 @@
+# Development-only files are excluded from published archives.
+#
+# WHY: composer installs this plugin from the GitHub codeload archive, and
+# the consumer-facing payload is src/ + plugin.json + composer metadata
+# only. fixlog/ holds the per-finding fix ledgers (M-TRAKT-*__fix.md) —
+# contributor history, never runtime data; shipping it in every dist
+# tarball costs bytes and advertises internals (trakt-074). Scoped to
+# fixlog/ alone; the rest of the archive surface is deliberately untouched.
+# Mirrors the phlix-plugin-musicbrainz export-ignore-only shape: no
+# text/eol rules, since every tracked blob here is already LF.
+/fixlog/ export-ignore
