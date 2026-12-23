@@ -613,6 +613,84 @@ final class HttpClientTest extends TestCase
     }
 
     /**
+     * trakt-028 (S-trakt-027): the blocking cURL leg negotiates compression.
+     * CURLOPT_ACCEPT_ENCODING with an empty value is libcurl's "every
+     * encoding this build supports" form: cURL sends its own Accept-Encoding
+     * and decodes transparently before the write sink sees a chunk, so the
+     * PG-144 ceiling keeps counting DECOMPRESSED bytes while the wire stays
+     * small. Pinned through the same extracted seam the connect-phase test
+     * above uses — no socket needed.
+     */
+    public function testCurlBaseOptionsNegotiateCompression(): void
+    {
+        $client = new HttpClient(timeout: 15);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, []);
+
+        $this->assertArrayHasKey(
+            CURLOPT_ACCEPT_ENCODING,
+            $options,
+            'the curl leg must negotiate an encoding (trakt-028)'
+        );
+        $this->assertSame(
+            '',
+            $options[CURLOPT_ACCEPT_ENCODING],
+            'the empty value is the all-supported-encodings negotiation form'
+        );
+    }
+
+    /**
+     * trakt-028 (S-trakt-027): `Accept-Encoding: identity` is the async
+     * transport's own law, not a global header. The async leg pins it at the
+     * top of requestAsync (behaviour-pinned by
+     * HttpClientAsyncTest::testAsyncRequestsDeclareIdentityEncoding); the cURL
+     * leg must NOT carry it — forcing identity there refused free bandwidth
+     * for nothing, since the sink counts decompressed bytes either way.
+     * Pinned at source level because the header map the cURL leg serialises
+     * is a local inside requestCurl with no socket-free capture seam; the
+     * comment-strip source-scan precedent is phlix-trakt-031's.
+     */
+    public function testIdentityEncodingIsPinnedOnTheAsyncLegOnly(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        // Strip comments: the prose around the law NAMES identity; only code
+        // may pin where it is assigned.
+        $codeOnly = (string) preg_replace(
+            '#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s',
+            '',
+            $source
+        );
+
+        $this->assertSame(
+            1,
+            substr_count($codeOnly, "'identity'"),
+            'exactly one code site may assign the identity encoding (trakt-028)'
+        );
+
+        $asyncStart = strpos($codeOnly, 'function requestAsync');
+        $curlStart = strpos($codeOnly, 'function requestCurl');
+        $identityAt = strpos($codeOnly, "'identity'");
+
+        $this->assertIsInt($asyncStart);
+        $this->assertIsInt($curlStart);
+        $this->assertIsInt($identityAt);
+        $this->assertGreaterThan(
+            $asyncStart,
+            $identityAt,
+            'the identity law must live inside requestAsync'
+        );
+        $this->assertLessThan(
+            $curlStart,
+            $identityAt,
+            'the identity law must NOT sit in the shared request() prologue or the cURL leg'
+        );
+    }
+
+    /**
      * phlix-trakt-037 (S-trakt-05): header values sourced from upstream JSON
      * (access/refresh tokens in the real estate) reach CURLOPT_HTTPHEADER and
      * the async vendor client with no transport-side splitting defence. A

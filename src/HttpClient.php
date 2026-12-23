@@ -138,14 +138,15 @@ class HttpClient implements HttpClientInterface
         // bytes is an injection primitive, not a header.
         self::assertSafeRequestHeaders($requestHeaders);
 
-        // phlix-trakt-036 (S-trakt-05): the async transport hands us the
-        // vendor's fully-buffered body, so a gzip transfer would let the
-        // wire exceed the 4 MiB ceiling long before our post-buffer strlen
-        // gate could see it. Declaring identity keeps wire bytes equal to
-        // buffered bytes and makes the ceiling real on both transports;
-        // an overridden caller value is deliberate.
-        $requestHeaders['Accept-Encoding'] = 'identity';
-
+        // phlix-trakt-036 (S-trakt-05), narrowed by trakt-028 (S-trakt-027):
+        // the encoding law is per-transport, not global. The async branch
+        // pins `Accept-Encoding: identity` itself — the vendor hands back a
+        // fully-buffered, never-decompressed body, so only a compression-free
+        // transfer keeps wire bytes equal to the bytes the post-buffer strlen
+        // gate polices. The blocking cURL leg must NOT inherit that refusal:
+        // cURL decodes before its write sink sees a chunk (curlBaseOptions()),
+        // so identity bought nothing there except 3-5x the wire bytes on
+        // every large history page inside the same request deadline.
         if ($this->asyncTransportUsable($url)) {
             return $this->requestAsync($method, $url, $data, $requestHeaders);
         }
@@ -264,6 +265,11 @@ class HttpClient implements HttpClientInterface
      */
     private function requestAsync(string $method, string $url, array $data, array $headers): array
     {
+        // phlix-trakt-036 (S-trakt-05): identity is this transport's own law,
+        // pinned here since trakt-028 (S-trakt-027) lifted it off the cURL
+        // leg — an overridden caller value is deliberate.
+        $headers['Accept-Encoding'] = 'identity';
+
         // M-TRAKT-11 (secaudit #4): mirror the cURL transport's TLS pinning on
         // the async path. The vendored workerman/http-client pool opens TLS
         // UNVERIFIED by default (ConnectionPool::create ships
@@ -368,10 +374,11 @@ class HttpClient implements HttpClientInterface
         // over-ceiling before reading it at all. A true wire-level
         // pre-buffer cap is vendor-unreachable here (the async client
         // hands back a fully-buffered Response), but Content-Length is
-        // checked first, and the identity Accept-Encoding law set in
-        // request() removes the gzip-amplification vector that let the
-        // wire exceed the buffered figure. The cURL transport keeps its
-        // real streaming cap (curlBodySink()).
+        // checked first, and the identity Accept-Encoding law pinned at the
+        // top of this method removes the gzip-amplification vector that let
+        // the wire exceed the buffered figure. The cURL transport keeps its
+        // real streaming cap (curlBodySink()) and counts decompressed bytes
+        // there (trakt-028, S-trakt-027).
         $responseHeaders = [];
         if (method_exists($response, 'getHeaders')) {
             $responseHeaders = (array) $response->getHeaders();
@@ -507,8 +514,9 @@ class HttpClient implements HttpClientInterface
      *
      * Extracted for S-trakt-05 (phlix-trakt-006): unit tests capture the
      * security/timeout posture — HTTPS-only protocols, verifier flags and
-     * the connect-phase bound — without opening a socket. Behaviour-
-     * identical to the options the inline literal carried before.
+     * the connect-phase bound — without opening a socket. The option set
+     * carried the inline literal's shape unchanged until trakt-028
+     * (S-trakt-027) added the Accept-Encoding negotiation below.
      *
      * @param list<string> $requestHeaders Header lines for CURLOPT_HTTPHEADER
      *
@@ -523,6 +531,15 @@ class HttpClient implements HttpClientInterface
             // instead of burning the whole exchange budget pre-first-byte.
             CURLOPT_CONNECTTIMEOUT => min(self::CONNECT_TIMEOUT_SECONDS, $this->timeout),
             CURLOPT_HTTPHEADER => $requestHeaders,
+            // trakt-028 (S-trakt-027): negotiate compression on this leg.
+            // The empty value is cURL's "every encoding this build supports"
+            // form: cURL adds its own Accept-Encoding header and decodes the
+            // response transparently BEFORE chunks reach the PG-144 write
+            // sink, so the ceiling keeps counting decompressed bytes — the
+            // identity refusal the async leg needs would only have inflated
+            // this transfer. A caller-supplied Accept-Encoding header
+            // suppresses cURL's own header but not the decoding.
+            CURLOPT_ACCEPT_ENCODING => '',
             // TLS verification - explicitly enabled for security
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
