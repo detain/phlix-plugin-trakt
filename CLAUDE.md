@@ -44,7 +44,10 @@ with the two static gates, the `network` job with bounded attempts, and
 - **Sync**: `src/TraktHistorySync.php` (scheduled/on-demand pull; push of
   completions on stop >= 90%, gated by the settings matrix),
   `src/DurationSizing.php`, cadence `sync_interval_minutes` with
-  floor/clamp logging and live timer re-arm on save; arming/ticks gated on
+  floor/clamp logging; on the shipped host a saved interval change takes
+  effect at the next enable (the host stores settings without re-delivering
+  them — finding trakt-021), and the plugin re-arms the timer live whenever
+  settings are re-delivered; arming/ticks gated on
   the shared `trakt.sync_last_run_at` ledger (S-trakt-02).
 - **Token custody**: `src/TokenCipher.php` + `src/SodiumTokenCipher.php`
   (`v1:` envelopes; corrupt marked value => `TokenDecryptionFailedException`,

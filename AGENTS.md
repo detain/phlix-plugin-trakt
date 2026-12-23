@@ -45,7 +45,10 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
   pull and event-driven Phlix→Trakt completion push (on stop at >= 90%,
   only while both `sync_enabled` and `scrobble_enabled` allow it). Cadence:
   `sync_interval_minutes` (< 1 falls back to 30, > 10080 clamps, both
-  logged; a saved change re-arms the timer live). Arming and ticks are
+  logged; the shipped host stores a saved change without re-delivering it,
+  so a new cadence takes effect at the next enable — restart or re-toggle;
+  the plugin re-arms the timer live whenever the host does re-deliver
+  settings, finding trakt-021). Arming and ticks are
   gated on the shared `trakt.sync_last_run_at` completion ledger so the
   host's many resident processes do not multiply full pulls.
   `src/DurationSizing.php` sizes completed rows (Trakt runtime as minutes,
