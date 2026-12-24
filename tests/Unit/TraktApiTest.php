@@ -325,6 +325,102 @@ final class TraktApiTest extends TestCase
         $this->assertArrayNotHasKey('Authorization', $http->lastHeaders);
     }
 
+    // --- /oauth/revoke (S-trakt-053, finding trakt-064) ----------------------
+
+    public function testRevokeTokenPostsToRevokeRouteWithGrantFields(): void
+    {
+        $http = new MockHttpClient([[]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $api->revokeToken('dropped-refresh-token');
+
+        $this->assertSame('POST', $http->lastMethod);
+        $this->assertSame('https://api.trakt.tv/oauth/revoke', $http->lastUrl);
+        $this->assertSame('dropped-refresh-token', $http->lastData['token'] ?? null);
+        $this->assertSame(self::CLIENT_ID, $http->lastData['client_id'] ?? null);
+        $this->assertSame(self::CLIENT_SECRET, $http->lastData['client_secret'] ?? null);
+        // Unauthenticated call (same posture as the token exchanges): the
+        // grant is identified by the body, and a dead access token must not
+        // 401 the revoke of its own refresh token.
+        $this->assertArrayNotHasKey('Authorization', $http->lastHeaders);
+        $this->assertSame('2', $http->lastHeaders['trakt-api-version'] ?? null);
+        $this->assertSame(self::CLIENT_ID, $http->lastHeaders['trakt-api-key'] ?? null);
+    }
+
+    public function testRevokeTokenFollowsTheBaseUrlSeam(): void
+    {
+        $http = new MockHttpClient([[]]);
+        $api = new TraktApi(
+            $http,
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            null,
+            'https://sandbox.trakt.tv',
+        );
+
+        $api->revokeToken('t');
+
+        $this->assertSame('https://sandbox.trakt.tv/oauth/revoke', $http->lastUrl);
+    }
+
+    public function testRevokeTokenRidesTheDedicatedShortBudgetTransport(): void
+    {
+        $general = new MockHttpClient([['sentinel' => 'general-leg-should-not-be-used']]);
+        $revoke = new MockHttpClient([[]]);
+        $api = new TraktApi(
+            $general,
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            null,
+            null,
+            $revoke,
+        );
+
+        $api->revokeToken('dropped-token');
+
+        $this->assertSame('https://api.trakt.tv/oauth/revoke', $revoke->lastUrl);
+        $this->assertSame('dropped-token', $revoke->lastData['token'] ?? null);
+        $this->assertSame('', $general->lastUrl, 'the general transport must never carry the revoke leg');
+    }
+
+    public function testRevokeTokenWithoutDedicatedTransportFallsBackToGeneral(): void
+    {
+        // The pre-existing construction shape (null revoke leg) keeps
+        // working: the revoke simply rides $http.
+        $http = new MockHttpClient([[]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $api->revokeToken('t');
+
+        $this->assertSame('https://api.trakt.tv/oauth/revoke', $http->lastUrl);
+    }
+
+    public function testRevokeTokenPropagatesApiErrorsToTheCaller(): void
+    {
+        // The client does NOT swallow: the never-blocks-the-unlink policy is
+        // the plugin's (TraktPlugin::revokeAfterUnlink), so a transport
+        // failure must reach it as an exception rather than a silent void.
+        $http = new ThrowingRevokeClient();
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $this->expectException(TraktApiException::class);
+        $api->revokeToken('good-token');
+    }
+
+    public function testRevokeTokenTreatsEmptyTwoHundredAsSuccess(): void
+    {
+        // Trakt answers a successful revoke with an empty body; the
+        // transport maps that to [] and the call must not raise.
+        $http = new MockHttpClient([[]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $api->revokeToken('good-token');
+
+        $this->assertSame('https://api.trakt.tv/oauth/revoke', $http->lastUrl);
+    }
+
     public function testExchangeCodeSendsMandatoryTraktHeaders(): void
     {
         $http = new MockHttpClient([
@@ -1390,5 +1486,23 @@ final class MockHttpClient implements HttpClientInterface
         }
 
         return $this->responses[$this->responseIndex++];
+    }
+}
+
+/**
+ * Transport whose post() fails the way the real HttpClient fails on a
+ * non-2xx: by throwing. Used to pin that revokeToken() propagates the
+ * failure to its caller instead of swallowing a best-effort leg.
+ */
+final class ThrowingRevokeClient implements HttpClientInterface
+{
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        return [];
+    }
+
+    public function post(string $url, array $data = [], array $headers = []): array
+    {
+        throw new TraktApiException('HTTP 503', 503);
     }
 }

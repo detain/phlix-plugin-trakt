@@ -104,6 +104,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const REFRESH_COOLDOWN_MS = 60000;
 
     /**
+     * Request budget (seconds) for the unlink revoke leg (S-trakt-053,
+     * finding trakt-064).
+     *
+     * Revocation is best-effort cleanup that runs while the host is already
+     * clearing the local credential, so it must fail fast: 5 s caps the
+     * WHOLE exchange (connect + TLS + response) on a dedicated transport,
+     * versus the 15 s every ordinary API leg may take. A stalled upstream
+     * costs the unlink path at most this many seconds — and the local
+     * unlink itself never waits on the outcome at all.
+     */
+    private const REVOKE_TIMEOUT_SEC = 5;
+
+    /**
      * trakt-025 (S-trakt-024): how long a retained scrobble timer marker may
      * sit in {@see self::$scrobbleTimerMarkers} before the age-sweep drops it.
      *
@@ -581,6 +594,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * (legacy plaintext), so upgrades load correctly either way — and a
      * re-hydration is idempotent for plaintext either direction.
      *
+     * S-trakt-053 (finding trakt-064): when a re-delivered document carries
+     * NO token while this instance still holds one, that is the unlink
+     * signal (host clears re-enter through configure() delivery) and the
+     * dropped credential rides a best-effort upstream revoke — see
+     * {@see self::revokeAfterUnlink()}.
+     *
      * @param array<string, mixed> $settings Key-value settings array
      *
      * @return void
@@ -591,6 +610,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // before (and independently of) decryption — an envelope that fails
         // to open is still a stored link, not a new one.
         $this->storedLinked = self::carriesToken($settings['access_token'] ?? null, $settings['refresh_token'] ?? null);
+
+        // S-trakt-053: capture the credential this generation is about to
+        // lose BEFORE the overwrite below — once hydration completes, the
+        // only copy of the token bytes is this snapshot. The unlink test is
+        // "we held a credential, the new stored document carries none"; a
+        // decrypt-failure degrade does NOT qualify (its stored document
+        // still carries the envelope — that is a custody failure, not an
+        // unlink, and an unopenable envelope could not be revoked anyway).
+        $wasHoldingCredential = self::carriesToken($this->settings->accessToken, $this->settings->refreshToken);
+        $droppedCredential = $this->settings;
+        $unlinkedNow = $wasHoldingCredential && !$this->storedLinked;
 
         // S-trakt-04 (phlix-trakt-015): the SPA's `token_encrypted` and the
         // plaintext-downgrade gate in persistSettings() both read the
@@ -618,6 +648,72 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // verbatim; the hand-rebuilt seven-field constructor this
             // replaces silently reset every field it forgot to copy.
             $this->settings = $fallback->withTokenPair(null, null, null);
+        }
+
+        // S-trakt-053: the local unlink is ALREADY done — hydration above
+        // dropped the credential unconditionally — so this leg runs after
+        // it and can never block or reverse it. Best-effort by law:
+        // failure is logged, the unlink stands.
+        if ($unlinkedNow) {
+            $this->revokeAfterUnlink($droppedCredential);
+        }
+    }
+
+    /**
+     * Best-effort upstream revoke of a credential the plugin just lost on
+     * unlink (S-trakt-053, finding trakt-064).
+     *
+     * Dropping local custody is not enough on a shared machine: Trakt keeps
+     * a refresh token live until natural expiry (roughly 90 days), so an
+     * unlinked install leaves a working grant upstream. This hands the
+     * dropped credential to {@see TraktApi::revokeToken()} — which rides
+     * the short-budget transport wired in {@see self::initApi()}
+     * ({@see self::REVOKE_TIMEOUT_SEC}) — and swallows every outcome
+     * except a log line: the local unlink has already happened and must
+     * never be blocked, reversed, or re-raised by this leg. The token
+     * itself is never echoed to the log.
+     *
+     * @param TraktSettings $dropped The settings generation that held the
+     *                               credential, captured before hydration
+     *                               overwrote it (decrypted in-memory form)
+     *
+     * @return void
+     */
+    private function revokeAfterUnlink(TraktSettings $dropped): void
+    {
+        // Trakt law: revoking the refresh token ends the whole grant (the
+        // access token with it), so the refresh token is the preferred
+        // subject; a half-link that only ever held an access token revokes
+        // that instead.
+        $token = $dropped->refreshToken;
+        if ($token === null || $token === '') {
+            $token = $dropped->accessToken;
+        }
+        if ($token === null || $token === '') {
+            return;
+        }
+
+        if ($this->api === null) {
+            $this->logger->warning(
+                'Trakt plugin: unlink detected but no API client is available to revoke the grant;'
+                . ' the credential stays live upstream until Trakt expiry (~90 days)'
+            );
+            return;
+        }
+
+        try {
+            $this->api->revokeToken($token);
+            $this->logger->info('Trakt plugin: unlink revoked the OAuth grant upstream');
+        } catch (\Throwable $e) {
+            // The whole point of best-effort: loud, bounded, non-blocking.
+            // PG-144 is enforced at the client boundary (exception messages
+            // carry bounded remote text only), and the message never names
+            // the token.
+            $this->logger->warning(
+                'Trakt plugin: unlink revoke failed; the credential stays live upstream until Trakt expiry'
+                . ' (~90 days) — revoking it from the Trakt account settings page is the manual remedy',
+                ['error' => $e->getMessage()]
+            );
         }
     }
 
@@ -2845,12 +2941,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             );
         }
 
+        // S-trakt-053 (finding trakt-064): the unlink revoke rides its own
+        // short-budget transport — best-effort cleanup must not be able to
+        // stall the unlink path for the 15 s an ordinary API leg may take.
         $this->api = new TraktApi(
             new HttpClient(),
             $clientId,
             $clientSecret,
             $this->logger,
-            $redirectUri
+            $redirectUri,
+            null,
+            new HttpClient(timeout: self::REVOKE_TIMEOUT_SEC)
         );
     }
 

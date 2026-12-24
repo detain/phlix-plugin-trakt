@@ -28,6 +28,8 @@ use Psr\Log\NullLogger;
  *   silently re-sends a failed request
  * - Scrobble start/pause/stop calls
  * - Watched history sync (pull and push)
+ * - Best-effort grant revoke on unlink ({@see self::revokeToken()} —
+ *   S-trakt-053; the never-blocks-the-unlink policy lives in the plugin)
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
@@ -72,6 +74,20 @@ class TraktApi
     private readonly string $baseUrl;
 
     /**
+     * Dedicated transport for the unlink revoke, when it differs from the
+     * general one (S-trakt-053, finding trakt-064).
+     *
+     * Revoking is best-effort work done on the host's behalf while it is
+     * clearing the local credential, so it rides a short-timeout client
+     * instead of the 15 s transport every other call uses: a black-holed
+     * upstream must not be able to stall that path for the length of a
+     * normal API leg. Null means "no separate transport" and
+     * {@see self::revokeToken()} falls back to {@see self::$http} — the
+     * shape every pre-existing construction (and every test double) keeps.
+     */
+    private readonly ?HttpClientInterface $revokeHttp;
+
+    /**
      * @param HttpClientInterface $http HTTP client for API requests
      * @param string $clientId Trakt.tv application client ID
      * @param string $clientSecret Trakt.tv application client secret
@@ -88,6 +104,14 @@ class TraktApi
      *                             plugin's wire traffic. Null keeps the
      *                             public host; the authorize page host is
      *                             NOT affected by this value.
+     * @param HttpClientInterface|null $revokeHttp Short-budget transport
+     *                             for {@see self::revokeToken()} only
+     *                             (S-trakt-053, finding trakt-064): the
+     *                             unlink revoke is best-effort work and
+     *                             must not be able to stall its caller for
+     *                             the length of a normal API leg. Null
+     *                             (every pre-existing construction) reuses
+     *                             {@see self::$http}.
      */
     public function __construct(
         private readonly HttpClientInterface $http,
@@ -96,10 +120,12 @@ class TraktApi
         ?LoggerInterface $logger = null,
         ?string $redirectUri = null,
         ?string $baseUrl = null,
+        ?HttpClientInterface $revokeHttp = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
         $this->redirectUri = $redirectUri ?? self::DEFAULT_REDIRECT_URI;
         $this->baseUrl = $baseUrl ?? self::BASE_URL;
+        $this->revokeHttp = $revokeHttp;
     }
 
     /**
@@ -254,6 +280,48 @@ class TraktApi
             'refresh_token' => is_string($response['refresh_token'] ?? null) ? $response['refresh_token'] : '',
             'expires_in' => is_int($response['expires_in'] ?? null) ? $response['expires_in'] : 0,
         ];
+    }
+
+    /**
+     * Best-effort revoke of the OAuth grant upstream (S-trakt-053, finding
+     * trakt-064).
+     *
+     * Dropping local custody is not enough on a shared machine: Trakt keeps
+     * a refresh token live until natural expiry (roughly 90 days), so an
+     * unlinked install leaves a working credential upstream. Trakt exposes
+     * `POST /oauth/revoke` for exactly this, and revoking the refresh token
+     * ends the whole grant (the access token with it).
+     *
+     * This method makes ONE attempt over {@see self::$revokeHttp} — the
+     * short-budget transport, so a black-holed upstream cannot stall the
+     * unlink path for the length of a normal API leg — and propagates any
+     * failure as the usual exception. The best-effort POLICY (never block
+     * the local unlink, always log) lives in the caller
+     * ({@see TraktPlugin::revokeAfterUnlink()}): a client that swallows its
+     * own errors helps nobody debug them, and only the caller knows the
+     * unlink must proceed regardless.
+     *
+     * @param string $token The decrypted refresh token (or access token) to
+     *                      revoke — never a stored cipher envelope
+     *
+     * @return void Trakt answers a successful revoke with an empty 2xx body;
+     *              there is nothing to return.
+     *
+     * @throws TraktApiException|TraktAuthenticationException|TraktRateLimitException
+     *         On any non-2xx or transport failure — callers catch broadly
+     *         by design, this is a best-effort leg.
+     * @since 1.6.0
+     */
+    public function revokeToken(string $token): void
+    {
+        $params = [
+            'token' => $token,
+            'client_id' => $this->clientId,
+            'client_secret' => $this->clientSecret,
+        ];
+
+        $http = $this->revokeHttp ?? $this->http;
+        $http->post($this->baseUrl . '/oauth/revoke', $params, $this->apiHeaders());
     }
 
     /**

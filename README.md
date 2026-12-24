@@ -298,6 +298,38 @@ data dir cannot be created, the gate fails closed, and the operator must set
 `TRAKT_TOKEN_REFRESH_LOCK` to a writable path every worker can reach (for
 example under `/var/phlix`).
 
+## Unlinking, and what happens to the credential upstream
+
+Pressing **Disconnect** on the admin Services page clears the stored
+`access_token` / `refresh_token` / `expires_at` / `username` and re-delivers
+that tokenless document to the plugin, which drops the credential from memory
+— the local unlink is complete and unconditional at that point.
+
+Clearing local custody is not the whole story, and the plugin says so
+(S-trakt-053, finding trakt-064): **Trakt keeps a refresh token live until
+natural expiry (roughly 90 days after last use)**, so on a shared machine an
+unlink that only dropped local bytes would leave a working grant upstream.
+On the unlink edge the plugin therefore makes one **best-effort** call to
+`POST /oauth/revoke`, revoking the refresh token — Trakt ends the whole grant
+when its refresh token is revoked, so the access token goes with it (a link
+that ever held only an access token revokes that instead).
+
+The posture is deliberately asymmetric, and it is a privacy posture, not just
+an error-handling one:
+
+| Concern | What the plugin does |
+|---|---|
+| Does the revoke ever block or reverse the local unlink? | **No.** Hydration drops the credential first; the revoke runs after and cannot undo it. |
+| How long can the unlink path wait on Trakt? | **At most 5 s.** The revoke rides its own short-budget transport (`REVOKE_TIMEOUT_SEC`), not the 15 s every ordinary API leg may use. |
+| How many attempts? | **One.** No retry, no queue, no timer — a leg that can't land now isn't worth stalling anything for. |
+| Is a failure silent? | **No.** It logs a WARNING naming the consequence and the manual remedy. The token value is never echoed to the log. |
+| What if there is no API client at all (operator credentials absent)? | The unlink still completes, and a WARNING states plainly that the credential **stays live upstream until Trakt expiry** — the gap is disclosed, not hidden. |
+
+**Manual remedy when the automated leg fails** (or when the plugin was never
+able to run it): revoke the Phlix application from your Trakt account at
+<https://app.trakt.tv/settings/connections>. That ends the grant regardless of
+what this install has in memory.
+
 ## History and multi-user limitations
 
 Two disclosed limitations shape what two-way sync can promise today.

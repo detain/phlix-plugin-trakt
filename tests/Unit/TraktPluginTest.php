@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
+use Phlix\Plugins\Scrobbler\Trakt\HttpClient;
 use Phlix\Plugins\Scrobbler\Trakt\HttpClientInterface;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
@@ -363,6 +364,169 @@ final class TraktPluginTest extends TestCase
         // The non-custody preferences survive the degrade untouched:
         $this->assertFalse($settings->syncEnabled);
         $this->assertSame('stale-user', $settings->username);
+    }
+
+    // --- unlink revoke (S-trakt-053, finding trakt-064) ----------------------
+
+    /**
+     * The host clears tokens by re-delivering a tokenless document through
+     * configure(); the plugin must hand the credential it just dropped to a
+     * best-effort upstream revoke, preferring the refresh token (revoking
+     * it ends the whole grant).
+     */
+    public function testUnlinkDeliveryRevokesGrantUpstream(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = new TraktPlugin(
+            new TraktSettings(accessToken: 'live-access', refreshToken: 'live-refresh', username: 'u'),
+            new NullLogger(),
+            $api,
+        );
+
+        $plugin->configure(['enabled' => true]);
+
+        $this->assertSame(1, $api->revokeCalls);
+        $this->assertSame('live-refresh', $api->lastRevokeToken);
+    }
+
+    /**
+     * Both arms, failure half: a throwing revoke must NEVER block or
+     * reverse the local unlink — hydration has already dropped the
+     * credential, the failure is logged as a warning, and no exception
+     * escapes configure().
+     */
+    public function testUnlinkRevokeFailureNeverBlocksLocalUnlink(): void
+    {
+        $api = new FakeTraktApi();
+        $api->throwOnRevoke = true;
+        $logger = new CapturingLogger();
+        $plugin = new TraktPlugin(
+            new TraktSettings(accessToken: 'live-access', refreshToken: 'live-refresh', username: 'u'),
+            $logger,
+            $api,
+        );
+
+        $plugin->configure(['enabled' => true]);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertFalse($settings->hasTokens(), 'the local unlink stands regardless of the revoke outcome');
+        $this->assertSame(1, $api->revokeCalls, 'the revoke was attempted exactly once');
+        $this->assertTrue(
+            $logger->hasWarningContaining('unlink revoke failed'),
+            'the failed revoke is logged loudly'
+        );
+    }
+
+    /**
+     * A half-link that only ever held an access token revokes that instead
+     * (best-effort beats silence; Trakt ends the presented token).
+     */
+    public function testUnlinkRevokesAccessTokenWhenRefreshTokenAbsent(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = new TraktPlugin(
+            new TraktSettings(accessToken: 'live-access', refreshToken: null, username: 'u'),
+            new NullLogger(),
+            $api,
+        );
+
+        $plugin->configure(['enabled' => true]);
+
+        $this->assertSame(1, $api->revokeCalls);
+        $this->assertSame('live-access', $api->lastRevokeToken);
+    }
+
+    /**
+     * A fresh install's first tokenless configure() is not an unlink —
+     * nothing was ever held, nothing is revoked.
+     */
+    public function testTokenlessConfigureOnFreshInstallNeverRevokes(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = new TraktPlugin(new TraktSettings(), new NullLogger(), $api);
+
+        $plugin->configure(['enabled' => true]);
+
+        $this->assertSame(0, $api->revokeCalls);
+    }
+
+    /**
+     * A re-save that KEEPS the tokens is not an unlink either: the revoke
+     * must fire only on the credential-bearing → credential-less edge.
+     */
+    public function testReSaveWithTokensNeverRevokes(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = new TraktPlugin(
+            new TraktSettings(accessToken: 'live-access', refreshToken: 'live-refresh', username: 'u'),
+            new NullLogger(),
+            $api,
+        );
+
+        $plugin->configure([
+            'enabled' => true,
+            'access_token' => 'live-access',
+            'refresh_token' => 'live-refresh',
+            'username' => 'u',
+            'sync_interval_minutes' => 60,
+        ]);
+
+        $this->assertSame(0, $api->revokeCalls);
+    }
+
+    /**
+     * No API client (operator config never supplied credentials): the
+     * unlink still stands, and the impossibility of revoking is named —
+     * the credential staying live upstream is a privacy fact the
+     * operator must be told, not a silent gap.
+     */
+    public function testUnlinkWithoutApiClientLogsWarningNotCrash(): void
+    {
+        $logger = new CapturingLogger();
+        $plugin = new TraktPlugin(
+            new TraktSettings(accessToken: 'live-access', refreshToken: 'live-refresh', username: 'u'),
+            $logger,
+            // no api injected — the production initApi never ran
+        );
+
+        $plugin->configure(['enabled' => true]);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertFalse($settings->hasTokens());
+        $this->assertTrue(
+            $logger->hasWarningContaining('no API client is available to revoke'),
+            'the un-revocable posture is logged'
+        );
+    }
+
+    /**
+     * The unlink revoke rides its OWN short-budget transport (acceptance:
+     * "short timeout"): initApi must wire an HttpClient capped at
+     * REVOKE_TIMEOUT_SEC as the TraktApi revoke leg, distinct from the
+     * general 15 s transport.
+     */
+    public function testInitApiWiresShortBudgetRevokeTransport(): void
+    {
+        $plugin = new TraktPlugin(new TraktSettings(), new NullLogger());
+
+        $init = new ReflectionMethod(TraktPlugin::class, 'initApi');
+        $init->setAccessible(true);
+        $init->invoke($plugin, ['client_id' => 'cid', 'client_secret' => 'csecret']);
+
+        $apiProp = new ReflectionClass(TraktPlugin::class);
+        $api = $apiProp->getProperty('api')->getValue($plugin);
+        $this->assertInstanceOf(TraktApi::class, $api);
+
+        $revokeHttp = (new ReflectionClass(TraktApi::class))->getProperty('revokeHttp')->getValue($api);
+        $this->assertInstanceOf(HttpClient::class, $revokeHttp, 'the revoke leg is a real transport');
+
+        $generalHttp = (new ReflectionClass(TraktApi::class))->getProperty('http')->getValue($api);
+        $this->assertNotSame($revokeHttp, $generalHttp, 'the revoke leg is its own client');
+
+        $timeout = (new ReflectionClass(HttpClient::class))->getProperty('timeout')->getValue($revokeHttp);
+        $expected = (new ReflectionClass(TraktPlugin::class))->getConstant('REVOKE_TIMEOUT_SEC');
+        $this->assertSame($expected, $timeout, 'the revoke transport is capped at the short budget');
+        $this->assertLessThan(15, $expected, 'the revoke budget is shorter than the default leg timeout');
     }
 
     // --- onDisable -----------------------------------------------------------
@@ -3101,6 +3265,12 @@ final class FakeTraktApi extends TraktApi
     public bool $throwAuthOnFirstScrobble = false;
     public bool $throwOnFirstRefresh = false;
     public string $lastScrobbleToken = '';
+    /** Number of revoke attempts (S-trakt-053). */
+    public int $revokeCalls = 0;
+    /** Token last handed to revokeToken() (S-trakt-053). */
+    public ?string $lastRevokeToken = null;
+    /** Make revokeToken() throw — the failure arm of the unlink leg. */
+    public bool $throwOnRevoke = false;
     /** Progress value (percent) passed to the most recent scrobble call. */
     public float $lastProgress = -1.0;
 
@@ -3125,6 +3295,16 @@ final class FakeTraktApi extends TraktApi
         }
 
         return $this->refreshResult;
+    }
+
+    public function revokeToken(string $token): void
+    {
+        $this->revokeCalls++;
+        $this->lastRevokeToken = $token;
+
+        if ($this->throwOnRevoke) {
+            throw new TraktApiException('revoke boom', 500);
+        }
     }
 
     public function scrobbleStart(\Phlix\Media\Library\MediaItem $item, float $progress, string $accessToken): array
@@ -3585,6 +3765,17 @@ final class CapturingLogger extends NullLogger
     public function hasErrorContaining(string $needle): bool
     {
         foreach ($this->errors as $message) {
+            if (str_contains($message, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function hasWarningContaining(string $needle): bool
+    {
+        foreach ($this->warnings as $message) {
             if (str_contains($message, $needle)) {
                 return true;
             }
