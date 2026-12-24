@@ -730,8 +730,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * without re-delivering them to the resident plugin (finding trakt-021;
      * README "Rate Limits and Scheduling"), so a Disconnect that clears the
      * stored token pair never re-enters configure() in the live process.
-     * This method supplies the second, production-reachable edge: the
-     * plugin's own read seam, which the custody paths already consult.
+     * This method supplies the second edge: the plugin's own read seam,
+     * which the custody paths already consult. It is production-reachable
+     * only where a host has bound that seam: the shipped host binds neither
+     * settings seam, so there the no-reader refusal below fails open and no
+     * automated revoke runs after a Disconnect at all (README
+     * "Unlinking, and what happens to the credential upstream").
      *
      * The edge is "this instance HOLDS a credential, and the CURRENT
      * observable stored document carries none while the baseline this
@@ -769,6 +773,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return false;
         }
 
+        // INFO-B (review d23oh r2): where the reader IS bound this costs one
+        // storage read per credential use (playback event, sync tick), not
+        // per rotation; an unbound install short-circuits to null below with
+        // no I/O. Whoever funds the binding owns that trade.
         $stored = $this->readStoredDocument();
         if ($stored === null || $stored === []) {
             // Fail open: no reader, or "no observable row" — neither is a

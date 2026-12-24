@@ -305,14 +305,25 @@ Pressing **Disconnect** on the admin Services page clears the stored
 host that write reaches **storage only** — the host stores settings without
 re-delivering them to the running plugin (finding trakt-021; see "Rate Limits
 and Scheduling"), so the resident process keeps its in-memory credential
-until it notices otherwise. It does notice: the plugin's own custody read
-seam (S-trakt-053 cure, review d23oh r1) compares what this instance holds
-with what storage carries now, on every credential use — a playback event, a
+until it notices otherwise. It can notice — but only through a seam the
+shipped host does not provide: the plugin's own custody read seam
+(S-trakt-053 cure, review d23oh r1) compares what this instance holds with
+what storage carries now, on every credential use — a playback event, a
 sync tick, a token freshness check. When storage no longer carries the pair
 while this instance still does, that is the unlink signal: local custody
 drops immediately (the scrobble/sync legs stop on the spot) and one
 best-effort revoke rides the next event-loop tick. A host that *does*
 re-deliver settings fires the same revoke inline on the delivery edge.
+
+**The precondition, stated plainly:** the read-seam detection runs only on a
+host that binds `TraktSettingsReader`. The shipped Phlix server binds
+**neither** of this plugin's settings seams — the "Known limitation" above
+names the same missing binding behind the ~90-day re-link clock — and with
+no reader bound the plugin fails open before any comparison. So on a stock
+install neither unlink edge fires: not the delivery edge (trakt-021) and not
+the read seam (no reader). **No automated revoke runs after Disconnect on
+the shipped host**; the automated legs are what a host that binds both seams
+gets.
 
 Clearing local custody is not the whole story, and the plugin says so
 (finding trakt-064): **Trakt keeps a refresh token live until natural expiry
@@ -323,20 +334,22 @@ edge the plugin therefore makes one **best-effort** call to
 when its refresh token is revoked, so the access token goes with it (a link
 that ever held only an access token revokes that instead).
 
-The reachability boundary, stated plainly: the automated revoke runs only
-while a process that still holds the credential is alive to detect the
-clear. If the worker restarts before the plugin's next credential use, the
-fresh process hydrates the already-cleared row, never held the pair, and no
-revoke is attempted — the grant stays live upstream until Trakt expiry.
-Until the host re-delivers settings to resident plugins, **plan on the manual
-revoke below as the primary check after any Disconnect**, not as a fallback.
+The reachability boundary, stated plainly: even where the detection runs, the
+automated revoke fires only while a process that still holds the credential
+is alive to detect the clear. If the worker restarts before the plugin's next
+credential use, the fresh process hydrates the already-cleared row, never
+held the pair, and no revoke is attempted — the grant stays live upstream
+until Trakt expiry. And on the shipped host the detection never runs at all,
+because no reader is bound. Until the host binds both settings seams and
+re-delivers settings to resident plugins, **plan on the manual revoke below
+as the primary check after any Disconnect**, not as a fallback.
 
 The posture is deliberately asymmetric, and it is a privacy posture, not just
 an error-handling one:
 
 | Concern | What the plugin does |
 |---|---|
-| When does the revoke actually run? | On the plugin's next credential use after the clear (playback event or sync tick), via the read-seam detection. A restart that beats that moment skips the automated leg entirely — see the boundary above. |
+| When does the revoke actually run? | Only on a host that binds `TraktSettingsReader`: on the plugin's next credential use after the clear (playback event or sync tick), via the read-seam detection. A restart that beats that moment skips the automated leg entirely, and on the shipped host — which binds neither settings seam — no automated leg runs at all; there the manual revoke below is the only remedy. See the boundary above. |
 | Does the revoke ever block or reverse the local unlink? | **No.** The detection drops local custody first and the leg rides the house one-shot timer, so no caller waits on it; the delivery edge likewise runs the revoke after hydration already completed. |
 | How long can a leg wait on Trakt? | **At most 5 s.** The revoke rides its own short-budget transport (`REVOKE_TIMEOUT_SEC`), not the 15 s every ordinary API leg may use. |
 | How many attempts? | **One.** No retry, no queue — a leg that can't land now isn't worth stalling anything for. |

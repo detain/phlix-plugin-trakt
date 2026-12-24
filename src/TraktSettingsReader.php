@@ -42,8 +42,11 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * A genuine clear IS observable: the host's disconnect write replaces the
  * token fields with nulls, so the document stays non-empty while carrying
  * no credential — {@see TraktPlugin::revokeIfStorageCleared()} detects that
- * shape on the custody paths (the shipped host does not re-deliver settings
- * to the resident plugin, finding trakt-021).
+ * shape on the custody paths, but only on a host that binds this seam: the
+ * shipped host binds neither settings seam, so there the detection fails
+ * open at the no-reader refusal and no automated revoke runs after a
+ * Disconnect at all (it also does not re-deliver settings to the resident
+ * plugin, finding trakt-021).
  *
  * A read that cannot be answered should throw: the plugin fails OPEN to its
  * last-observed document (a read flake must never become a custody outage)
