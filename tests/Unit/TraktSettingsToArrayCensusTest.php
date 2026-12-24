@@ -25,9 +25,11 @@ use PHPUnit\Framework\TestCase;
 final class TraktSettingsToArrayCensusTest extends TestCase
 {
     /**
-     * Basenames inside src/ permitted to CALL TraktSettings::toArray().
+     * Paths relative to src/ permitted to CALL TraktSettings::toArray().
      * TraktSettings itself is the whole allow-list: its two internal
-     * projections are the sanctioned raw-shape consumers.
+     * projections are the sanctioned raw-shape consumers. Matching is on
+     * the full relative path, not the basename, so a future nested file
+     * that merely shares the basename cannot slip into the allow-list.
      */
     private const ALLOW_LIST = ['TraktSettings.php'];
 
@@ -53,12 +55,17 @@ final class TraktSettingsToArrayCensusTest extends TestCase
             if (!$file instanceof \SplFileInfo || $file->getExtension() !== 'php') {
                 continue;
             }
+            // Full path relative to the scan root ("TraktSettings.php",
+            // "Sub/Foo.php") — the allow-list is keyed on this relative
+            // path, not the basename, so a nested file that merely shares
+            // the basename cannot slip into the allow-list.
+            $relPath = ltrim(substr($file->getPathname(), strlen($src)), '/');
             $code = (string) file_get_contents($file->getPathname());
             foreach ($this->toArrayCallSites($code) as $line) {
-                if (in_array($file->getFilename(), self::ALLOW_LIST, true)) {
+                if (in_array($relPath, self::ALLOW_LIST, true)) {
                     $allowedCalls++;
                 } else {
-                    $offenders[] = $file->getFilename() . ':' . $line;
+                    $offenders[] = $relPath . ':' . $line;
                 }
             }
         }
