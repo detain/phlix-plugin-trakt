@@ -13,6 +13,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use PHPUnit\Framework\TestCase;
 use Workerman\Http\Client;
+use Workerman\Http\Response;
 
 /**
  * Coverage for HttpClient::requestAsync() — the cooperative-wait async branch.
@@ -554,6 +555,188 @@ final class HttpClientAsyncTest extends TestCase
         $this->expectExceptionMessage('HTTP request timed out after 1s');
 
         $client->get('https://api.trakt.tv/slow');
+    }
+
+    /**
+     * trakt-052 (S-trakt-048): a timed-out wait poisons its own continuation.
+     * The vendor has no per-request cancel, so the pooled request is still
+     * live when the deadline expires — what the waiter CAN do is refuse to
+     * let a late callback fire into the dead call. Drive the exact defect
+     * shape: timeout, then deliver a success and an error through the
+     * callbacks the stub recorded. Both must be counted ghost arrivals and
+     * neither may mutate the (already-returned) call's state; the observable
+     * is the latch counter, reached by reflection per the repo's test law.
+     */
+    public function testPostTimeoutCallbacksCannotFireIntoDeadContinuation(): void
+    {
+        Client::$neverRespond = true;
+
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://api.trakt.tv/slow');
+            $this->fail('Expected the async wait to time out');
+        } catch (TraktApiException $e) {
+            $this->assertStringContainsString('timed out after 1s', $e->getMessage());
+        }
+
+        $options = Client::$lastRequest['options'] ?? null;
+        $this->assertIsArray($options, 'the stub must have recorded the abandoned request');
+
+        // The ghost arrivals: late success, then late error. Neither may
+        // resurrect the call — the latch must swallow both and count them.
+        ($options['success'])(new Response(200, [], '{"ghost":true}'));
+        ($options['error'])(new \RuntimeException('late ghost'));
+
+        $counter = (new \ReflectionProperty(HttpClient::class, 'abandonedAsyncCallbacks'));
+        $counter->setAccessible(true);
+        $this->assertSame(
+            2,
+            $counter->getValue($client),
+            'every post-timeout callback must be counted as a refused ghost arrival'
+        );
+    }
+
+    /**
+     * trakt-052 (S-trakt-048), second poison: the timed-out call's pooled
+     * client is dropped, so the connection the abandoned request rides can
+     * never be recycled into a LATER call's slot. Proof shape: one host, one
+     * client built, timeout, then a successful request to the SAME host must
+     * construct a fresh client (constructs 1 -> 2) instead of reusing the
+     * poisoned one.
+     */
+    public function testTimedOutWaiterEvictsThePooledClientForItsPeer(): void
+    {
+        Client::$neverRespond = true;
+
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://api.trakt.tv/slow');
+            $this->fail('Expected the async wait to time out');
+        } catch (TraktApiException $e) {
+            $this->assertStringContainsString('timed out after 1s', $e->getMessage());
+        }
+
+        $this->assertSame(1, Client::$constructs, 'one client built for the timed-out request');
+
+        // Same peer, now with a live stub answer: the eviction means this
+        // request must NOT reuse the abandoned client.
+        Client::$neverRespond = false;
+        Client::$responses['https://api.trakt.tv/users/me'] = [
+            'status' => 200,
+            'headers' => [],
+            'body' => '{"ok":true}',
+        ];
+
+        $this->assertSame(['ok' => true], $client->get('https://api.trakt.tv/users/me'));
+        $this->assertSame(
+            2,
+            Client::$constructs,
+            'a timed-out request must poison its peer slot — the next call builds a fresh client'
+        );
+    }
+
+    /**
+     * trakt-053 (S-trakt-048): the async client-level config carries an
+     * explicit connect-phase bound alongside the transfer timeout, mirroring
+     * the cURL leg's CURLOPT_CONNECTTIMEOUT law — the same min() shape, so a
+     * short total timeout still shortens connect and a long one is capped at
+     * CONNECT_TIMEOUT_SECONDS.
+     */
+    public function testAsyncClientCarriesConnectTimeoutAlongsideTransfer(): void
+    {
+        Client::$responses['https://api.trakt.tv/users/me'] = [
+            'status' => 200,
+            'headers' => [],
+            'body' => '{}',
+        ];
+
+        (new HttpClient(timeout: 1))->get('https://api.trakt.tv/users/me');
+
+        $this->assertArrayHasKey(
+            HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION,
+            Client::$lastConfig,
+            'the async leg must bound the connect phase explicitly (trakt-053)'
+        );
+        $this->assertSame(1, Client::$lastConfig[HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION]);
+        $this->assertLessThanOrEqual(
+            Client::$lastConfig['timeout'],
+            Client::$lastConfig[HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION],
+            'connect must never exceed the total request budget (same law as curlBaseOptions)'
+        );
+
+        // The default 15 s client gets the capped 10 s connect bound.
+        Client::reset();
+        Client::$responses['https://api.trakt.tv/users/me'] = [
+            'status' => 200,
+            'headers' => [],
+            'body' => '{}',
+        ];
+        (new HttpClient())->get('https://api.trakt.tv/users/me');
+        $this->assertSame(
+            HttpClient::CONNECT_TIMEOUT_SECONDS,
+            Client::$lastConfig[HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION]
+        );
+    }
+
+    /**
+     * trakt-053 (S-trakt-048): vendor-constant bump guard, same shape as
+     * testRedirectKillOptionNameIsPinnedToVendorSource and for the same
+     * reason — the trakt-013 lesson is that a key the vendor never reads is
+     * decoration, not enforcement. Extract 'connect_timeout' from the
+     * vendored ConnectionPool.php and pin BOTH its declaration in the
+     * options default and its consumption in closeTimeoutConnection()
+     * against our constant.
+     */
+    public function testConnectTimeoutOptionNameIsPinnedToVendorSource(): void
+    {
+        $poolPhp = $this->upstreamHttpVendorConnectionPoolFile();
+
+        $vendorSource = (string) file_get_contents($poolPhp);
+
+        // Shape 1: the pool's own option defaults declare the connect bound.
+        $this->assertMatchesRegularExpression(
+            '/\'connect_timeout\'\s*=>/',
+            $vendorSource,
+            'workerman/http-client ConnectionPool no longer declares a connect_timeout default —'
+            . ' the option name our connect bound rides on has drifted; re-read the vendor'
+        );
+
+        // Shape 2: closeTimeoutConnection() actually CONSUMES it.
+        $this->assertMatchesRegularExpression(
+            '/function\s+closeTimeoutConnection\b.*?\$this->options\[\'connect_timeout\'\]/s',
+            $vendorSource,
+            "the vendor declares 'connect_timeout' but closeTimeoutConnection() no longer reads"
+            . ' it — the key is decoration, not enforcement (trakt-013)'
+        );
+
+        // Our constant IS the vendor key.
+        $this->assertSame('connect_timeout', HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION);
+    }
+
+    private function upstreamHttpVendorConnectionPoolFile(): string
+    {
+        $candidates = [];
+
+        $env = getenv('PHLIX_UPSTREAM_VENDOR');
+        if (is_string($env) && $env !== '') {
+            $candidates[] = $env;
+        }
+        // Sibling checkout of the host, as it sits in the estate workspace.
+        $candidates[] = \dirname(__DIR__, 3) . '/phlix-server/vendor';
+
+        foreach ($candidates as $dir) {
+            $file = realpath($dir . '/workerman/http-client/src/ConnectionPool.php');
+            if ($file !== false && is_file($file)) {
+                return $file;
+            }
+        }
+
+        $this->markTestSkipped(
+            'no upstream workerman/http-client vendor tree reachable (set PHLIX_UPSTREAM_VENDOR or check'
+            . ' out phlix-server beside this plugin); the CI coroutine leg of S-trakt-028 provides one.'
+        );
     }
 
     public function testRequestAsyncPrivateMethodExists(): void

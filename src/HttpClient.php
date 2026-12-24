@@ -74,6 +74,35 @@ class HttpClient implements HttpClientInterface
     public const ASYNC_ALLOW_REDIRECTS_OPTION = 'allow_redirects';
 
     /**
+     * trakt-053 (S-trakt-048): the client-level option workerman/http-client
+     * reads to bound the CONNECT phase on the async leg.
+     *
+     * The name is the vendor's own, not an invention: ConnectionPool declares
+     * 'connect_timeout' in its options default (30 s) and
+     * closeTimeoutConnection() consumes it — a socket still CONNECTING past
+     * it is closed with a connect-timeout error. It is a constant, and the
+     * name plus its consumption are pinned against the vendored source by
+     * HttpClientAsyncTest::testConnectTimeoutOptionNameIsPinnedToVendorSource,
+     * the same guard shape that keeps the trakt-013 lesson from repeating: a
+     * key the vendor never reads is decoration, not enforcement.
+     */
+    public const ASYNC_CONNECT_TIMEOUT_OPTION = 'connect_timeout';
+
+    /**
+     * Ghost callbacks refused after an abandoned async wait (trakt-052).
+     *
+     * A wait that times out leaves its continuation dead but the pooled
+     * request alive: the vendor has no per-request cancel, so a late
+     * success/error arrival still holds a reference to the abandoned call's
+     * state. The latch in requestAsync() turns those arrivals into counted
+     * no-ops — the counter is what makes the law observable from the suite
+     * (HttpClientAsyncTest reflects into it) instead of merely asserted.
+     *
+     * @var int
+     */
+    private int $abandonedAsyncCallbacks = 0;
+
+    /**
      * Pooled async HTTP clients, keyed by TLS peer host.
      *
      * PG-125: the client used to be constructed per request (paying the pool
@@ -306,6 +335,22 @@ class HttpClient implements HttpClientInterface
         if (!isset($this->asyncClients[$host])) {
             $this->asyncClients[$host] = new \Workerman\Http\Client([
                 'timeout' => $this->timeout,
+                // trakt-053 (S-trakt-048): the connect phase gets its own
+                // bound on this leg too. ConnectionPool reads
+                // 'connect_timeout' (vendor default 30 s) in
+                // closeTimeoutConnection(): a socket still CONNECTING past
+                // it is closed with a connect-timeout error. Without this,
+                // one transfer deadline covered connect+read, so a
+                // black-holed TCP endpoint burned the whole window
+                // pre-first-byte — the same law curlBaseOptions() pins for
+                // the blocking leg via CURLOPT_CONNECTTIMEOUT, and the same
+                // min() shape so a short total timeout still shortens
+                // connect. The key name and its consumption are pinned
+                // against the vendored source by
+                // testConnectTimeoutOptionNameIsPinnedToVendorSource
+                // (trakt-013 lesson: a key the vendor never reads is
+                // decoration, not enforcement).
+                self::ASYNC_CONNECT_TIMEOUT_OPTION => min(self::CONNECT_TIMEOUT_SECONDS, $this->timeout),
                 // trakt-013 (S-trakt-013): the retired client-level
                 // 'max_redirect' key is removed — workerman/http-client never
                 // read it, so it only LOOKED like a redirect kill. The real
@@ -340,6 +385,11 @@ class HttpClient implements HttpClientInterface
      * and phlix-trakt-031 (S-trakt-05) kills the wall-clock successor —
      * an NTP step or DST correction during the wait could stretch or
      * truncate the effective deadline, which hrtime cannot.
+     *
+     * A timed-out wait does not simply return (trakt-052, S-trakt-048): the
+     * continuation is poisoned so a late vendor callback can never fire into
+     * it, and the peer's pooled client is dropped so the abandoned request's
+     * connection can never be recycled into a later call's slot.
      *
      * @param string $method HTTP method
      * @param string $url Full URL
@@ -400,7 +450,15 @@ class HttpClient implements HttpClientInterface
 
         $client = $this->asyncClient($host);
 
-        $state = ['done' => false, 'response' => null, 'error' => null];
+        // trakt-052: 'abandoned' is the poison latch. The vendor has no
+        // per-request cancel, so a wait that times out cannot recall the
+        // pooled request — but it can make the dead continuation deaf: once
+        // the latch is set the callbacks below refuse to deliver into it and
+        // only count the ghost arrival. The declared shape is the law: the
+        // latch flips OUTSIDE these closures (on the timeout leg below),
+        // which the literal alone would let PHPStan narrow to never-true.
+        /** @var array{done: bool, response: mixed, error: mixed, abandoned: bool} $state */
+        $state = ['done' => false, 'response' => null, 'error' => null, 'abandoned' => false];
 
         $options = [
             'method' => $method,
@@ -411,10 +469,20 @@ class HttpClient implements HttpClientInterface
             // a follow-up request, so the bearer never rides a redirect.
             self::ASYNC_ALLOW_REDIRECTS_OPTION => ['max' => 0],
             'success' => function (mixed $response) use (&$state): void {
+                if ($state['abandoned'] === true) {
+                    $this->abandonedAsyncCallbacks++;
+
+                    return;
+                }
                 $state['response'] = $response;
                 $state['done'] = true;
             },
             'error' => function (mixed $error) use (&$state): void {
+                if ($state['abandoned'] === true) {
+                    $this->abandonedAsyncCallbacks++;
+
+                    return;
+                }
                 $state['error'] = $error;
                 $state['done'] = true;
             },
@@ -456,6 +524,22 @@ class HttpClient implements HttpClientInterface
 
         $response = $state['response'];
         if ($response === null) {
+            // trakt-052 (S-trakt-048): the deadline expired with the request
+            // still in flight. Two poisons, because the vendor offers no
+            // cancel: (1) latch the continuation dead, so a late
+            // success/error arrival can only ever bump the ghost counter —
+            // it cannot complete or deliver into a call whose caller has
+            // already gone; (2) drop this peer's pooled client, so the
+            // connection the abandoned request rides can never be recycled
+            // into a LATER call's slot either — the next request to this
+            // peer builds a fresh client and a fresh pool. The abandoned
+            // one stays referenced only by the vendor's own pending closure
+            // and dies with it. Setting the latch here is race-free in the
+            // cooperative model: no other coroutine runs between the wait
+            // loop's deadline exit and this assignment.
+            $state['abandoned'] = true;
+            unset($this->asyncClients[$host]);
+
             throw new TraktApiException('HTTP request timed out after ' . $this->timeout . 's');
         }
 
