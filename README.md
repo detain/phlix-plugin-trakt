@@ -266,14 +266,14 @@ server's database by itself:
   provide `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the
   config file entry) — either one lets the plugin encrypt new links at
   rest.
-     A pre-existing link on a cipher-less host depends on the form at rest: a
-     link already stored as plaintext keeps storing that way (the plugin warns
-     **`no token cipher available; storing OAuth tokens unencrypted`**), but a
-     link stored as cipher envelopes is **refused** rather than downgraded —
-     **`refusing to re-persist a token stored encrypted while no token cipher is
-     available`** — because rewriting ciphertext as plaintext while still
-     reporting it encrypted would strand the link. Restore the key (or re-bind
-     the cipher) and re-authorize; see **Troubleshooting**.
+  A pre-existing link on a cipher-less host depends on the form at rest: a
+  link already stored as plaintext keeps storing that way (the plugin warns
+  **`no token cipher available; storing OAuth tokens unencrypted`**), but a
+  link stored as cipher envelopes is **refused** rather than downgraded —
+  **`refusing to re-persist a token stored encrypted while no token cipher is
+  available`** — because rewriting ciphertext as plaintext while still
+  reporting it encrypted would strand the link. Restore the key (or re-bind
+  the cipher) and re-authorize; see **Troubleshooting**.
 
 ### Cross-process token-refresh lock
 
@@ -507,17 +507,17 @@ name themselves and need no action beyond what the line already says:
   pre-existing link on a cipher-less host degrades instead, warning
   **`no token cipher available; storing OAuth tokens unencrypted`**.
 - **`refusing to re-persist a token stored encrypted while no token cipher is
-   available (restore token_encryption_key or re-bind
-   Phlix\Plugins\Scrobbler\Trakt\TokenCipher to keep the stored ciphertext,
-   then re-link)`** — the sibling arm of the refusal above, for a host that
-   already HAS a link whose stored tokens are cipher envelopes and has now
-   LOST its cipher (the key was removed, or the `TokenCipher` binding went
-   away). Writing now would silently downgrade that ciphertext to plaintext
-   while still reporting it encrypted, so the plugin refuses and fails closed
-   in memory too: the tokens are dropped from this process rather than
-   half-rewritten on disk. Restore `token_encryption_key` (or re-bind the
-   cipher) and re-authorize — a half-rewritten row would strand the link
-   mid-flight.
+  available (restore token_encryption_key or re-bind
+  Phlix\Plugins\Scrobbler\Trakt\TokenCipher to keep the stored ciphertext,
+  then re-link)`** — the sibling arm of the refusal above, for a host that
+  already HAS a link whose stored tokens are cipher envelopes and has now
+  LOST its cipher (the key was removed, or the `TokenCipher` binding went
+  away). Writing now would silently downgrade that ciphertext to plaintext
+  while still reporting it encrypted, so the plugin refuses and fails closed
+  in memory too: the tokens are dropped from this process rather than
+  half-rewritten on disk. Restore `token_encryption_key` (or re-bind the
+  cipher) and re-authorize — a half-rewritten row would strand the link
+  mid-flight.
 - **`operator config is missing client_id, client_secret; Trakt OAuth API
   client was not initialized`** — the plugin process has no API credentials,
   so every Trakt leg stays inert. Because the Services page reads the
@@ -541,9 +541,10 @@ name themselves and need no action beyond what the line already says:
 - **`queued history completion dropped after repeated push failures`** — an
   ERROR: a journaled Phlix→Trakt completion has now failed
   `TraktPushJournal::MAX_ATTEMPTS` (10) replays and leaves the journal for
-  good. The line carries the `media_item_id` and the attempt count, so the
-  lost completion can be re-pushed by hand (watch the item to ≥ 90% again,
-  or run an on-demand sync) if it matters.
+  good. The line carries the `media_item_id` and the attempt count. If the
+  completion matters it can still be re-pushed by hand — watch the item to
+  ≥ 90% again to emit a fresh stop event; an on-demand sync cannot recover
+  it, because the entry has already left the journal that sync drains.
 - **`could not persist scheduled-sync bookkeeping`** — a WARNING: a
   scheduled Trakt→Phlix pull completed but the shared `trakt.sync_last_run_at`
   stamp could not be written. Nothing is lost — the pull already happened; the
