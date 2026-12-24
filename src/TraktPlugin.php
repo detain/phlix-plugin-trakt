@@ -1856,16 +1856,30 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Resolve the shared token-exchange lock file for an install (S-trakt-04b).
+     * Resolve the shared token-exchange lock file for an install (S-trakt-04b,
+     * rehomed by S-trakt-005 / finding trakt-005).
      *
      * Precedence: explicit override (constructor seam) → operator env
      * TRAKT_TOKEN_REFRESH_LOCK (read through the same three-channel helper
      * as every other operator value, empty string meaning unset) → a default
-     * under the system temp dir keyed by the OAuth client_id. The identity
-     * makes the lock per-account: two processes hydrating the same stored
-     * row compute the same path (and serialize), while distinct accounts on
-     * one box never queue behind each other. The raw id is hashed so no
-     * credential material names a filesystem path.
+     * under the plugin's own data dir keyed by the OAuth client_id.
+     *
+     * The default deliberately does NOT live in the system temp dir: the
+     * shipped server unit runs with PrivateTmp=true, so every worker sees a
+     * private /tmp and a temp-dir lock never crosses processes there — the
+     * silent no-op trakt-005 measured. `<plugin-home>/data` sits outside that
+     * namespace (and inside the unit's `ReadWritePaths` grant for a standard
+     * host install); {@see self::ensureTokenLockDir()} creates it 0700, so
+     * the directory permission — not the digest name alone — is the squat
+     * defense, and the gate FAILS CLOSED when the dir is unusable (e.g. a
+     * vendored install under ProtectSystem=strict): operators point
+     * TRAKT_TOKEN_REFRESH_LOCK at a writable path shared by every worker —
+     * documented in README.md.
+     *
+     * The identity makes the lock per-account: two processes hydrating the
+     * same stored row compute the same path (and serialize), while distinct
+     * accounts on one box never queue behind each other. The raw id is hashed
+     * (32 hex) so no credential material names a filesystem path.
      *
      * @param string|null $clientId Configured OAuth client_id (identity tier)
      * @param string|null $override Explicit path (seam tier)
@@ -1881,7 +1895,53 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $identity = $clientId !== null && $clientId !== '' ? $clientId : 'trakt';
 
-        return sys_get_temp_dir() . '/phlix-trakt-refresh-' . substr(hash('sha256', $identity), 0, 16) . '.lock';
+        return self::tokenLockDataDir() . '/phlix-trakt-refresh-'
+            . substr(hash('sha256', $identity), 0, 32) . '.lock';
+    }
+
+    /**
+     * The plugin's data directory: a `data/` sibling of `src/` in the plugin
+     * home. Pure path computation — creation and its privacy guards live in
+     * {@see self::ensureTokenLockDir()}.
+     */
+    private static function tokenLockDataDir(): string
+    {
+        return dirname(__DIR__) . '/data';
+    }
+
+    /**
+     * Create (if needed) and validate the private data directory backing the
+     * default lock tier.
+     *
+     * Returns false when the directory is unusable — missing and
+     * uncreatable, a symlink, or a leaf this process does not own — so the
+     * caller fails closed instead of handing credential serialization to a
+     * squat-able path. The 0700 mode is the primary defense trakt-005 asked
+     * for: inside a directory only our UID can enter, no other local user
+     * can pre-create, replace or open the lock, whatever the digest name is.
+     *
+     * @return bool True when the directory exists (or was created) private
+     *              and writable by this process.
+     */
+    private static function ensureTokenLockDir(): bool
+    {
+        $dir = self::tokenLockDataDir();
+
+        if (is_link($dir)) {
+            return false;
+        }
+
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return false;
+        }
+
+        // Enforce (not merely request) the private mode: chmod fails when we
+        // do not own the leaf, which is exactly the squatted-directory case.
+        if (!@chmod($dir, 0700)) {
+            return false;
+        }
+
+        return is_writable($dir);
     }
 
     /**
@@ -1903,12 +1963,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * LOCK_EX|LOCK_NB: the refuse arm must never block a Workerman event
      * loop, so contention reports failure and the next playback event
      * retries — the same posture the in-process synchronous re-entry arm
-     * has always had. When the lock file itself cannot be opened the gate
-     * DEGRADES to the process-local single-flight (a missing /tmp is not a
-     * reason to stop all credential custody).
+     * has always had. S-trakt-005 (finding trakt-005): when the lock file
+     * itself cannot be opened the gate now FAILS CLOSED — it used to degrade
+     * to the process-local single-flight, which silently dissolved the
+     * cross-process serialization the lock exists to provide (a missing or
+     * squatted path was indistinguishable from "no sibling"). Trakt
+     * one-time-rotates the refresh token, so an unserialized POST can burn
+     * the account: no lock, no exchange.
      *
      * @return bool True when the caller may proceed with the exchange (lock
-     *              held or degraded); false when a sibling process owns it.
+     *              held); false when a sibling process owns it or the lock
+     *              is unusable (fail closed).
      */
     private function acquireProcessRefreshLock(): bool
     {
@@ -1917,14 +1982,27 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $path = $this->tokenLockPath();
-        $handle = @fopen($path, 'c');
-        if ($handle === false) {
-            $this->logger->warning(
-                'Trakt plugin: token refresh lock file unavailable; falling back to the process-local gate',
+
+        // The default tier owns its data dir: create it private (0700) or
+        // refuse. An env/seam path is the operator's to provision — a
+        // missing parent there fails the fopen below and the gate refuses.
+        if (dirname($path) === self::tokenLockDataDir() && !self::ensureTokenLockDir()) {
+            $this->logger->error(
+                'Trakt plugin: token refresh lock directory is unusable; refusing the exchange (fail closed)',
                 ['path' => $path]
             );
 
-            return true;
+            return false;
+        }
+
+        $handle = @fopen($path, 'c');
+        if ($handle === false) {
+            $this->logger->error(
+                'Trakt plugin: token refresh lock file cannot be opened; refusing the exchange (fail closed)',
+                ['path' => $path]
+            );
+
+            return false;
         }
 
         if (!flock($handle, LOCK_EX | LOCK_NB)) {
@@ -1945,9 +2023,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Release the cross-process exchange lock (owner-section `finally`).
      *
-     * No-op when nothing is held (degraded arm or a refusal, which closed its
-     * own probe handle). Closing the descriptor also drops the advisory lock
-     * at process exit, so a crashed owner cannot wedge the box.
+     * No-op when nothing is held (a refusal, which closed its own probe
+     * handle, or a fail-closed arm that never opened one). Closing the
+     * descriptor also drops the advisory lock at process exit, so a crashed
+     * owner cannot wedge the box.
      *
      * @return void
      */

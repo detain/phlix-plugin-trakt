@@ -320,14 +320,23 @@ final class CrossProcessRefreshRaceTest extends TestCase
     /**
      * With neither seam nor env, the default lock file is derived from the
      * configured OAuth client_id (identity-scoped so distinct accounts on
-     * one box never queue behind each other, while same-row processes do).
-     * The expected path is computed independently here — a pin, not a
-     * re-call of the implementation.
+     * one box never queue behind each other, while same-row processes do)
+     * and lives under the plugin's own data dir — NOT the system temp dir,
+     * which the shipped unit's PrivateTmp=true turns into a per-process
+     * namespace where the flock never crosses (S-trakt-005, finding
+     * trakt-005). The expected path is computed independently here — a pin,
+     * not a re-call of the implementation.
      */
     public function testDefaultLockFileIsDerivedFromTheAccountId(): void
     {
-        $expected = sys_get_temp_dir() . '/phlix-trakt-refresh-'
-            . substr(hash('sha256', 'cid-default'), 0, 16) . '.lock';
+        $dataDir = dirname(__DIR__, 2) . '/data';
+        $expected = $dataDir . '/phlix-trakt-refresh-'
+            . substr(hash('sha256', 'cid-default'), 0, 32) . '.lock';
+
+        // The test plays the sibling process, so it must be able to create
+        // the file before the plugin ever runs; the plugin's own lazy mkdir
+        // (with its 0700 enforcement) is pinned separately below.
+        $this->assertTrue(is_dir($dataDir) || @mkdir($dataDir, 0700, true) || is_dir($dataDir));
 
         $holder = self::holdLock($expected);
 
@@ -346,9 +355,60 @@ final class CrossProcessRefreshRaceTest extends TestCase
 
             $this->assertFalse($plugin->ensureFreshToken(), 'the client_id-derived default gate is in force');
             $this->assertSame(0, $api->refreshCalls);
+
+            // Dir perms are the squat defense trakt-005 asked for: the
+            // default home must be private to this process's UID.
+            $perms = @fileperms($dataDir);
+            $this->assertNotFalse($perms);
+            $this->assertSame(0700, $perms & 0777, 'the lock data dir is mode 0700');
         } finally {
             self::releaseLock($holder);
             @unlink($expected);
+        }
+    }
+
+    /**
+     * trakt-005 fail-closed arm: when the lock file cannot be opened the
+     * exchange is REFUSED outright — the old behaviour degraded to the
+     * process-local single-flight (fail-open), silently dissolving the
+     * cross-process serialization and leaving the one-time refresh token
+     * exposed to a double POST. Driven through the env tier pointed at a
+     * path whose parent is a regular file, so fopen cannot succeed.
+     */
+    public function testUnopenableLockPathFailsClosedRefusingTheExchange(): void
+    {
+        $notADir = sys_get_temp_dir() . '/phlix-trakt-race-notadir-' . getmypid();
+        file_put_contents($notADir, '');
+        $lockPath = $notADir . '/refresh.lock';
+        putenv('TRAKT_TOKEN_REFRESH_LOCK=' . $lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $logger = new RaceCapturingLogger();
+            $settings = new TraktSettings(
+                accessToken: 'fc-access',
+                refreshToken: 'fc-refresh',
+                expiresAt: time() - 5,
+                username: 'tess',
+            );
+
+            $plugin = new TraktPlugin($settings, $logger, $api, $repo, null);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-fc']));
+
+            $this->assertFalse(
+                $plugin->ensureFreshToken(),
+                'no lock, no exchange: the gate fails closed instead of degrading',
+            );
+            $this->assertSame(0, $api->refreshCalls, 'the one-time refresh token is never POSTed unserialized');
+            $this->assertSame([], $repo->saved, 'a fail-closed refusal persists nothing');
+            $this->assertTrue(
+                $logger->hasErrorContaining('refusing the exchange (fail closed)'),
+                'the refusal is loud at ERROR level, not a quiet warning',
+            );
+        } finally {
+            putenv('TRAKT_TOKEN_REFRESH_LOCK');
+            @unlink($notADir);
         }
     }
 

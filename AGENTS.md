@@ -33,7 +33,12 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
   3-state scrobble protocol, PKCE token exchange, `refreshAccessToken()` —
   the 401 retry orchestration lives in `TraktPlugin::refreshAfterAuthFailure`,
   the client never silently re-sends), over the `src/HttpClientInterface.php`
-  seam with `src/HttpClient.php` as production transport.
+  seam with `src/HttpClient.php` as production transport. Exchanges are
+  serialized across processes by an advisory flock resolved
+  seam → env `TRAKT_TOKEN_REFRESH_LOCK` → a 0700 per-account default under
+  the plugin's `data/` dir (never the temp dir: the shipped unit's
+  PrivateTmp=true would dissolve it); an unopenable lock FAILS CLOSED — no
+  lock, no exchange (S-trakt-005).
 - **Transports** (both strict-TLS, `max_redirect=0`, body-ceilinged):
   in-coroutine async via the host's Workerman HTTP client (gated on a real
   coroutine context, clients pooled per peer) and a blocking `ext-curl`

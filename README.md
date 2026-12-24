@@ -265,6 +265,39 @@ server's database by itself:
   With a pre-existing link and no cipher the plugin keeps storing it
   unencrypted and says so in the log.
 
+### Cross-process token-refresh lock
+
+Trakt one-time-rotates the refresh token, so two server processes that
+refresh at the same moment burn the account. The plugin therefore takes an
+advisory `flock` before every exchange, and **fails closed**: if the lock
+cannot be opened the exchange is refused outright (an ERROR is logged and the
+rotation retries on the next call) rather than continuing unserialized.
+
+Resolution order for the lock file:
+
+1. The `processLockPath` constructor seam (host/test wiring).
+2. **`TRAKT_TOKEN_REFRESH_LOCK`** — an absolute path to one file shared by
+   every worker of the install. Read through the same env helper as every
+   other operator value (`getenv()`, then `$_ENV`, then `$_SERVER`; an empty
+   value counts as unset), so it works in any install shape.
+3. A default under the plugin's own data directory
+   (`<plugin-home>/data/phlix-trakt-refresh-<sha256(client_id)[0:32]>.lock`),
+   created lazily with mode **0700** — the directory permission is the
+   defense against a local user pre-creating or squatting the path, and the
+   hashed name keeps it per-account so distinct installs never queue behind
+   each other.
+
+The default deliberately avoids the system temp dir. The shipped server
+systemd unit runs with `PrivateTmp=true`, which gives every worker a private
+`/tmp`: a lock under `/tmp` never crosses processes there, so the
+serialization would be a silent no-op. `<plugin-home>/data` sits outside that
+namespace (and inside the unit's `ReadWritePaths` grant for a standard host
+install). **A vendored install** (`<srv>/vendor/detain/phlix-plugin-trakt`)
+under `ProtectSystem=strict` may find the plugin tree read-only; there the
+data dir cannot be created, the gate fails closed, and the operator must set
+`TRAKT_TOKEN_REFRESH_LOCK` to a writable path every worker can reach (for
+example under `/var/phlix`).
+
 ## History and multi-user limitations
 
 Two disclosed limitations shape what two-way sync can promise today.
