@@ -15,8 +15,10 @@ Connects a Phlix server to your Trakt.tv account:
 - **Two-way history sync** — pulls your Trakt watch history into Phlix on the
   configurable `sync_interval_minutes` interval, and pushes Phlix completions
   back to Trakt event-driven (on playback stop at ≥ 90%), never on the
-  interval. The push fires from inside the playback-stop scrobble path, so
-  it needs **both** toggles. With `scrobble_enabled` off, nothing is pushed
+  interval. A push lost to a transient failure is queued in
+  `TraktPushJournal` (process-lifetime, drained on the next sync tick)
+  instead of dropped. The push fires from inside the playback-stop
+  scrobble path, so it needs **both** toggles. With `scrobble_enabled` off, nothing is pushed
   even while pull sync stays on. With `sync_enabled` off, nothing is pulled
   or pushed while scrobbles alone still flow. The full gate matrix is in
   [Settings](#settings).

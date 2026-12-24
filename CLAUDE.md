@@ -48,7 +48,9 @@ with the two static gates, the `network` job with bounded attempts, and
   effect at the next enable (the host stores settings without re-delivering
   them — finding trakt-021), and the plugin re-arms the timer live whenever
   settings are re-delivered; arming/ticks gated on
-  the shared `trakt.sync_last_run_at` ledger (S-trakt-02).
+  the shared `trakt.sync_last_run_at` ledger (S-trakt-02). Transiently
+  failed completion pushes queue in `src/TraktPushJournal.php`
+  (process-lifetime, drained one attempt per entry per tick).
 - **Token custody**: `src/TokenCipher.php` + `src/SodiumTokenCipher.php`
   (`v1:` envelopes; corrupt marked value => `TokenDecryptionFailedException`,
   never verbatim; unmarked = legacy plaintext pass-through — decrypt law,
@@ -58,10 +60,14 @@ with the two static gates, the `network` job with bounded attempts, and
 - **Operator config**: `src/TraktOperatorConfig.php` (`TRAKT_CLIENT_ID` /
   `TRAKT_CLIENT_SECRET` / `TRAKT_REDIRECT_URI` env or `trakt.*` admin
   settings; server `config/scrobblers/trakt.php` supplies
-  `token_encryption_key`).
+  `token_encryption_key`). `src/TraktSettingsRepository.php` is the
+  settings writer seam and `src/TraktSettingsReader.php` its read
+  companion — the current stored document in at-rest form, so custody
+  paths see a concurrently rotated credential generation rather than the
+  configure()-time snapshot (phlix-trakt-004).
 - **Log hygiene**: `src/RemoteText.php` control-strip + UTF-8-safe caps on
   remote-sourced text; `LogPrefixTaxonomyTest` pins `Trakt <component>:`.
-- **Manifest**: `plugin.json` (`type: scrobbler`, 8 settings entries). The
+- **Manifest**: `plugin.json` (`type: scrobbler`, 9 settings entries). The
   host settings schema is CLOSED — admitted keys are exactly
   `type/required/secret/default/label/description/link/link_text/tier`;
   bounds belong in the `description` string, never extra keys.

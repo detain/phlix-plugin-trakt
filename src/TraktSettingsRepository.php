@@ -53,9 +53,12 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * Implementations receive the FULL settings document, not just the model's
  * keys: the plugin builds every write as a merge over the last document it
  * was configured with (see {@see TraktPlugin::persistSettings()}), so the
- * map always carries the seven {@see TraktSettings::toArray()} keys plus
- * `enabled` plus any unrelated host keys (client_id and friends) observed
- * at configure time. This matters because the host stores settings as one
+ * map always carries the eight {@see TraktSettings::toArray()} keys
+ * (`access_token`, `refresh_token`, `expires_at`, `sync_enabled`,
+ * `sync_interval_minutes`, `scrobble_enabled`, `username`,
+ * `linked_user_id`) plus `enabled` plus any unrelated host keys (client_id
+ * and friends) observed at configure time. This matters because the host
+ * stores settings as one
  * wholesale-rewritten `plugins.settings_json` column: a save that carried
  * only the model keys would silently wipe `enabled` and every key the
  * plugin does not model, disarming the sync gate on the next boot

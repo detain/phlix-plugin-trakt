@@ -548,6 +548,53 @@ final class TraktManifestTest extends TestCase
         );
     }
 
+    /**
+     * S-trakt-035 (phlix-trakt-036): the agent docs shipped "eight settings"
+     * / "8 settings entries" long after the manifest grew a ninth entry —
+     * the same stale-count class this file already pins for the README
+     * baseline sentence. Both count forms are re-derived from plugin.json,
+     * so an entry add/remove reddens the prose guard instead of letting the
+     * prose drift silently again.
+     */
+    public function testAgentDocSettingsCountsMatchTheManifest(): void
+    {
+        $entries = count($this->manifest()['settings']);
+
+        $agents = (string) file_get_contents($this->repoPath('AGENTS.md'));
+        $this->assertSame(
+            1,
+            preg_match('/the (\w+) settings\s+entries/i', $agents, $count),
+            'AGENTS.md no longer states the settings-entry count in the pinned form'
+            . ' "the <word> settings entries" (phlix-trakt-036).'
+        );
+        $claimed = self::EN_WORD_NUMBERS[strtolower($count[1])] ?? null;
+        $this->assertIsInt(
+            $claimed,
+            "AGENTS.md settings count word '{$count[1]}' is outside the pinned word map;"
+            . ' extend EN_WORD_NUMBERS deliberately when prose legitimately grows past it.'
+        );
+        $this->assertSame(
+            $entries,
+            $claimed,
+            "AGENTS.md says {$count[1]} settings entries; plugin.json ships {$entries}."
+            . ' Keep the prose honest against the manifest (phlix-trakt-036).'
+        );
+
+        $claude = (string) file_get_contents($this->repoPath('CLAUDE.md'));
+        $this->assertSame(
+            1,
+            preg_match('/(\d+) settings entries/', $claude, $count),
+            'CLAUDE.md no longer states the settings-entry count in the pinned form'
+            . ' "<n> settings entries" (phlix-trakt-036).'
+        );
+        $this->assertSame(
+            $entries,
+            (int) $count[1],
+            "CLAUDE.md says {$count[1]} settings entries; plugin.json ships {$entries}."
+            . ' Keep the prose honest against the manifest (phlix-trakt-036).'
+        );
+    }
+
     // ------------------------------------------------------------------
     // Manifest-reading helpers
     // ------------------------------------------------------------------

@@ -57,7 +57,11 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
   gated on the shared `trakt.sync_last_run_at` completion ledger so the
   host's many resident processes do not multiply full pulls.
   `src/DurationSizing.php` sizes completed rows (Trakt runtime as minutes,
-  else local duration).
+  else local duration). A completion push lost to a transient failure is
+  queued in `src/TraktPushJournal.php` (process-lifetime static store,
+  `MAX_ENTRIES` 100 / `MAX_ATTEMPTS` 10, oldest-first eviction) and
+  drained one attempt per entry per scheduled tick via
+  `TraktPlugin::replayPushJournal()` (phlix-trakt-014).
 - **Token custody**: `src/TokenCipher.php` interface + `src/SodiumTokenCipher.php`
   (`crypto_secretbox` XSalsa20-Poly1305, `v1:`-marked envelopes, fresh
   nonce). DECRYPT LAW: a `v1:`-marked value that fails to decode/open
@@ -68,7 +72,10 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
   or `trakt.*` admin settings via the server's `getOverride`; the server's
   `config/scrobblers/trakt.php` layer supplies `token_encryption_key`).
   `src/TraktSettings.php` + `src/TraktSettingsRepository.php` own the
-  plugin's own settings rows. The OAuth ceremony itself runs **host-side**
+  plugin's own settings rows; `src/TraktSettingsReader.php` is the writer's
+  read companion — the CURRENT stored settings document in at-rest form,
+  so the credential-custody paths see a concurrently rotated generation
+  instead of trusting the configure()-time snapshot (phlix-trakt-004). The OAuth ceremony itself runs **host-side**
   (server `Phlix\Server\Integrations\Trakt\*` copies) — the plugin-side
   state-store family was retired by S-trakt-11 and stays-deleted (guarded).
 - **Log hygiene**: `src/RemoteText.php` strips ASCII control characters and
@@ -76,7 +83,7 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
   exception messages/logs; `LogPrefixTaxonomyTest` pins the
   `Trakt <component>:` prefix families.
 - **Manifest**: `plugin.json` — `type: scrobbler`, version,
-  `phlix_min_server_version` (see Versioning below), the eight settings
+  `phlix_min_server_version` (see Versioning below), the nine settings
   entries. **Settings-entry law**: the host schema is closed
   (`additionalProperties:false`) and admits exactly
   `type/required/secret/default/label/description/link/link_text/tier` —
@@ -143,9 +150,23 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
 
 ## Known drift
 
-- None open beyond what the CHANGELOG records. The vestigial
-  `Phlix\Common\Uuid` bootstrap stub (its last src consumer was the retired
-  DB state store) is test-tree cleanup, deliberately out of scope here.
+Open rows from the trakt-031/036-era doc-drift family, listed here until
+their cure steps land (trakt-031 README secret column and trakt-036/037
+prose counts are cured — S-trakt-030 and this step):
+
+- trakt-033 (Medium): the Trakt app-registration URL still disagrees
+  across README, `plugin.json` and the estate Services screen; the
+  canonical URL awaits the owner dial (S-trakt-032, status `owner`).
+- trakt-034 (Medium): neither transport honours an operator HTTP proxy
+  and the no-proxy egress assumption stays undisclosed (S-trakt-033,
+  pending).
+- trakt-035 (Medium): `start_at` ships as a raw unix epoch while docs
+  lean on an ISO-8601-tolerant phrasing; the wire form awaits the owner
+  dial (S-trakt-034, status `owner`).
+
+The vestigial `Phlix\Common\Uuid` bootstrap stub (its last src consumer
+was the retired DB state store) is test-tree cleanup, deliberately out of
+scope here.
 
 ## Git
 
