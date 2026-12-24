@@ -143,17 +143,21 @@ authorization redirect, exchanges the code and stores the resulting tokens;
 the plugin never shows an authorize button — it reads back what the server
 stored. In order:
 
-1. **Install** the plugin (above). Leave it disabled until step 3 — with no
+1. **Install** the plugin (above). Leave it disabled until step 4 — with no
    account connected the toggles have nothing to gate.
-2. **Set the API credentials host-side.** On the admin **Services** page
-   (`/app/admin/services`, Trakt.tv section) enter your Trakt `client_id`
-   and `client_secret` — they save as the `trakt.client_id` /
-   `trakt.client_secret` admin keys, which take precedence over the
-   `TRAKT_CLIENT_ID` / `TRAKT_CLIENT_SECRET` environment variables. Create a
+2. **Set the API credentials host-side.** On the admin **Settings** page
+   (`/app/admin/settings`, **Scrobblers** section — the writable credential
+   form) enter your Trakt `client_id` and `client_secret` — they save as the
+   `trakt.client_id` / `trakt.client_secret` admin keys, which take
+   precedence over the `TRAKT_CLIENT_ID` / `TRAKT_CLIENT_SECRET` environment
+   variables. The admin **Services** page has no credential fields: it shows
+   the Trakt connection status and the connect/disconnect controls only, so
+   credentials typed there cannot exist (step 3 keeps that page). Create a
    Trakt API application at
    <https://app.trakt.tv/settings/apps/api/new> only if you self-host your
    own Trakt credentials. Set `redirect_uri` first (warning above).
-3. **Press "Connect to Trakt"** on that same page. Your browser is sent to
+3. **Press "Connect to Trakt"** on the admin **Services** page
+   (`/app/admin/services`, Trakt.tv section). Your browser is sent to
    `https://trakt.tv/oauth/authorize`, Trakt returns to the server callback
    (`/api/v1/oauth/trakt/callback`), and the server exchanges the code. The
    `username` / `access_token` / `refresh_token` / `expires_at` settings then
@@ -262,8 +266,14 @@ server's database by itself:
   provide `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the
   config file entry) — either one lets the plugin encrypt new links at
   rest.
-  With a pre-existing link and no cipher the plugin keeps storing it
-  unencrypted and says so in the log.
+     A pre-existing link on a cipher-less host depends on the form at rest: a
+     link already stored as plaintext keeps storing that way (the plugin warns
+     **`no token cipher available; storing OAuth tokens unencrypted`**), but a
+     link stored as cipher envelopes is **refused** rather than downgraded —
+     **`refusing to re-persist a token stored encrypted while no token cipher is
+     available`** — because rewriting ciphertext as plaintext while still
+     reporting it encrypted would strand the link. Restore the key (or re-bind
+     the cipher) and re-authorize; see **Troubleshooting**.
 
 ### Cross-process token-refresh lock
 
@@ -417,10 +427,10 @@ idempotent, so a replay is never a double count; the journal is
 process-lifetime and does not survive a restart. Only failures a replay can
 actually fix take a slot: a completion skipped by local validation — the item
 carries no external ID at all, so nothing was ever sent and nothing ever
-could land — is logged as a skip and deliberately not journaled. For the same reason as
-before, the `X-Ratelimit-*` headers on successful (2xx) responses are not
-carried: nothing in the plugin budgets against them today, so surfacing
-them would be theater.
+could land — is logged as a skip and deliberately not journaled. The `X-Ratelimit-*`
+headers on successful (2xx) responses are not carried for the same kind of
+reason — no consumer: nothing in the plugin budgets against them today, so
+surfacing them would be theater.
 
 History pulling also has **two independent schedulers**: the plugin's own
 periodic timer (armed from `sync_interval_minutes` on enable; a settings
@@ -467,7 +477,10 @@ media item joined the library only later is retried at the next full pull
 ## Troubleshooting
 
 Every failure the plugin cannot recover from by itself is logged with the
-`Trakt plugin:` prefix. The exact phrases, and what to do about them:
+`Trakt plugin:` prefix. The phrases an operator can act on, and what to do
+about them — this list is deliberately **not exhaustive**: the source emits
+many more transient `Trakt plugin:` and `Trakt history sync:` warnings that
+name themselves and need no action beyond what the line already says:
 
 - **`expired access token and refresh failed (manual re-authorization
   required)`** — warnings on `scrobble start skipped` / `scrobble pause
@@ -493,6 +506,18 @@ Every failure the plugin cannot recover from by itself is logged with the
   `config/scrobblers/trakt.php` documents that layer) and re-authorize. A
   pre-existing link on a cipher-less host degrades instead, warning
   **`no token cipher available; storing OAuth tokens unencrypted`**.
+- **`refusing to re-persist a token stored encrypted while no token cipher is
+   available (restore token_encryption_key or re-bind
+   Phlix\Plugins\Scrobbler\Trakt\TokenCipher to keep the stored ciphertext,
+   then re-link)`** — the sibling arm of the refusal above, for a host that
+   already HAS a link whose stored tokens are cipher envelopes and has now
+   LOST its cipher (the key was removed, or the `TokenCipher` binding went
+   away). Writing now would silently downgrade that ciphertext to plaintext
+   while still reporting it encrypted, so the plugin refuses and fails closed
+   in memory too: the tokens are dropped from this process rather than
+   half-rewritten on disk. Restore `token_encryption_key` (or re-bind the
+   cipher) and re-authorize — a half-rewritten row would strand the link
+   mid-flight.
 - **`operator config is missing client_id, client_secret; Trakt OAuth API
   client was not initialized`** — the plugin process has no API credentials,
   so every Trakt leg stays inert. Because the Services page reads the
@@ -513,6 +538,18 @@ Every failure the plugin cannot recover from by itself is logged with the
   next scheduled tick, and scrobbles are not pre-gated — one that meets the
   limiter is logged and dropped by design, its own hint extending the window
   for everything else (see **Rate Limits and Scheduling**).
+- **`queued history completion dropped after repeated push failures`** — an
+  ERROR: a journaled Phlix→Trakt completion has now failed
+  `TraktPushJournal::MAX_ATTEMPTS` (10) replays and leaves the journal for
+  good. The line carries the `media_item_id` and the attempt count, so the
+  lost completion can be re-pushed by hand (watch the item to ≥ 90% again,
+  or run an on-demand sync) if it matters.
+- **`could not persist scheduled-sync bookkeeping`** — a WARNING: a
+  scheduled Trakt→Phlix pull completed but the shared `trakt.sync_last_run_at`
+  stamp could not be written. Nothing is lost — the pull already happened; the
+  only cost is that another scheduler may run one more pull inside the
+  interval (the safe direction). It repeats while the settings store stays
+  unwritable, so fix the store, not the sync.
 
 ## Development
 
