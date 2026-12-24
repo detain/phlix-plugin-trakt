@@ -27,8 +27,9 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * The plugin holds one repository object and asks it for both roles
  * (`instanceof`), so a host binds a single reader/writer instance; an older
  * writer-only binding keeps working, only without the stale-aware custody
- * protections (the plugin logs that degradation once, loudly, at its first
- * persist through such a writer).
+ * protections (S-trakt-003: the plugin names that degradation once, loudly,
+ * at boot when it resolves such a writer — earlier it waited for the first
+ * persist through it, which an install that never writes never saw).
  *
  * Implementations return the document in its STORED form: cipher envelopes
  * exactly as written, never decrypted and never normalized — the plugin's

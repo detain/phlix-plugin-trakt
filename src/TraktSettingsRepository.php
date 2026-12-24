@@ -21,19 +21,34 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * access/refresh tokens survive a restart.
  *
  * Host-reality note (finding phlix-trakt-003, adversarial review census of
- * the server repo at that date): NO implementation was bound — the server
- * carried only a docblock mention of this seam. That is the host-side half
+ * the server repo at that date): NO implementation is bound — the server
+ * carries only a docblock mention of this seam. That is the host-side half
  * of "Trakt connected but nothing syncs": with no writer resolved, PG-139
  * refuses token rotation outright (its one-time credential is never
  * exchanged into an unpersistable state) and a first-time link is refused
- * (TRK-4). Those refusals are the correct fail-safe; the missing binding is
- * the host defect, remediated on the server side, not papered over here.
+ * (TRK-4). Those refusals are the correct fail-safe, but they are NOT a cure.
  *
- * Until a host binds an implementation, a linked install degrades loudly
- * (boot + persist-time ERROR lines name this class); the plugin-side cure of
- * the same finding — resolving credentials and the token key from the
- * env/overlay tiers without the dead file path — lands in
- * {@see TraktOperatorConfig} and {@see TraktPlugin::loadConfig()}.
+ * This is NOT remediated on the server side (the earlier wording here was
+ * false as measured against the shipped host): no host binding for this seam
+ * exists today. Until one lands, every install runs writer-less, and the
+ * consequence is a clock, not merely a degraded mode. Trakt access tokens
+ * last ~1 hour and refresh tokens expire roughly 90 days after last use, and
+ * Trakt one-time-rotates the refresh token on every exchange. Because a
+ * plugin without a writer cannot persist a rotated pair (PG-139 refuses the
+ * exchange rather than strand it), the credential sitting in storage simply
+ * ages out: scrobbling and sync stop working at the ~90-day mark and the only
+ * recovery is a fresh OAuth re-link. README.md states this limitation
+ * prominently.
+ *
+ * The plugin's posture toward the unbound seam is deliberately loud: an
+ * unconditional ERROR at boot names this class whether or not the install is
+ * linked yet (S-trakt-003), and a persist through a writer-less plugin logs
+ * ERROR once linked (PG-139). The plugin-side cure of the credential-RESOLUTION
+ * half of the same finding — reading client id/secret/redirect and the token
+ * key from the env/overlay tiers without the dead file path — lands in
+ * {@see TraktOperatorConfig} and {@see TraktPlugin::loadConfig()}; it makes
+ * an existing link usable but cannot persist a rotation, which is what the
+ * missing binding here costs.
  *
  * Implementations receive the FULL settings document, not just the model's
  * keys: the plugin builds every write as a merge over the last document it

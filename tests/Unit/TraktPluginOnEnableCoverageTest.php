@@ -230,6 +230,107 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
     }
 
     /**
+     * phlix-trakt-003 / S-trakt-003: the unbound-seam boot ERROR is no longer
+     * gated on an existing link. The shipped host binds NEITHER settings seam
+     * (grep its src/config/start.php/bin: zero bindings), so "writer unbound"
+     * is the default posture rather than a rare misconfiguration — and an
+     * UNLINKED install is already on the same clock: with no writer,
+     * plugin-side credential changes never reach storage, rotation is refused
+     * (PG-139) and a link made here dies when its credential ages out (Trakt
+     * refresh tokens expire roughly 90 days after last use). Red at parent:
+     * the boot ERROR fired only once hasTokens() was true, so a stock
+     * unlinked boot was silent about it.
+     */
+    public function testOnEnableAnnouncesTheUnboundWriterAtBootEvenUnlinked(): void
+    {
+        $errors = [];
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())->method('error')
+            ->willReturnCallback(function ($message) use (&$errors): void {
+                $errors[] = (string) $message;
+            });
+
+        // Deliberately UNLINKED — no tokens at all.
+        $plugin = new TraktPlugin(new TraktSettings(), $logger);
+
+        // No TraktSettingsRepository binding in the container: the shipped
+        // host's real shape.
+        $container = new StubContainerWithAdd([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+            \Phlix\Auth\WatchHistory::class => null,
+            \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+        ]);
+
+        $plugin->onEnable($container);
+
+        $this->assertCount(1, $errors, 'one ERROR-level boot line names the unbound seam');
+        $this->assertStringContainsString('settings writer', $errors[0]);
+        $this->assertStringContainsString(
+            TraktSettingsRepository::class,
+            $errors[0],
+            'the ERROR must name the class an operator has to bind'
+        );
+        $this->assertStringContainsString(
+            '90',
+            $errors[0],
+            'the ERROR states the rotation-death horizon the missing binding implies'
+        );
+    }
+
+    /**
+     * S-trakt-003: the READ half of the seam gets a boot voice too. A
+     * writer-only binding leaves every stale-aware custody protection
+     * structurally inactive, and until now that posture was named only at the
+     * first persist through such a writer — an install whose plugin never
+     * triggers a write (host-side saves only) never saw the note at all. It
+     * shares the persist path's one-shot flag, so boot plus a later persist
+     * is still exactly one line per instance.
+     */
+    public function testOnEnableWithWriterOnlyBindingNotesTheMissingReaderOnce(): void
+    {
+        $warnings = [];
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        // atLeastOnce: boot always warns at least about the missing operator
+        // config, and the expectation keeps the mock from tripping PHPUnit's
+        // "no expectations configured" notice (use a stub if it never warned).
+        $logger->expects($this->atLeastOnce())->method('warning')
+            ->willReturnCallback(function ($message) use (&$warnings): void {
+                $warnings[] = (string) $message;
+            });
+
+        $repo = new BootPinWriterOnlyRepository();
+        $plugin = new TraktPlugin(new TraktSettings(), $logger);
+
+        $container = new StubContainerWithAdd([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepositoryForCoverageTest(),
+            \Phlix\Auth\WatchHistory::class => null,
+            \Workerman\MySQL\Connection::class => new FakeDbConnection(),
+            TraktSettingsRepository::class => $repo,
+        ]);
+
+        $plugin->onEnable($container);
+
+        $note = static fn (string $m): bool => str_contains($m, 'no settings reader bound');
+        $this->assertSame(
+            1,
+            count(array_filter($warnings, $note)),
+            'boot names the writer-only posture without waiting for a write'
+        );
+
+        // A persist through the same writer must not repeat the note.
+        $persist = new \ReflectionMethod(TraktPlugin::class, 'persistSettings');
+        $persist->setAccessible(true);
+        $persist->invoke($plugin);
+
+        $this->assertCount(1, $repo->saves, 'precondition: the persist really reached the writer');
+        $this->assertSame(
+            1,
+            count(array_filter($warnings, $note)),
+            'the degrade note stays one-shot per instance across boot and persist'
+        );
+    }
+
+    /**
      * TRK-18: a sparse container (every lookup throws) degrades to warnings;
      * onEnable never throws.
      */
@@ -554,6 +655,24 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
         $dbProp->setValue($plugin, new \Workerman\MySQL\TestableConnection());
 
         return $plugin;
+    }
+}
+
+/**
+ * Writer-only settings repository for the S-trakt-003 boot pins: implements
+ * the write seam but deliberately NOT {@see \Phlix\Plugins\Scrobbler\Trakt\TraktSettingsReader},
+ * the shape of an older host binding whose stale-aware custody protections
+ * are structurally inactive. Records saves so a test can prove a persist
+ * reached it.
+ */
+final class BootPinWriterOnlyRepository implements TraktSettingsRepository
+{
+    /** @var list<array<string, mixed>> */
+    public array $saves = [];
+
+    public function save(array $settings): void
+    {
+        $this->saves[] = $settings;
     }
 }
 

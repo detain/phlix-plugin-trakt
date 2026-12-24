@@ -20,10 +20,33 @@ Connects a Phlix server to your Trakt.tv account:
   even while pull sync stays on. With `sync_enabled` off, nothing is pulled
   or pushed while scrobbles alone still flow. The full gate matrix is in
   [Settings](#settings).
-- Authenticates via **OAuth**, refreshing tokens automatically.
+- Authenticates via **OAuth**, refreshing tokens automatically — but only
+  on a host that binds the plugin's settings writer (see the limitation
+  below; today's shipped host does not).
 
 It subscribes to `phlix.playback.started`, `phlix.playback.paused`,
 `phlix.playback.resumed`, and `phlix.playback.stopped`.
+
+> **Known limitation — a link dies roughly 90 days after you connect it
+> on today's host.** The shipped Phlix server binds **no** implementation
+> of this plugin's settings-persistence seam (`TraktSettingsRepository`,
+> and its read companion `TraktSettingsReader`): grep the server
+> src/config/start.php/bin and there is nowhere the plugin's settings
+> document round-trips to storage. Trakt one-time-rotates the refresh
+> token on every exchange, and refresh tokens expire roughly **90 days**
+> after last use. So that a rotation cannot strand a consumed credential
+> in process memory, the plugin **refuses the exchange outright** (PG-139)
+> whenever no writer is bound — the fail-safe, not a cure. The visible
+> consequence is a clock: scrobbles and sync run fine while the stored
+> access/refresh pair is still valid, then silently stop when it ages
+> out, and the only recovery is pressing **Connect to Trakt** again.
+> The plugin makes this loud rather than quiet — boot logs an ERROR
+> naming the missing binding (linked or not, finding phlix-trakt-003 /
+> S-trakt-003) — but nothing plugin-side can persist what the host
+> refuses to store. The cure is a host-side binding that round-trips
+> `plugins.settings_json` through these seams; until one ships, expect
+> to re-link about every 90 days. See
+> [What a plugin install must provide for persistence](#what-a-plugin-install-must-provide-for-persistence).
 
 ## Requirements
 
@@ -216,11 +239,25 @@ server's database by itself:
 
 - Bind a `Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository`
   implementation in the plugin container to persist settings and rotated
-  tokens. Without
+  tokens. **No released Phlix server binds one today** (finding
+  phlix-trakt-003), so on a stock install this is the limitation callout
+  at the top of this README: rotations are refused and the link ages out
+  in roughly 90 days. Without
   it the plugin refuses token refresh once a link exists (PG-139) and
   refuses to establish a new encrypted link without a key (TRK-4) —
   fail-safe by design: Trakt one-time-rotates refresh tokens, and
   rotating one into memory that cannot be persisted destroys the link.
+  The plugin says so loudly: `onEnable()` logs an ERROR naming the class
+  on **every** boot with no writer bound — linked or not, since an
+  unlinked install is already on the same clock (S-trakt-003).
+- Bind a `Phlix\Plugins\Scrobbler\Trakt\TraktSettingsReader`
+  implementation (the read companion — hosts typically bind one object
+  that does both) so the stale-aware custody protections are live: it
+  lets the plugin compare its write against what is at rest right now,
+  instead of trusting a configure()-time snapshot that other plugin
+  processes and host saves have moved past. A writer-only binding keeps
+  working, minus those protections, and is named by a one-shot WARNING at
+  boot (S-trakt-003; it used to wait for a persist that may never come).
 - Bind a `Phlix\Plugins\Scrobbler\Trakt\TokenCipher` implementation, or
   provide `token_encryption_key` (env `TRAKT_TOKEN_ENCRYPTION_KEY` or the
   config file entry) — either one lets the plugin encrypt new links at

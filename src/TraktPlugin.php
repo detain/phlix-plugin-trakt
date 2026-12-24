@@ -675,16 +675,44 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->hydrateSettings($this->configuredSettings);
         }
 
-        // PG-139 (review trakt__srphp m19): announce the custody gap at
-        // BOOT, once the settings are finally hydrated and the linked
-        // state is knowable — the persist-time ERROR (and the refresh
-        // refusal) only fire once a rotation is already attempted.
-        if ($this->settingsRepository === null && $this->settings->hasTokens()) {
-            $this->logger->error(
-                'Trakt plugin: linked account but no settings writer is bound; token rotation is disabled to'
-                . ' protect the credential (bind ' . TraktSettingsRepository::class
-                . ' or re-link after restoring it)'
-            );
+        // PG-139 (review trakt__srphp m19) announced the custody gap at BOOT
+        // only for LINKED installs; phlix-trakt-003 (S-trakt-003) makes the
+        // announcement unconditional. The shipped host binds neither settings
+        // seam anywhere, so "writer unbound" is the DEFAULT posture, not a
+        // rare misconfiguration — and it is already a future incident for an
+        // unlinked install: with no writer, plugin-side credential changes
+        // never reach storage, rotation is refused (PG-139) and any link made
+        // here dies when its credential ages out — Trakt refresh tokens
+        // expire roughly 90 days after last use, silently. ERROR at boot,
+        // linked or not; the linked wording stays verbatim (PG-139 pin).
+        if ($this->settingsRepository === null) {
+            if ($this->settings->hasTokens()) {
+                $this->logger->error(
+                    'Trakt plugin: linked account but no settings writer is bound; token rotation is disabled to'
+                    . ' protect the credential (bind ' . TraktSettingsRepository::class
+                    . ' or re-link after restoring it)'
+                );
+            } else {
+                $this->logger->error(
+                    'Trakt plugin: no settings writer is bound; plugin-side credential changes cannot persist,'
+                    . ' rotation will be refused, and any link made here dies when its credential ages out'
+                    . ' (Trakt refresh tokens expire ~90 days after last use) — bind'
+                    . ' ' . TraktSettingsRepository::class . ' (ideally also ' . TraktSettingsReader::class
+                    . ') in the host container'
+                );
+            }
+        } elseif (!$this->settingsRepository instanceof TraktSettingsReader) {
+            // S-trakt-003: the reader half gets a boot voice too. Before this
+            // the writer-only posture was named only at the first persist
+            // through such a writer — an install that never triggers a
+            // plugin-side write never saw the note. Shares the persist path's
+            // one-shot flag, so boot + first persist log it once per instance.
+            if (!$this->readSeamNoted) {
+                $this->readSeamNoted = true;
+                $this->logger->warning(
+                    'Trakt plugin: no settings reader bound; stale-aware custody protections inactive'
+                );
+            }
         }
 
         // WIRE: construct the API client only (no auth exchange, no request).
