@@ -3270,12 +3270,15 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
-     * PG-128 fallback law: when the operator config carries no usable
-     * redirect_uri the historic literal default stays byte-ident (law (d)),
-     * but the fallback must now be announced, and an empty-string value is
-     * normalized to "absent" (the shadow loader used to pass '' through).
+     * S-trakt-040 (finding trakt-042): the built-in localhost default is
+     * gone. An operator config with no usable redirect_uri (missing or the
+     * empty string, which the composition root normalizes to absent) still
+     * builds the client — every API and refresh leg works without a
+     * callback — but the authorize leg is REFUSED, loudly, and the warning
+     * says the ceremony is gated rather than describing a fallback that no
+     * longer exists.
      */
-    public function testInitApiAnnouncesRedirectUriFallbackAndNormalizesEmpty(): void
+    public function testInitApiWithoutRedirectUriGatesTheCeremonyInsteadOfDefaulting(): void
     {
         $logger = new CapturingLogger();
         $plugin = new TraktPlugin(null, $logger);
@@ -3287,15 +3290,59 @@ final class TraktPluginTest extends TestCase
         ]);
 
         $api = (new \ReflectionProperty(TraktPlugin::class, 'api'))->getValue($plugin);
-        $this->assertNotNull($api);
+        $this->assertNotNull($api, 'a missing callback must not disable the API client');
 
-        $authUrl = $api->getAuthUrl('state-x', 'verifier-y');
-        $this->assertStringContainsString(
-            rawurlencode('https://localhost/api/v1/oauth/trakt/callback'),
-            $authUrl,
-            'the fallback literal must not drift'
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessageMatches('/without a configured redirect_uri/');
+        $api->getAuthUrl('state-x', 'verifier-y');
+    }
+
+    /**
+     * The no-callback warning must name the setting to set, and must stop
+     * describing a default the client can no longer send.
+     */
+    public function testInitApiNoRedirectUriWarningNamesTheSettingNotADefault(): void
+    {
+        $logger = new CapturingLogger();
+        $plugin = new TraktPlugin(null, $logger);
+
+        (new \ReflectionMethod(TraktPlugin::class, 'initApi'))->invoke($plugin, [
+            'client_id' => 'cid-1',
+            'client_secret' => 'sec-1',
+        ]);
+
+        $joined = implode("\n", $logger->warnings);
+        $this->assertStringContainsString('redirect_uri', $joined);
+        $this->assertStringContainsString('TRAKT_REDIRECT_URI', $joined);
+        $this->assertStringNotContainsString('falling back', $joined);
+        $this->assertStringNotContainsString('localhost', $joined);
+    }
+
+    /**
+     * S-trakt-040 (finding trakt-066): a malformed redirect_uri used to reach
+     * the wire and die inside the upstream ceremony. Admission now happens at
+     * construction, and the composition root converts the rejection into the
+     * same inert posture as missing credentials — one warning, no API client —
+     * rather than an exception out of onEnable.
+     */
+    public function testInitApiRefusesAMalformedRedirectUriAndStaysInert(): void
+    {
+        $logger = new CapturingLogger();
+        $plugin = new TraktPlugin(null, $logger);
+
+        (new \ReflectionMethod(TraktPlugin::class, 'initApi'))->invoke($plugin, [
+            'client_id' => 'cid-1',
+            'client_secret' => 'sec-1',
+            'redirect_uri' => 'http://insecure.example/callback',
+        ]);
+
+        $this->assertNull(
+            (new \ReflectionProperty(TraktPlugin::class, 'api'))->getValue($plugin),
+            'a rejected redirect_uri must not leave a live API client behind'
         );
-        $this->assertStringContainsString('redirect_uri', implode("\n", $logger->warnings));
+        $joined = implode("\n", $logger->warnings);
+        $this->assertStringContainsString('redirect_uri', $joined);
+        $this->assertStringContainsString('https', $joined);
     }
 
     // --- PG-132: dead credential must not schedule a doomed scrobble --------

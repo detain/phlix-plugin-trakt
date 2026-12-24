@@ -3293,7 +3293,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         // Empty string is normalized to "absent": it is not a URI, and the
-        // shadow loader used to hand it to Trakt verbatim.
+        // shadow loader used to hand it to Trakt verbatim. Absent is no
+        // longer substituted with a placeholder (finding trakt-042) — it is
+        // reported, and the API client refuses the ceremony legs that need it.
         $configuredRedirect = $config['redirect_uri'] ?? null;
         $redirectUri = is_string($configuredRedirect) && $configuredRedirect !== ''
             ? $configuredRedirect
@@ -3301,25 +3303,40 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         if ($redirectUri === null) {
             $this->logger->warning(
-                'Trakt plugin: operator config has no redirect_uri; falling back to the built-in default'
-                . ' (a localhost placeholder that will NOT match a real Trakt app registration;'
-                . ' set TRAKT_REDIRECT_URI or trakt.redirect_uri to the callback registered with Trakt)',
-                ['default' => TraktApi::DEFAULT_REDIRECT_URI]
+                'Trakt plugin: operator config has no redirect_uri; the OAuth authorize and'
+                . ' code-exchange legs stay refused until one is configured'
+                . ' (set TRAKT_REDIRECT_URI or trakt.redirect_uri to the callback'
+                . ' registered with Trakt; there is no built-in default)'
             );
         }
 
         // S-trakt-053 (finding trakt-064): the unlink revoke rides its own
         // short-budget transport — best-effort cleanup must not be able to
         // stall the unlink path for the 15 s an ordinary API leg may take.
-        $this->api = new TraktApi(
-            new HttpClient(),
-            $clientId,
-            $clientSecret,
-            $this->logger,
-            $redirectUri,
-            null,
-            new HttpClient(timeout: self::REVOKE_TIMEOUT_SEC)
-        );
+        //
+        // S-trakt-040 (findings trakt-042/043/066): admission lives in the
+        // client constructor, and a rejected value must not take the whole
+        // plugin down at onEnable. The construction is wrapped so a malformed
+        // or off-allowlist URL lands the same way missing credentials already
+        // do: one warning naming what was wrong, and a null api — which
+        // isConfigured() reads as "not run-ready", so every Trakt leg stays
+        // inert instead of dialing a host the operator never meant.
+        try {
+            $this->api = new TraktApi(
+                new HttpClient(),
+                $clientId,
+                $clientSecret,
+                $this->logger,
+                $redirectUri,
+                null,
+                new HttpClient(timeout: self::REVOKE_TIMEOUT_SEC)
+            );
+        } catch (TraktApiException $e) {
+            $this->logger->warning(
+                'Trakt plugin: operator config was rejected by URL admission; Trakt OAuth API'
+                . ' client was not initialized (' . $e->getMessage() . ')'
+            );
+        }
     }
 
     /**

@@ -51,14 +51,18 @@ class TraktApi
     private const AUTHORIZE_URL = 'https://trakt.tv';
 
     /**
-     * Historic literal OAuth callback default. PG-128 promoted it to a
-     * public constant so the value has exactly one home: the composition
-     * root (TraktPlugin::initApi) normalizes the operator config and passes
-     * a URI in, and this is the only fallback the API client can ever use.
-     * The literal itself is deliberately unchanged (law: keep the wire
-     * value byte-ident to what deployments already registered with Trakt).
+     * Trakt's own domain, and the only one the {@see self::$baseUrl} seam
+     * may point at without a deliberate override (finding trakt-043).
+     *
+     * Every leg over that seam carries the client credential (and, once the
+     * account is linked, a Bearer token), so an unbounded override is an
+     * exfiltration route waiting for someone to wire an admin field to it.
+     * The seam itself stays — finding 038 funded it — but admission is now
+     * https-only plus this host allowlist, and anything else has to be
+     * asked for by name through {@see self::__construct()}'s
+     * `$allowNonTraktBaseUrl`.
      */
-    public const DEFAULT_REDIRECT_URI = 'https://localhost/api/v1/oauth/trakt/callback';
+    private const TRAKT_HOST = 'trakt.tv';
 
     /**
      * The `action` values Trakt is allowed to answer a scrobble with
@@ -79,7 +83,22 @@ class TraktApi
 
     private readonly LoggerInterface $logger;
 
-    private readonly string $redirectUri;
+    /**
+     * The operator's registered OAuth callback, or null when none is
+     * configured (finding trakt-042).
+     *
+     * There is no built-in default any more. The historic one was the
+     * literal `https://localhost/api/v1/oauth/trakt/callback`, which is a
+     * valid-looking URL that matches no real Trakt app registration: every
+     * install that forgot to set `redirect_uri` shipped it, got its code
+     * rejected by Trakt after the user had already typed their password, and
+     * read the failure as a Trakt problem. An unconfigured callback is now
+     * simply ABSENT, and the two ceremony legs that require it refuse before
+     * a browser is pointed anywhere ({@see self::getAuthUrl()},
+     * {@see self::exchangeCode()}). The refresh and every API leg keep
+     * working without it — they never needed the value.
+     */
+    private readonly ?string $redirectUri;
 
     /**
      * Resolved API base for every request this client makes.
@@ -87,6 +106,9 @@ class TraktApi
      * Defaults to the public {@see self::BASE_URL} host; a non-null
      * constructor argument redirects only the API surface (the OAuth
      * authorize page host stays public — see {@see self::AUTHORIZE_URL}).
+     * A supplied value has already passed {@see self::admitBaseUrl()}, so
+     * this property can never hold an origin the bearer credential would
+     * not belong to.
      */
     private readonly string $baseUrl;
 
@@ -111,16 +133,25 @@ class TraktApi
      * @param LoggerInterface|null $logger Optional PSR-3 logger
      * @param string|null $redirectUri Normalized OAuth redirect URI (PG-128:
      *                                 single source is the operator config,
-     *                                 resolved by the composition root; null
-     *                                 keeps the historic default for
-     *                                 programmatic/test constructions)
+     *                                 resolved by the composition root). Null
+     *                                 means UNCONFIGURED — there is no
+     *                                 fallback literal any more (finding
+     *                                 trakt-042); the authorize and code-
+     *                                 exchange legs refuse until a value is
+     *                                 set. Any other value must pass
+     *                                 {@see self::admitRedirectUri()}
+     *                                 (finding trakt-066).
      * @param string|null $baseUrl Optional API base-URL override (finding
      *                             038): previously the private BASE_URL
      *                             const left no seam at all for a proxy,
      *                             sandbox or test double to redirect the
      *                             plugin's wire traffic. Null keeps the
      *                             public host; the authorize page host is
-     *                             NOT affected by this value.
+     *                             NOT affected by this value. A non-null
+     *                             value must pass
+     *                             {@see self::admitBaseUrl()} — https plus
+     *                             the Trakt host allowlist — or the override
+     *                             flag below must be set (finding trakt-043).
      * @param HttpClientInterface|null $revokeHttp Short-budget transport
      *                             for {@see self::revokeToken()} only
      *                             (S-trakt-053, finding trakt-064): the
@@ -129,6 +160,20 @@ class TraktApi
      *                             the length of a normal API leg. Null
      *                             (every pre-existing construction) reuses
      *                             {@see self::$http}.
+     * @param bool $allowNonTraktBaseUrl Explicit sandbox/proxy opt-out for
+     *                             a $baseUrl outside the Trakt host
+     *                             allowlist (finding trakt-043). The seam
+     *                             attaches the client credential and — once
+     *                             linked — a Bearer token to whatever host it
+     *                             names, so pointing it at an origin Trakt
+     *                             does not own has to be a decision somebody
+     *                             wrote down, not a string that happened to
+     *                             reach a constructor. Nothing on the shipped
+     *                             host sets it.
+     *
+     * @throws TraktApiException When a supplied redirect URI or base URL is
+     *                           malformed, not https, or off the Trakt host
+     *                           allowlist without the override flag.
      */
     public function __construct(
         private readonly HttpClientInterface $http,
@@ -138,11 +183,191 @@ class TraktApi
         ?string $redirectUri = null,
         ?string $baseUrl = null,
         ?HttpClientInterface $revokeHttp = null,
+        bool $allowNonTraktBaseUrl = false,
     ) {
         $this->logger = $logger ?? new NullLogger();
-        $this->redirectUri = $redirectUri ?? self::DEFAULT_REDIRECT_URI;
-        $this->baseUrl = $baseUrl ?? self::BASE_URL;
+        $this->redirectUri = self::admitRedirectUri($redirectUri);
+        $this->baseUrl = self::admitBaseUrl($baseUrl, $allowNonTraktBaseUrl);
         $this->revokeHttp = $revokeHttp;
+    }
+
+    /**
+     * Shared shape law for every operator-supplied URL this client accepts.
+     *
+     * Admission happens once, in the constructor, so no request path has to
+     * re-check it and no caller can hand this client an origin it would
+     * attach a credential to. The rules are the ones the transport already
+     * enforces on the wire (both HttpClient legs are HTTPS-only — a plain
+     * `http://` request never leaves the process), applied where the value
+     * is chosen instead of where it is used:
+     *
+     * - literal `https://` prefix, so the value is absolute and the scheme
+     *   cannot be smuggled in mixed case or through a scheme-less host;
+     * - no ASCII control characters or whitespace (the RemoteText TRK-S5
+     *   law: a CR inside a URL is a header-splitting attempt, and a value
+     *   that needs one is not a misconfiguration worth preserving);
+     * - parseable, with a host;
+     * - no userinfo — `https://user:pw@host` is credential smuggling in a
+     *   field whose whole job is to name a server;
+     * - no fragment. An OAuth redirect URI carrying a fragment violates
+     *   RFC 6749 §3.1.2.3 (the fragment is reserved for the response), and
+     *   on a base URL it would be appended ahead of every request path.
+     *
+     * A query is NOT rejected here: it is legitimate on a redirect URI and
+     * meaningless-but-harmless on a base URL, which has its own law.
+     *
+     * @param string $url  Raw value from the composition root.
+     * @param string $label Which field, for the error message.
+     *
+     * @return array{host: string, hasQuery: bool} The admitted host plus
+     *                                             whether a query was
+     *                                             present (each caller
+     *                                             decides that for itself).
+     *
+     * @throws TraktApiException When the value fails the shape law. The
+     *                           message names the field and the reason, and
+     *                           quotes no more of the value than the host —
+     *                           a redirect URI can itself be a secret.
+     */
+    private static function admitUrlShape(string $url, string $label): array
+    {
+        if (preg_match('/[\x00-\x1F\x7F\s]/', $url) === 1) {
+            throw new TraktApiException(
+                "Trakt API: {$label} is rejected: it contains whitespace or a control character"
+            );
+        }
+
+        if (!str_starts_with($url, 'https://')) {
+            throw new TraktApiException(
+                "Trakt API: {$label} must be an absolute https:// URL (HTTPS-only law)"
+            );
+        }
+
+        $parts = parse_url($url);
+        $host = is_array($parts) && is_string($parts['host'] ?? null) ? $parts['host'] : '';
+
+        if ($host === '') {
+            throw new TraktApiException("Trakt API: {$label} is not a parseable https URL");
+        }
+
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            throw new TraktApiException(
+                "Trakt API: {$label} must not carry userinfo (host '{$host}')"
+            );
+        }
+
+        if (isset($parts['fragment'])) {
+            throw new TraktApiException(
+                "Trakt API: {$label} must not carry a fragment (host '{$host}')"
+            );
+        }
+
+        return ['host' => $host, 'hasQuery' => isset($parts['query'])];
+    }
+
+    /**
+     * Is this host Trakt's own — the apex domain or any subdomain of it?
+     *
+     * Compared case-folded against {@see self::TRAKT_HOST} with a dot
+     * boundary, so `evil-trakt.tv` and `trakt.tv.example.com` both fail:
+     * a suffix test without the boundary is exactly the allowlist bypass
+     * this finding is about.
+     */
+    private static function isTraktHost(string $host): bool
+    {
+        $host = strtolower($host);
+
+        return $host === self::TRAKT_HOST || str_ends_with($host, '.' . self::TRAKT_HOST);
+    }
+
+    /**
+     * Admit the OAuth base-URL override (finding trakt-043).
+     *
+     * Null (every production and pre-existing construction) keeps the public
+     * API host. A value must be an https URL on Trakt's own domain, or the
+     * caller must have set `$allowNonTraktBaseUrl` to say out loud that this
+     * is a sandbox or a proxy and not a typo. A rejected value throws rather
+     * than degrading to the default: silently ignoring an override would
+     * send a test double's traffic to the real API.
+     *
+     * On top of the shared shape law, a base URL must have no query (it is
+     * prefixed onto every request path, so a query there would be appended
+     * to the first URL and dropped from the rest) and no trailing slash (it
+     * would double the separator of every path this client builds).
+     *
+     * @throws TraktApiException
+     */
+    private static function admitBaseUrl(?string $baseUrl, bool $allowNonTraktBaseUrl): string
+    {
+        if ($baseUrl === null) {
+            return self::BASE_URL;
+        }
+
+        $admitted = self::admitUrlShape($baseUrl, 'baseUrl');
+
+        if ($admitted['hasQuery']) {
+            throw new TraktApiException(
+                "Trakt API: baseUrl must not carry a query (host '{$admitted['host']}')"
+            );
+        }
+
+        if (str_ends_with($baseUrl, '/')) {
+            throw new TraktApiException('Trakt API: baseUrl must not end with a trailing slash');
+        }
+
+        if (!self::isTraktHost($admitted['host']) && !$allowNonTraktBaseUrl) {
+            throw new TraktApiException(
+                "Trakt API: baseUrl host '{$admitted['host']}' is not a trakt.tv host;"
+                . ' a sandbox or proxy base needs the explicit allowNonTraktBaseUrl override'
+                . ' (the seam attaches the client credential to whatever host it names)'
+            );
+        }
+
+        return $baseUrl;
+    }
+
+    /**
+     * Admit the operator's OAuth redirect URI (findings trakt-042, trakt-066).
+     *
+     * Null passes through as "not configured" — the caller's composition
+     * root normalizes an empty string to null exactly so this distinction
+     * stays honest, and the ceremony legs decide for themselves whether they
+     * can live without a callback. Anything non-null must be a well-shaped
+     * https URL, because Trakt matches this value byte-for-byte against the
+     * registered callback: a malformed one is not a warning, it is a
+     * ceremony that dies after the user has authenticated.
+     *
+     * @throws TraktApiException When a supplied value fails the shape law.
+     */
+    private static function admitRedirectUri(?string $redirectUri): ?string
+    {
+        if ($redirectUri === null) {
+            return null;
+        }
+
+        self::admitUrlShape($redirectUri, 'redirect_uri');
+
+        return $redirectUri;
+    }
+
+    /**
+     * The configured callback, or the refusal that replaces it.
+     *
+     * @param string $leg Which ceremony leg is asking, for the message.
+     *
+     * @throws TraktApiException When no redirect URI is configured.
+     */
+    private function requireRedirectUri(string $leg): string
+    {
+        if ($this->redirectUri === null) {
+            throw new TraktApiException(
+                "Trakt API: cannot build {$leg} without a configured redirect_uri;"
+                . ' set TRAKT_REDIRECT_URI or the trakt.redirect_uri admin setting'
+                . ' to the callback registered with Trakt (no built-in default is sent)'
+            );
+        }
+
+        return $this->redirectUri;
     }
 
     /**
@@ -187,6 +412,11 @@ class TraktApi
      *
      * @return string Full authorization URL to redirect user to
      *
+     * @throws TraktApiException When no redirect URI is configured (finding
+     *         trakt-042): the historic localhost placeholder default is gone,
+     *         so an unconfigured install is refused HERE — before a user is
+     *         sent to Trakt to type a password that cannot pay off — instead
+     *         of after the callback lands on a URL nobody registered.
      * @since 1.1.0
      */
     public function getAuthUrl(string $state, string $codeVerifier): string
@@ -194,7 +424,7 @@ class TraktApi
         $codeChallenge = $this->base64UrlEncode(hash('sha256', $codeVerifier, true));
         $params = [
             'client_id' => $this->clientId,
-            'redirect_uri' => $this->redirectUri,
+            'redirect_uri' => $this->requireRedirectUri('the authorize URL'),
             'response_type' => 'code',
             'state' => $state,
             'code_challenge' => $codeChallenge,
@@ -212,7 +442,10 @@ class TraktApi
      *
      * @return array<string, mixed> Token response with access_token, refresh_token, expires_in
      *
-     * @throws TraktApiException When token exchange fails
+     * @throws TraktApiException When no redirect URI is configured (Trakt
+     *         requires the value to match the authorize request byte-for-byte,
+     *         so an absent one is a doomed exchange, not a defaultable one),
+     *         or when the token exchange fails.
      * @since 1.1.0
      */
     public function exchangeCode(string $code, string $codeVerifier): array
@@ -221,7 +454,7 @@ class TraktApi
             'code' => $code,
             'client_id' => $this->clientId,
             'client_secret' => $this->clientSecret,
-            'redirect_uri' => $this->redirectUri,
+            'redirect_uri' => $this->requireRedirectUri('the authorization-code exchange'),
             'grant_type' => 'authorization_code',
             'code_verifier' => $codeVerifier,
         ];
@@ -267,13 +500,23 @@ class TraktApi
      */
     public function refreshAccessToken(string $refreshToken): array
     {
+        // The refresh grant does not need a callback (Trakt matches
+        // redirect_uri only against the authorization_code exchange), so a
+        // configured install keeps the byte-ident body it always sent —
+        // including the historic key order — and an unconfigured one sends
+        // no redirect_uri at all, never the localhost placeholder the old
+        // default put on the wire (finding trakt-042).
         $params = [
             'refresh_token' => $refreshToken,
             'client_id' => $this->clientId,
             'client_secret' => $this->clientSecret,
-            'redirect_uri' => $this->redirectUri,
-            'grant_type' => 'refresh_token',
         ];
+
+        if ($this->redirectUri !== null) {
+            $params['redirect_uri'] = $this->redirectUri;
+        }
+
+        $params['grant_type'] = 'refresh_token';
 
         $response = $this->http->post($this->baseUrl . '/oauth/token', $params, $this->apiHeaders());
 

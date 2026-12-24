@@ -129,14 +129,16 @@ php bin/phlix plugin:install https://github.com/detain/phlix-plugin-trakt
 > Release-line commits reach installs through the catalog's dev channel.
 
 > **Set `redirect_uri` before you authorize.** The redirect URI you register
-> on your Trakt API app must match the one Phlix sends, byte for byte. If no
-> `redirect_uri` is configured, the plugin falls back to the historic built-in
-> default `https://localhost/api/v1/oauth/trakt/callback` (kept unchanged so
-> existing registrations keep working) and logs a warning. That localhost
-> value only suits a local install: for any other host, set
-> `TRAKT_REDIRECT_URI` (or the `trakt.redirect_uri` admin setting) to your
-> server's real callback URL and register the same URL with Trakt. See
-> **Settings** below.
+> on your Trakt API app must match the one Phlix sends, byte for byte. There
+> is no built-in default: with no `redirect_uri` configured the plugin logs a
+> warning and **refuses to build the authorize URL or exchange the code** —
+> it no longer substitutes the historic `https://localhost/...` placeholder,
+> which matched no real Trakt app registration and only failed the ceremony
+> after the user had already authenticated. Set `TRAKT_REDIRECT_URI` (or the
+> `trakt.redirect_uri` admin setting) to your server's real callback URL and
+> register the same URL with Trakt. The value must be an absolute `https://`
+> URL with a host, and it may not carry userinfo or a fragment; a malformed
+> one is rejected at startup rather than mid-ceremony. See **Settings** below.
 
 ### Authorizing Trakt
 
@@ -539,11 +541,21 @@ name themselves and need no action beyond what the line already says:
   `trakt.client_secret` admin keys (they take precedence) or set the
   `TRAKT_CLIENT_ID` / `TRAKT_CLIENT_SECRET` environment variables, then
   restart the host or re-toggle the plugin.
-- **`operator config has no redirect_uri; falling back to the built-in
-  default`** — the callback is the historic `https://localhost/...`
-  placeholder, which cannot match a real Trakt app registration on any other
-  host; the exchange fails at Trakt, not here. See the `redirect_uri`
-  warning under **Install**.
+- **`operator config has no redirect_uri; the OAuth authorize and code-exchange
+  legs stay refused until one is configured`** — there is no built-in default
+  to fall back on any more, so the ceremony is gated at the front instead of
+  failing at Trakt after the user authenticates. Set `TRAKT_REDIRECT_URI` /
+  `trakt.redirect_uri` to the callback registered with your Trakt app; the
+  plugin itself stays enabled and every already-linked account keeps
+  scrobbling and syncing (only the authorize and code-exchange legs need a
+  callback). See the `redirect_uri` warning under **Install**.
+- **`operator config was rejected by URL admission; Trakt OAuth API client was
+  not initialized`** — the configured `redirect_uri` (or, if one is ever wired,
+  the API base URL) broke the shape law: not absolute `https://`, no host,
+  userinfo or a fragment embedded, a control character, a base outside
+  `trakt.tv`, or a base with a query or trailing slash. The message names the
+  field and the reason. The plugin runs inert on this path exactly as it does
+  with missing credentials — nothing dials a host the operator never chose.
 - **HTTP 429** responses are logged with the parsed `Retry-After` hint, and
   the hint opens a process-wide defer window: scheduled pulls, on-demand
   pulls and history pushes defer during it, queued completions replay on the

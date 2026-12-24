@@ -19,10 +19,20 @@ final class TraktApiTest extends TestCase
     private const CLIENT_ID = 'test-client-id';
     private const CLIENT_SECRET = 'test-client-secret';
 
+    /**
+     * A shaped, admitted OAuth callback.
+     *
+     * S-trakt-040 (finding trakt-042) removed the built-in localhost
+     * default, so the authorize and code-exchange legs now require a
+     * configured value; tests that exercise those legs pass this one
+     * explicitly instead of relying on a fallback that no longer exists.
+     */
+    private const REDIRECT_URI = 'https://cfg.example/api/v1/oauth/trakt/callback';
+
     public function testGetAuthUrlContainsExpectedParams(): void
     {
         $http = new MockHttpClient();
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $state = 'test-state-12345';
         $codeVerifier = 'test-code-verifier';
@@ -51,7 +61,7 @@ final class TraktApiTest extends TestCase
         $expectedChallenge = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
 
         $http = new MockHttpClient();
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $authUrl = $api->getAuthUrl('state-xyz', $verifier);
 
@@ -75,7 +85,7 @@ final class TraktApiTest extends TestCase
         $http = new MockHttpClient([
             ['access_token' => 'new-access', 'refresh_token' => 'new-refresh', 'expires_in' => 3600]
         ]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $result = $api->exchangeCode('auth-code', 'code-verifier');
 
@@ -142,7 +152,7 @@ final class TraktApiTest extends TestCase
     public function testExchangeCodeThrowsOnError(): void
     {
         $http = new MockHttpClient([['error' => 'invalid_grant', 'error_description' => 'Code expired']]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $this->expectException(TraktApiException::class);
         $api->exchangeCode('auth-code', 'code-verifier');
@@ -165,7 +175,7 @@ final class TraktApiTest extends TestCase
     public function testExchangeCodeBoundsLongErrorDescription(): void
     {
         $http = new MockHttpClient([['error' => 'invalid_grant', 'error_description' => str_repeat('d', 5_000)]]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         try {
             $api->exchangeCode('auth-code', 'code-verifier');
@@ -198,7 +208,7 @@ final class TraktApiTest extends TestCase
     public function testExchangeCodeThrowsOnFieldlessTwoHundred(): void
     {
         $http = new MockHttpClient([[]]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $this->expectException(TraktApiException::class);
         $this->expectExceptionMessageMatches('/without access_token/');
@@ -208,7 +218,7 @@ final class TraktApiTest extends TestCase
     public function testExchangeCodeThrowsWhenRefreshTokenMissing(): void
     {
         $http = new MockHttpClient([['access_token' => 'only-access']]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $this->expectException(TraktApiException::class);
         $this->expectExceptionMessageMatches('/without access_token\/refresh_token/');
@@ -452,7 +462,7 @@ final class TraktApiTest extends TestCase
         $http = new MockHttpClient([
             ['access_token' => 'a', 'refresh_token' => 'b', 'expires_in' => 3600]
         ]);
-        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
 
         $api->exchangeCode('auth-code', 'code-verifier');
 
@@ -1251,6 +1261,11 @@ final class TraktApiTest extends TestCase
      * Finding 038: the base-URL seam redirects the API surface (every token,
      * scrobble, history and ratings call) while the OAuth authorize PAGE
      * host stays public — a sandbox must never capture a browser redirect.
+     *
+     * S-trakt-040 (finding trakt-043) added the admission law this shape
+     * needs: a base outside trakt.tv is only accepted with the explicit
+     * override flag, so the seam cannot be pointed at an arbitrary origin by
+     * a string that slipped into a constructor.
      */
     public function testBaseUrlSeamRedirectsApiSurfaceButNeverAuthorize(): void
     {
@@ -1266,7 +1281,10 @@ final class TraktApiTest extends TestCase
             self::CLIENT_ID,
             self::CLIENT_SECRET,
             new NullLogger(),
-            baseUrl: 'https://sandbox.example'
+            self::REDIRECT_URI,
+            'https://sandbox.example',
+            null,
+            true,
         );
 
         $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
@@ -1301,6 +1319,292 @@ final class TraktApiTest extends TestCase
 
         $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
         $this->assertSame('https://api.trakt.tv/scrobble/stop', $http->lastUrl);
+    }
+
+    // --- S-trakt-040: URL admission (findings trakt-042, trakt-043, trakt-066) ---
+
+    /**
+     * Finding trakt-042, acceptance clause 1: the authorize-URL build refuses
+     * without a configured redirect_uri. On the parent this is RED — the
+     * client silently substituted `https://localhost/api/v1/oauth/trakt/
+     * callback`, a URL that matches no real Trakt app registration, so the
+     * user authenticated and Trakt rejected the code afterwards.
+     */
+    public function testGetAuthUrlRefusesWithoutAConfiguredRedirectUri(): void
+    {
+        $http = new MockHttpClient();
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessageMatches('/without a configured redirect_uri/');
+
+        $api->getAuthUrl('state-1', 'verifier-1');
+    }
+
+    /**
+     * The refusal must not leak a placeholder into a partial URL: nothing is
+     * built, and no localhost value exists anywhere to be found.
+     */
+    public function testUnconfiguredRedirectUriNeverReachesTheWireAsALocalhostValue(): void
+    {
+        $http = new MockHttpClient();
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        try {
+            $api->getAuthUrl('state-1', 'verifier-1');
+            $this->fail('Expected TraktApiException');
+        } catch (TraktApiException $e) {
+            $this->assertStringNotContainsString('localhost', $e->getMessage());
+        }
+
+        $this->assertSame('', $http->lastUrl, 'the refusal sends nothing');
+    }
+
+    /**
+     * Finding trakt-042: the code exchange needs the same value Trakt matched
+     * at authorize time, so it refuses too. The refresh leg deliberately does
+     * NOT — it never needed a callback, and refusing it would break every
+     * already-linked install that has no redirect_uri configured.
+     */
+    public function testExchangeCodeRefusesWithoutAConfiguredRedirectUri(): void
+    {
+        $http = new MockHttpClient([['access_token' => 'a', 'refresh_token' => 'b']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessageMatches('/authorization-code exchange/');
+
+        $api->exchangeCode('auth-code', 'code-verifier');
+    }
+
+    public function testRefreshAccessTokenWorksWithoutAConfiguredRedirectUri(): void
+    {
+        $http = new MockHttpClient([['access_token' => 'a', 'refresh_token' => 'b', 'expires_in' => 3600]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->refreshAccessToken('old-refresh-token');
+
+        $this->assertSame('a', $result['access_token']);
+        $this->assertArrayNotHasKey(
+            'redirect_uri',
+            $http->lastData,
+            'an unconfigured callback is absent from the body, never the old placeholder'
+        );
+    }
+
+    /**
+     * ...and a configured one still rides the refresh body byte-ident, in the
+     * historic key order, so linked installs see no wire change.
+     */
+    public function testRefreshAccessTokenStillSendsAConfiguredRedirectUri(): void
+    {
+        $http = new MockHttpClient([['access_token' => 'a', 'refresh_token' => 'b', 'expires_in' => 3600]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
+
+        $api->refreshAccessToken('old-refresh-token');
+
+        $this->assertSame(self::REDIRECT_URI, $http->lastData['redirect_uri'] ?? null);
+        $this->assertSame(
+            ['refresh_token', 'client_id', 'client_secret', 'redirect_uri', 'grant_type'],
+            array_keys($http->lastData),
+            'the wire shape must not drift'
+        );
+    }
+
+    /**
+     * Finding trakt-043, acceptance clause 2: the base-URL seam is https plus
+     * a trakt.tv allowlist. Any other origin has to be asked for by name.
+     *
+     * @param array{0: string, 1: string} $case [url, reason]
+     */
+    #[DataProvider('rejectedBaseUrlProvider')]
+    public function testBaseUrlSeamRejectsHostsOutsideTheTraktAllowlist(string $url, string $reason): void
+    {
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessageMatches('/' . $reason . '/');
+
+        new TraktApi(
+            new MockHttpClient(),
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            null,
+            $url,
+        );
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function rejectedBaseUrlProvider(): array
+    {
+        return [
+            'plain http' => ['http://api.trakt.tv', 'https'],
+            // The bypass this finding is about: a suffix that only LOOKS like
+            // the allowlisted domain.
+            'lookalike suffix, no dot boundary' => ['https://evil-trakt.tv', 'not a trakt\.tv host'],
+            'prefix of the real domain' => ['https://trakt.tv.example.com', 'not a trakt\.tv host'],
+            'unrelated host' => ['https://attacker.invalid', 'not a trakt\.tv host'],
+            'userinfo smuggling' => ['https://u:p@trakt.tv', 'userinfo'],
+            'query on the base' => ['https://api.trakt.tv/?token=x', 'query'],
+            'trailing slash' => ['https://api.trakt.tv/', 'trailing slash'],
+            'relative value' => ['/oauth/token', 'https'],
+            'embedded newline (log forgery)' => ["https://api.trakt.tv\nINJECTED", 'control character'],
+        ];
+    }
+
+    /**
+     * The allowlist is the apex domain and its subdomains, case-folded, and
+     * an admitted value passes through untouched.
+     */
+    public function testTraktSubdomainsAreAdmittedWithoutTheOverrideFlag(): void
+    {
+        foreach (['https://api.trakt.tv', 'https://trakt.tv', 'https://API.Trakt.TV'] as $url) {
+            $http = new MockHttpClient([['action' => 'stop']]);
+            $api = new TraktApi(
+                $http,
+                self::CLIENT_ID,
+                self::CLIENT_SECRET,
+                new NullLogger(),
+                null,
+                $url,
+            );
+
+            $api->scrobbleStop($this->makeMovieItem(), 50.0, 'tok');
+
+            $this->assertSame($url . '/scrobble/stop', $http->lastUrl);
+        }
+    }
+
+    /**
+     * The override flag is what makes a non-Trakt base legal, and it changes
+     * nothing else: the authorize host stays public (finding 038's boundary
+     * still holds) and the value is admitted verbatim.
+     */
+    public function testOverrideFlagAdmitsASandboxBaseAndStillNeverMovesAuthorize(): void
+    {
+        $http = new MockHttpClient([['action' => 'stop']]);
+        $api = new TraktApi(
+            $http,
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            self::REDIRECT_URI,
+            'https://sandbox.example',
+            null,
+            true,
+        );
+
+        $api->scrobbleStop($this->makeMovieItem(), 50.0, 'tok');
+        $this->assertSame('https://sandbox.example/scrobble/stop', $http->lastUrl);
+        $this->assertStringContainsString('https://trakt.tv/oauth/authorize?', $api->getAuthUrl('s', 'v'));
+    }
+
+    /**
+     * A rejected base must not degrade to the default: silently ignoring an
+     * override would send a test double's (or a proxy's) traffic to the real
+     * API, which is the opposite of what the operator asked for.
+     */
+    public function testRejectedBaseUrlDoesNotFallBackToThePublicHost(): void
+    {
+        $http = new MockHttpClient();
+
+        try {
+            new TraktApi(
+                $http,
+                self::CLIENT_ID,
+                self::CLIENT_SECRET,
+                new NullLogger(),
+                null,
+                'https://attacker.invalid',
+            );
+            $this->fail('Expected TraktApiException');
+        } catch (TraktApiException $e) {
+            $this->assertStringContainsString('attacker.invalid', $e->getMessage());
+        }
+
+        $this->assertSame('', $http->lastUrl);
+    }
+
+    /**
+     * Finding trakt-066, acceptance clause 3: redirect_uri admission validates
+     * SHAPE. On the parent any non-empty string was accepted and a malformed
+     * one failed only deep in the upstream ceremony.
+     */
+    #[DataProvider('rejectedRedirectUriProvider')]
+    public function testRedirectUriAdmissionRejectsMalformedValues(string $url, string $reason): void
+    {
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessageMatches('/' . $reason . '/');
+
+        new TraktApi(
+            new MockHttpClient(),
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            $url,
+        );
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function rejectedRedirectUriProvider(): array
+    {
+        return [
+            'plain http' => ['http://phlix.invalid/callback', 'https'],
+            'not a URL at all' => ['/api/v1/oauth/trakt/callback', 'https'],
+            'no host' => ['https:///', 'parseable'],
+            'userinfo' => ['https://admin:pw@phlix.invalid/cb', 'userinfo'],
+            'fragment (RFC 6749 3.1.2.3)' => ['https://phlix.invalid/cb#state', 'fragment'],
+            'embedded CR (header forgery)' => ["https://phlix.invalid/cb\rINJECTED", 'control character'],
+            'surrounding whitespace' => [' https://phlix.invalid/cb ', 'control character'],
+        ];
+    }
+
+    /**
+     * A shaped callback on a non-Trakt host is ADMITTED: the redirect URI
+     * names the operator's own server, so the Trakt allowlist law belongs to
+     * the base URL only — applying it here would reject every real install.
+     */
+    public function testRedirectUriOnTheOperatorsOwnHostIsAdmitted(): void
+    {
+        $http = new MockHttpClient();
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger(), self::REDIRECT_URI);
+
+        $authUrl = $api->getAuthUrl('state-1', 'verifier-1');
+
+        $this->assertStringContainsString(rawurlencode(self::REDIRECT_URI), $authUrl);
+    }
+
+    /**
+     * A query is legal on a callback (some hosts route by it), so the shape
+     * law must not reject one — the two fields share the shape helper but not
+     * the base-URL extras.
+     */
+    public function testRedirectUriMayCarryAQuery(): void
+    {
+        $api = new TraktApi(
+            new MockHttpClient(),
+            self::CLIENT_ID,
+            self::CLIENT_SECRET,
+            new NullLogger(),
+            'https://phlix.invalid/cb?user=42',
+        );
+
+        $this->assertStringContainsString('user%3D42', $api->getAuthUrl('s', 'v'));
+    }
+
+    /**
+     * Structural pin: the placeholder constant is gone, so no future edit can
+     * reintroduce a default the ceremony would fall back to.
+     */
+    public function testThereIsNoBuiltInRedirectUriDefaultLeftToDrift(): void
+    {
+        $this->assertFalse(
+            (new \ReflectionClass(TraktApi::class))->hasConstant('DEFAULT_REDIRECT_URI'),
+            'finding trakt-042: the localhost placeholder default must stay deleted'
+        );
     }
 
     /**
