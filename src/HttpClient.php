@@ -89,6 +89,33 @@ class HttpClient implements HttpClientInterface
     public const ASYNC_CONNECT_TIMEOUT_OPTION = 'connect_timeout';
 
     /**
+     * trakt-034 (S-trakt-033): the per-request option workerman/http-client
+     * reads to route the async connection through an operator egress proxy.
+     *
+     * The name is the vendor's own, not an invention: Request::connect()
+     * feeds $this->options['proxy'] through ProxyHelper::applyProxyToContext()
+     * before the socket is built, and Client hands the same per-request value
+     * to ConnectionPool::fetch() as the pool-key salt, so a proxied
+     * connection can never be recycled into a direct call's slot (or the
+     * reverse). The name plus its consumption are pinned against the vendored
+     * source by HttpClientAsyncTest::testProxyOptionNameIsPinnedToVendorSource
+     * — the trakt-013 guard shape: a key the vendor never reads is
+     * decoration, not enforcement.
+     */
+    public const ASYNC_PROXY_OPTION = 'proxy';
+
+    /**
+     * trakt-034 (S-trakt-033): the documented operator env var naming the
+     * egress proxy. Read through {@see TraktOperatorConfig::envValue()} —
+     * the same three-channel helper as every other operator value
+     * (getenv(), then $_ENV, then $_SERVER; an empty value counts as unset)
+     * — and mirrored in {@see TraktOperatorConfig::ENV_KEY_MAP} so the
+     * config-array shape carries the resolved posture; the two names are
+     * pinned equal by HttpClientTest.
+     */
+    public const PROXY_ENV_VAR = 'TRAKT_HTTP_PROXY';
+
+    /**
      * Ghost callbacks refused after an abandoned async wait (trakt-052).
      *
      * A wait that times out leaves its continuation dead but the pooled
@@ -492,6 +519,20 @@ class HttpClient implements HttpClientInterface
             $options['data'] = $body;
         }
 
+        // trakt-034 (S-trakt-033): honor the operator egress proxy on this
+        // leg too. The key is the vendor's own per-request 'proxy' option
+        // (ASYNC_PROXY_OPTION, pinned against the vendored source);
+        // Request::connect() routes it through ProxyHelper before the socket
+        // is built, and Client passes the same value as the pool-key salt,
+        // so a proxied connection is never recycled into a direct call's
+        // slot. The strict ssl context above rides unchanged — the proxy is
+        // a CONNECT tunnel, not a TLS termination point, so peer
+        // verification still names api.trakt.tv.
+        $proxy = $this->operatorProxy();
+        if ($proxy !== null) {
+            $options[self::ASYNC_PROXY_OPTION] = $proxy;
+        }
+
         $client->request($url, $options);
 
         // Cooperative wait against a monotonic deadline: yields to the event
@@ -843,6 +884,26 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
+     * The operator's egress proxy, or null when this install dials direct.
+     *
+     * trakt-034 (S-trakt-033): a deployment behind a required egress proxy
+     * could never reach api.trakt.tv — neither transport honored proxy
+     * configuration. The value is read from {@see self::PROXY_ENV_VAR}
+     * through the same operator-env helper as every other operator setting
+     * (three channels, empty counts as unset), and is resolved PER DIAL so
+     * the two transports stay honest under the same posture. The accepted
+     * syntax is libcurl's: `[scheme://]host[:port]` — `http://`, `socks5://`
+     * and `socks4://` schemes for the curl leg; the async vendor's
+     * ProxyHelper parses `http://` and `socks5://` (with optional
+     * `user:pass@`) and anything else it cannot parse falls back to a plain
+     * HTTP proxy on the given host:port.
+     */
+    private function operatorProxy(): ?string
+    {
+        return TraktOperatorConfig::envValue(self::PROXY_ENV_VAR);
+    }
+
+    /**
      * The blocking-curl transport option set minus per-call callbacks.
      *
      * Extracted for S-trakt-05 (phlix-trakt-006): unit tests capture the
@@ -857,7 +918,7 @@ class HttpClient implements HttpClientInterface
      */
     private function curlBaseOptions(array $requestHeaders): array
     {
-        return [
+        $options = [
             CURLOPT_TIMEOUT => $this->timeout,
             // phlix-trakt-006 (S-trakt-05): bound the connect phase on its
             // own so a black-holed peer fails in CONNECT_TIMEOUT_SECONDS
@@ -880,6 +941,20 @@ class HttpClient implements HttpClientInterface
             CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
         ];
+
+        // trakt-034 (S-trakt-033): honor the operator egress proxy on the
+        // blocking leg. The TLS pins above are NOT relaxed by this: cURL
+        // issues CONNECT to the proxy and then completes a normal verified
+        // TLS handshake with api.trakt.tv end-to-end, so a proxy that
+        // presents its own certificate still dies at VERIFYPEER/VERIFYHOST.
+        // When the env var is unset the option is simply absent — the
+        // documented direct-egress posture (see README) stays the default.
+        $proxy = $this->operatorProxy();
+        if ($proxy !== null) {
+            $options[CURLOPT_PROXY] = $proxy;
+        }
+
+        return $options;
     }
 
     /**

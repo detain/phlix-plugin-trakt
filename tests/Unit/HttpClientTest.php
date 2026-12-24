@@ -8,6 +8,7 @@ use Phlix\Plugins\Scrobbler\Trakt\HttpClient;
 use Phlix\Plugins\Scrobbler\Trakt\RemoteText;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
+use Phlix\Plugins\Scrobbler\Trakt\TraktOperatorConfig;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -36,6 +37,50 @@ use PHPUnit\Framework\TestCase;
  */
 final class HttpClientTest extends TestCase
 {
+    /**
+     * trakt-034 (S-trakt-033): the operator proxy env var is read PER DIAL,
+     * so every test in this file runs with it quarantined — a developer
+     * shell or CI export must never flip the direct-egress pins, and a
+     * value published by one test must never leak into the next. Same
+     * snapshot/replay discipline as TraktLoadConfigRoutingTest.
+     *
+     * @var array<string, string|false>
+     */
+    private array $envSnapshot = [];
+
+    protected function setUp(): void
+    {
+        $this->envSnapshot = [];
+
+        $name = HttpClient::PROXY_ENV_VAR;
+        $this->envSnapshot[$name] = getenv($name);
+        putenv($name);
+        unset($_ENV[$name], $_SERVER[$name]);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->envSnapshot as $name => $value) {
+            if ($value === false) {
+                putenv($name);
+            } else {
+                putenv($name . '=' . $value);
+            }
+
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+
+        $this->envSnapshot = [];
+    }
+
+    /**
+     * Publish a value on the getenv channel for the duration of one test.
+     */
+    private function setProxyEnv(string $value): void
+    {
+        putenv(HttpClient::PROXY_ENV_VAR . '=' . $value);
+    }
+
     /**
      * Invoke the private status -> result mapping directly.
      *
@@ -864,6 +909,96 @@ final class HttpClientTest extends TestCase
             $options[CURLOPT_ACCEPT_ENCODING],
             'the empty value is the all-supported-encodings negotiation form'
         );
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): with no TRAKT_HTTP_PROXY set, the blocking
+     * leg carries NO proxy option at all — direct egress is the default the
+     * README discloses, and it must stay option-absent rather than an empty
+     * string libcurl could read as a blank proxy directive.
+     */
+    public function testCurlBaseOptionsCarryNoProxyOptionWhenEnvIsUnset(): void
+    {
+        $client = new HttpClient(timeout: 15);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, []);
+
+        $this->assertArrayNotHasKey(
+            CURLOPT_PROXY,
+            $options,
+            'an unset TRAKT_HTTP_PROXY must leave CURLOPT_PROXY absent, not blank'
+        );
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): a set TRAKT_HTTP_PROXY propagates to
+     * CURLOPT_PROXY on the blocking leg — the option-propagation half of the
+     * acceptance. Captured from the extracted seam, no socket needed.
+     */
+    public function testCurlBaseOptionsHonorTheOperatorProxyEnv(): void
+    {
+        $this->setProxyEnv('http://proxy.internal:3128');
+
+        $client = new HttpClient(timeout: 15);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, []);
+
+        $this->assertSame(
+            'http://proxy.internal:3128',
+            $options[CURLOPT_PROXY] ?? null,
+            'the documented env var must reach CURLOPT_PROXY verbatim'
+        );
+        // The proxy is a CONNECT tunnel, not a TLS termination point: the
+        // verification pins ride unchanged, so a proxy presenting its own
+        // certificate still fails the handshake.
+        $this->assertTrue($options[CURLOPT_SSL_VERIFYPEER], 'VERIFYPEER survives the proxy');
+        $this->assertSame(2, $options[CURLOPT_SSL_VERIFYHOST], 'VERIFYHOST survives the proxy');
+        $this->assertSame(CURLPROTO_HTTPS, $options[CURLOPT_PROTOCOLS]);
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): an EMPTY TRAKT_HTTP_PROXY is "unset", not
+     * "proxy to nothing" — the same half-populated-deployment law the
+     * credential env tier applies (TraktOperatorConfig::envValue).
+     */
+    public function testEmptyOperatorProxyEnvValueCountsAsUnset(): void
+    {
+        $this->setProxyEnv('');
+
+        $client = new HttpClient(timeout: 15);
+        $reflection = new \ReflectionMethod(HttpClient::class, 'curlBaseOptions');
+        $reflection->setAccessible(true);
+
+        /** @var array<int|string, mixed> $options */
+        $options = $reflection->invoke($client, []);
+
+        $this->assertArrayNotHasKey(
+            CURLOPT_PROXY,
+            $options,
+            'an empty TRAKT_HTTP_PROXY must not blank the direct-egress posture'
+        );
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): the transport and the operator config tier
+     * must never drift on the name — the README documents ONE variable, and
+     * these two constants are its only two code sites.
+     */
+    public function testProxyEnvVarNameIsSharedWithTheOperatorConfigTier(): void
+    {
+        $this->assertSame('TRAKT_HTTP_PROXY', HttpClient::PROXY_ENV_VAR);
+        $this->assertArrayHasKey(
+            HttpClient::PROXY_ENV_VAR,
+            TraktOperatorConfig::ENV_KEY_MAP,
+            'the transport reads the same documented name the env tier carries'
+        );
+        $this->assertSame('http_proxy', TraktOperatorConfig::ENV_KEY_MAP[HttpClient::PROXY_ENV_VAR]);
     }
 
     /**

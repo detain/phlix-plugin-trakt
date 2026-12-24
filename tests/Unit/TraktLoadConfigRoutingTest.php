@@ -56,6 +56,9 @@ final class TraktLoadConfigRoutingTest extends TestCase
         'TRAKT_REDIRECT_URI',
         'TRAKT_TOKEN_ENCRYPTION_KEY',
         'TRAKT_SYNC_INTERVAL',
+        // trakt-034 (S-trakt-033): now part of ENV_KEY_MAP, so the env tier
+        // reads it — a host export must not leak into these pins either.
+        'TRAKT_HTTP_PROXY',
     ];
 
     /**

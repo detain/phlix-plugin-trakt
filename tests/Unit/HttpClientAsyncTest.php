@@ -40,6 +40,15 @@ use Workerman\Http\Response;
  */
 final class HttpClientAsyncTest extends TestCase
 {
+    /**
+     * trakt-034 (S-trakt-033): the async leg reads the operator proxy env
+     * per dial, so quarantine it file-wide — a host export must never flip
+     * the no-proxy pins and one test's value must never leak into the next.
+     *
+     * @var array<string, string|false>
+     */
+    private array $envSnapshot = [];
+
     protected function setUp(): void
     {
         // Force the async branch: the gate (asyncTransportUsable) requires a
@@ -48,6 +57,12 @@ final class HttpClientAsyncTest extends TestCase
         WorkerContext::$inCoroutine = true;
         EventLoopTls::$swooleLoopActive = false;
         Client::reset();
+
+        $this->envSnapshot = [];
+        $name = HttpClient::PROXY_ENV_VAR;
+        $this->envSnapshot[$name] = getenv($name);
+        putenv($name);
+        unset($_ENV[$name], $_SERVER[$name]);
     }
 
     protected function tearDown(): void
@@ -58,6 +73,18 @@ final class HttpClientAsyncTest extends TestCase
         WorkerContext::$inCoroutine = false;
         EventLoopTls::$swooleLoopActive = false;
         Client::reset();
+
+        foreach ($this->envSnapshot as $name => $value) {
+            if ($value === false) {
+                putenv($name);
+            } else {
+                putenv($name . '=' . $value);
+            }
+
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+
+        $this->envSnapshot = [];
     }
 
     // --- PG-125: the gate itself -----------------------------------------------
@@ -713,6 +740,121 @@ final class HttpClientAsyncTest extends TestCase
 
         // Our constant IS the vendor key.
         $this->assertSame('connect_timeout', HttpClient::ASYNC_CONNECT_TIMEOUT_OPTION);
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): with no TRAKT_HTTP_PROXY set, the async
+     * request carries NO 'proxy' option — the vendor reads
+     * $options['proxy'] ?? '', and the option-absent shape is the documented
+     * direct-egress default.
+     */
+    public function testAsyncRequestCarriesNoProxyOptionWhenEnvIsUnset(): void
+    {
+        Client::$responses['https://api.trakt.tv/users/me'] = [
+            'status' => 200,
+            'headers' => [],
+            'body' => '{}',
+        ];
+
+        (new HttpClient(timeout: 1))->get('https://api.trakt.tv/users/me');
+
+        $this->assertArrayNotHasKey(
+            HttpClient::ASYNC_PROXY_OPTION,
+            Client::$lastRequest['options'],
+            'an unset TRAKT_HTTP_PROXY must leave the proxy option absent (trakt-034)'
+        );
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): a set TRAKT_HTTP_PROXY propagates as the
+     * vendor's per-request 'proxy' option on every async dial — the
+     * option-propagation half of the acceptance. The strict TLS context
+     * still rides the client config unchanged: the proxy is a CONNECT
+     * tunnel, so peer verification keeps naming api.trakt.tv.
+     */
+    public function testAsyncRequestHonorsTheOperatorProxyEnv(): void
+    {
+        putenv(HttpClient::PROXY_ENV_VAR . '=socks5://proxy.internal:1080');
+
+        Client::$responses['https://api.trakt.tv/users/me'] = [
+            'status' => 200,
+            'headers' => [],
+            'body' => '{}',
+        ];
+
+        (new HttpClient(timeout: 1))->get('https://api.trakt.tv/users/me');
+
+        $this->assertSame(
+            'socks5://proxy.internal:1080',
+            Client::$lastRequest['options'][HttpClient::ASYNC_PROXY_OPTION] ?? null,
+            'the documented env var must reach the vendor proxy option verbatim'
+        );
+        $ssl = Client::$lastConfig['context']['ssl'] ?? null;
+        $this->assertIsArray($ssl);
+        $this->assertTrue($ssl['verify_peer'], 'proxying must not relax peer verification');
+        $this->assertSame('api.trakt.tv', $ssl['peer_name']);
+    }
+
+    /**
+     * trakt-034 (S-trakt-033): vendor-constant bump guard, the trakt-013
+     * shape — passing a key the vendor never reads is decoration, not
+     * enforcement. Pin that the vendored Request.php actually consumes
+     * $this->options['proxy'] (connect() feeds it to ProxyHelper) and that
+     * Client.php salts the pool key with the same per-request value, then
+     * pin our constant to that name.
+     */
+    public function testProxyOptionNameIsPinnedToVendorSource(): void
+    {
+        $requestPhp = $this->upstreamHttpVendorRequestFile();
+        $requestSource = (string) file_get_contents($requestPhp);
+
+        // Shape 1: connect() consumes the per-request proxy option through
+        // ProxyHelper before the AsyncTcpConnection is built.
+        $this->assertMatchesRegularExpression(
+            '/function\s+connect\b.*?applyProxyToContext\([^;]*\$this->options\[\'proxy\'\]/s',
+            $requestSource,
+            "workerman/http-client Request.php no longer feeds options['proxy'] into the connect"
+            . ' context — the key our proxy law rides on has drifted; re-read the vendor'
+        );
+
+        // Shape 2: the pooled path salts the connection key with the same
+        // option, so a proxied connection cannot be recycled into a direct
+        // call's slot.
+        $clientPhp = $this->upstreamHttpVendorClientFile();
+        $clientSource = (string) file_get_contents($clientPhp);
+        $this->assertMatchesRegularExpression(
+            '/->fetch\([^;]*\$task\[\'options\'\]\[\'proxy\'\]/s',
+            $clientSource,
+            "workerman/http-client Client.php no longer passes options['proxy'] to"
+            . ' ConnectionPool::fetch — proxied and direct connections could share a pool slot'
+        );
+
+        // Our constant IS the vendor key.
+        $this->assertSame('proxy', HttpClient::ASYNC_PROXY_OPTION);
+    }
+
+    private function upstreamHttpVendorClientFile(): string
+    {
+        $candidates = [];
+
+        $env = getenv('PHLIX_UPSTREAM_VENDOR');
+        if (is_string($env) && $env !== '') {
+            $candidates[] = $env;
+        }
+        // Sibling checkout of the host, as it sits in the estate workspace.
+        $candidates[] = \dirname(__DIR__, 3) . '/phlix-server/vendor';
+
+        foreach ($candidates as $dir) {
+            $file = realpath($dir . '/workerman/http-client/src/Client.php');
+            if ($file !== false && is_file($file)) {
+                return $file;
+            }
+        }
+
+        $this->markTestSkipped(
+            'no upstream workerman/http-client vendor tree reachable (set PHLIX_UPSTREAM_VENDOR or check'
+            . ' out phlix-server beside this plugin); the CI coroutine leg of S-trakt-028 provides one.'
+        );
     }
 
     private function upstreamHttpVendorConnectionPoolFile(): string

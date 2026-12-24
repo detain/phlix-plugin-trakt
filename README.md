@@ -312,6 +312,46 @@ data dir cannot be created, the gate fails closed, and the operator must set
 `TRAKT_TOKEN_REFRESH_LOCK` to a writable path every worker can reach (for
 example under `/var/phlix`).
 
+## Network egress: proxy, DNS and IPv6 posture
+
+Both HTTP transports (the coroutine async leg and the blocking cURL leg)
+dial `api.trakt.tv` directly by default. **An install whose network
+requires an egress proxy must set `TRAKT_HTTP_PROXY`** — without it every
+Trakt call fails at connect time, and the failure reads as a plain
+transport error, not as "a proxy is required":
+
+- **`TRAKT_HTTP_PROXY`** — the proxy endpoint, in libcurl's
+  `[scheme://]host[:port]` form, for example `http://proxy.internal:3128`
+  or `socks5://proxy.internal:1080`. Read through the same env helper as
+  every other operator value (`getenv()`, then `$_ENV`, then `$_SERVER`;
+  an empty value counts as unset, i.e. direct egress) and applied to
+  **every** request on both transports: `CURLOPT_PROXY` on the blocking
+  leg, the vendored http-client's per-request `proxy` option on the async
+  leg. The async vendor accepts `http://` and `socks5://` schemes (with
+  optional `user:pass@` credentials); an `https://` proxy URL is rejected
+  by the vendor, and a scheme it cannot parse surfaces as a connection
+  error.
+
+Proxying does **not** relax the TLS law. The proxy is a tunnel, not a
+termination point: certificate verification stays fully on
+(`CURLOPT_SSL_VERIFYPEER`/`VERIFYHOST=2`; `verify_peer`/`verify_peer_name`
+with `peer_name` pinned to the real API host on the async leg), so a proxy
+presenting its own certificate fails the handshake loudly. The HTTPS-only
+scheme guard, the redirect kill (`max_redirect=0` / `allow_redirects
+max=0`) and the response-body ceiling all apply unchanged through a proxy.
+
+**DNS and address-family posture:** the plugin resolves the peer hostname
+at connect time through the system resolver on both legs — libcurl on the
+blocking leg (which follows the host's IPv4/IPv6 configuration, including
+Happy Eyeballs where the build supports it), PHP's stream layer on the
+async leg. There is no DNS-over-TLS, no address pinning and no forced
+address family: the TLS pins name the peer **host**, not an IP, so an
+IPv4-only, IPv6-only or dual-stack network all work as long as the
+resolver answers. A resolution failure surfaces as a transport error
+(`cURL error: …` / the async error callback), is bounded by the
+`RemoteText` log-hygiene law, and is retried only at the caller's backoff
+— the client itself never re-sends.
+
 ## Unlinking, and what happens to the credential upstream
 
 Pressing **Disconnect** on the admin Services page clears the stored

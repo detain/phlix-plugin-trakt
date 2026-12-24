@@ -106,7 +106,11 @@ final class TraktOperatorConfig
      * ({@see TraktSettings::$syncIntervalMinutes}), same law as the admin
      * map above. Added by phlix-trakt-003: the plugin's file path is dead in
      * vendored installs, so the environment is read HERE, not only inside a
-     * host file that never loads there.
+     * host file that never loads there. `TRAKT_HTTP_PROXY` is trakt-034
+     * (S-trakt-033): the operator egress-proxy posture, consumed per dial by
+     * HttpClient on BOTH transports ({@see HttpClient::PROXY_ENV_VAR} pins
+     * the name); unlike the credentials it is never an admin setting, so it
+     * lives in the env tier only.
      *
      * @var array<string, string>
      */
@@ -115,6 +119,7 @@ final class TraktOperatorConfig
         'TRAKT_CLIENT_SECRET'         => 'client_secret',
         'TRAKT_REDIRECT_URI'          => 'redirect_uri',
         'TRAKT_TOKEN_ENCRYPTION_KEY'  => 'token_encryption_key',
+        'TRAKT_HTTP_PROXY'            => 'http_proxy',
     ];
 
     /**
