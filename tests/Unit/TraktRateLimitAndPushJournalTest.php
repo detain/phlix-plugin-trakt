@@ -525,7 +525,7 @@ final class TraktRateLimitAndPushJournalTest extends TraktTestCase
 
         $sync = new TraktHistorySync($api, $watchHistory, $settings, $db, $logger);
 
-        $this->assertFalse($sync->syncPhlixToTrakt('mi-push', '2026-12-01T12:00:00', 123));
+        $this->assertFalse($sync->syncPhlixToTrakt('default', 'mi-push', '2026-12-01T12:00:00', 123));
         $this->assertTrue(TraktPlugin::rateLimitActive());
 
         $context = $this->logContext($logs, 'warning', 'Trakt history sync: push rate limited; window noted');
@@ -1274,6 +1274,7 @@ final class TraktRateLimitAndPushJournalTest extends TraktTestCase
         $seam->method('syncPhlixToTrakt')
             ->willReturnCallback(
                 function (
+                    string $profileId,
                     string $id,
                     string $watchedAt,
                     ?int $duration

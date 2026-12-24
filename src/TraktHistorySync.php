@@ -69,10 +69,10 @@ class TraktHistorySync
      * restart is a full pull again, which is exactly what every walk was
      * before this law existed.
      *
-     * Keyed by username only: every current pull call site passes
-     * DEFAULT_PROFILE_ID, so all profiles ride one account's watermark.
-     * Sound for today's single-profile sync; a future multi-profile pull
-     * must key by (profile, username) instead.
+     * Keyed by username only: the watermark tracks the ONE connected Trakt
+     * account's history, whichever Phlix profile row the pull writes.
+     * Sound for today's single-account sync; a future multi-account pull
+     * must key by (account, username) instead.
      *
      * @var array<string, int>
      */
@@ -591,6 +591,13 @@ class TraktHistorySync
      * to journal those, and the progress arm re-reads fresh data on every
      * attempt, so a later tick could legitimately land.
      *
+     * @param string $profileId Profile row the completion bar is judged
+     *                          against — resolved by the caller from the
+     *                          link binding ({@see TraktPlugin::syncToTrakt()},
+     *                          S-trakt-012 finding trakt-012), mirroring the
+     *                          profile parameter of {@see self::syncTraktToPhlix()}
+     *                          so push and pull cannot drift onto the
+     *                          sentinel row independently.
      * @param string $mediaItemId Media item that reached 90%+ completion
      * @param string $lastWatchedAt When the item was last watched
      * @param int|null $durationTicks Total duration
@@ -606,6 +613,7 @@ class TraktHistorySync
      * @since 1.1.0
      */
     public function syncPhlixToTrakt(
+        string $profileId,
         string $mediaItemId,
         string $lastWatchedAt,
         ?int $durationTicks
@@ -620,7 +628,7 @@ class TraktHistorySync
             return false;
         }
 
-        $existing = $this->watchHistory->getForMediaItem(TraktPlugin::DEFAULT_PROFILE_ID, $mediaItemId);
+        $existing = $this->watchHistory->getForMediaItem($profileId, $mediaItemId);
         // PG-136: same typed read boundary as the pull arm (see there).
         // Non-numeric progress parses to null and the CONSERVATIVE arm
         // applies: an unknown row is not credited complete, no push.

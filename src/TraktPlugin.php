@@ -80,20 +80,25 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const PLUGIN_TYPE = 'scrobbler';
 
     /**
-     * Default profile reconciled by the two-way sync paths.
+     * Fallback profile reconciled by the two-way sync paths.
      *
-     * Single-profile for now (per-profile sync is future work); shared by the
-     * push path ({@see self::syncToTrakt()}), the scheduled pull tick
-     * ({@see self::runScheduledSync()}) and the on-demand pull entry point
-     * ({@see self::syncHistoryFromTrakt()}) so the three cannot drift.
+     * Used whenever the link is UNBOUND (the disclosed single-account
+     * posture, finding phlix-trakt-010) and as the pre-fix sentinel row.
+     * When the link is BOUND, push and pull resolve the owner's real
+     * profile row instead — {@see self::resolveSyncProfileId()} is the
+     * inverse of `TraktHistorySync::findUserIdForProfile()` and is shared
+     * by the push path ({@see self::syncToTrakt()}), the scheduled pull
+     * tick ({@see self::runScheduledSync()}) and the on-demand pull entry
+     * point ({@see self::syncHistoryFromTrakt()}) so the three cannot
+     * drift (S-trakt-012, findings trakt-012/trakt-022).
      *
-     * DISCLOSED LIMITATION (finding phlix-trakt-010): this is the only sync
-     * profile, and the server connects exactly one Trakt account for the
-     * whole installation. Every Trakt pull writes here; per-user linkage is
-     * not implemented. The optional `linked_user_id` owner binding narrows
-     * which Phlix user's playback EVENTS may scrobble through the link, but
-     * it does not scope the pull side. README.md "History and multi-user
-     * limitations" states the user-visible consequences.
+     * DISCLOSED LIMITATION (finding phlix-trakt-010): the server connects
+     * exactly one Trakt account for the whole installation. The
+     * `linked_user_id` owner binding now scopes BOTH sides of the sync to
+     * the owner's profile row; an unbound link keeps the legacy shape
+     * where every pulled write targets this one sentinel profile.
+     * README.md "History and multi-user limitations" states the
+     * user-visible consequences.
      */
     public const DEFAULT_PROFILE_ID = 'default';
 
@@ -1250,11 +1255,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * @param \Psr\Container\ContainerInterface $container Host container for
      *     collaborator lookup.
-     * @param string $profileId Profile to reconcile history into. Defaults to the
-     *     single-profile {@see self::DEFAULT_PROFILE_ID}, consistent with the push
-     *     path; multi-profile is a future extension (finding phlix-trakt-010):
-     *     until per-user Trakt linkage lands, every pulled write targets this
-     *     one profile, as disclosed in README.md.
+     * @param string|null $profileId Profile to reconcile history into. Null
+     *     (the default) resolves the sync row from the link binding via
+     *     {@see self::resolveSyncProfileId()} — the owner's own profile when
+     *     the link is BOUND, {@see self::DEFAULT_PROFILE_ID} only when truly
+     *     unbound (S-trakt-012, finding trakt-022); an explicit caller-
+     *     supplied profile is still honored verbatim.
      *
      * @return int Number of local history entries written (0 when not
      *     configured/enabled, two-way sync is disabled, or the credential
@@ -1264,7 +1270,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function syncHistoryFromTrakt(
         \Psr\Container\ContainerInterface $container,
-        string $profileId = self::DEFAULT_PROFILE_ID,
+        ?string $profileId = null,
     ): int {
         if ($this->api === null || $this->watchHistory === null || $this->db === null) {
             $this->wireServices($container);
@@ -1281,7 +1287,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return 0;
         }
 
-        $synced = $this->pullHistoryWithAuthRecovery($profileId);
+        $synced = $this->pullHistoryWithAuthRecovery(
+            $profileId ?? $this->resolveSyncProfileId()
+        );
 
         // phlix-trakt-006: drain the replay journal here too. In a
         // coordinated install the shared ledger can suppress this process'
@@ -1701,6 +1709,74 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         );
 
         return false;
+    }
+
+    /**
+     * Resolve the profile row the sync paths read and write (S-trakt-012).
+     *
+     * The inverse of `TraktHistorySync::findUserIdForProfile()`: when the
+     * link is BOUND to a Phlix user, push and pull must honor that user's
+     * own watch-history row, not the `default` sentinel — findings
+     * trakt-012 (the completion push judged every user against the
+     * sentinel) and trakt-022 (the pull wrote into it). The row is the
+     * owner's active profile, else earliest-created, else lowest id — the
+     * same deterministic tiebreak the host's UserProfileManager uses.
+     *
+     * FALLBACK LAW: {@see self::DEFAULT_PROFILE_ID} answers only when the
+     * link is truly unbound (the disclosed single-account posture) or the
+     * owner's row cannot be resolved — and a bound-but-unresolvable link
+     * says so LOUD, because silently writing the owner's history into the
+     * sentinel is the drift this method exists to stop.
+     *
+     * @return string Profile id the current link binding scopes the sync to.
+     */
+    private function resolveSyncProfileId(): string
+    {
+        $owner = $this->settings->linkedUserId;
+        if ($owner === null) {
+            return self::DEFAULT_PROFILE_ID;
+        }
+
+        if ($this->db === null) {
+            $this->logger->warning(
+                'Trakt plugin: linked_user_id is set but no database seam is wired;'
+                . ' sync targets the default profile row',
+                ['linked_user_id' => $owner]
+            );
+
+            return self::DEFAULT_PROFILE_ID;
+        }
+
+        try {
+            $rows = $this->db->query(
+                'SELECT id FROM user_profiles
+                 WHERE user_id = ?
+                 ORDER BY is_active DESC, created_at ASC, id ASC
+                 LIMIT 1',
+                [$owner]
+            );
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'Trakt plugin: linked owner profile lookup failed; sync targets the default profile row',
+                ['linked_user_id' => $owner, 'error' => $e->getMessage()],
+            );
+
+            return self::DEFAULT_PROFILE_ID;
+        }
+
+        $row = is_array($rows) ? ($rows[0] ?? null) : null;
+        $profileId = is_array($row) ? ($row['id'] ?? null) : null;
+
+        if (is_string($profileId) && $profileId !== '') {
+            return $profileId;
+        }
+
+        $this->logger->warning(
+            'Trakt plugin: the linked owner has no profile row; sync targets the default profile row',
+            ['linked_user_id' => $owner]
+        );
+
+        return self::DEFAULT_PROFILE_ID;
     }
 
     /**
@@ -3659,7 +3735,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $entry = $this->watchHistory->getForMediaItem(self::DEFAULT_PROFILE_ID, $mediaItemId);
+        // S-trakt-012 (finding trakt-012): judge completion against the
+        // linked owner's own row, not the sentinel — the gate above already
+        // refused every other user's event when bound, so the binding IS
+        // the event user here. Unbound installs keep the disclosed
+        // single-row posture.
+        $profileId = $this->resolveSyncProfileId();
+
+        $entry = $this->watchHistory->getForMediaItem($profileId, $mediaItemId);
         $progress = $entry['progress_percent'] ?? 0;
         if ($entry === null || !is_numeric($progress) || (float) $progress < 90.0) {
             return;
@@ -3685,7 +3768,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            $outcome = $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+            $outcome = $this->pushCompletedHistory($profileId, $mediaItemId, $watchedAt, $duration);
 
             if ($outcome === null) {
                 $this->noteLocallyDoomedPush($mediaItemId);
@@ -3729,7 +3812,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // Fresh sync on CURRENT settings — the rotated token lives
                 // in $this->settings now; a cached sync would replay the
                 // dead credential the refresh just replaced.
-                $outcome = $this->pushCompletedHistory($mediaItemId, $watchedAt, $duration);
+                $outcome = $this->pushCompletedHistory($profileId, $mediaItemId, $watchedAt, $duration);
 
                 if ($outcome === null) {
                     $this->noteLocallyDoomedPush($mediaItemId);
@@ -3764,6 +3847,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * re-push — carries the plugin's CURRENT settings, the same reason the
      * pull re-mints its sync after recovery.
      *
+     * @param string $profileId Row the sync layer re-reads the completion
+     *     bar against — the caller's {@see self::resolveSyncProfileId()}
+     *     verdict, threaded so push and pull honor one binding (S-trakt-012).
      * @param string $mediaItemId Media item that completed
      * @param string $watchedAt Last-watched timestamp (string form)
      * @param int|null $durationTicks Total duration when known
@@ -3778,11 +3864,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *                                      recovery law (PG-135).
      */
     private function pushCompletedHistory(
+        string $profileId,
         string $mediaItemId,
         string $watchedAt,
         ?int $durationTicks
     ): ?bool {
         return $this->makeHistorySync()->syncPhlixToTrakt(
+            $profileId,
             $mediaItemId,
             $watchedAt,
             $durationTicks
@@ -3876,6 +3964,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        // S-trakt-012: replay re-reads the completion bar through the SAME
+        // profile resolution as a live push. The identity guard below
+        // already drops entries queued under a different Trakt account; a
+        // binding change within one account now scopes the replay to the
+        // current owner's row rather than the sentinel.
+        $profileId = $this->resolveSyncProfileId();
+
         foreach (TraktPushJournal::entries() as $entry) {
             if (self::rateLimitActive()) {
                 return;
@@ -3900,6 +3995,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
             try {
                 $pushed = $this->pushCompletedHistory(
+                    $profileId,
                     $entry['mediaItemId'],
                     $entry['watchedAt'],
                     $entry['durationTicks']
@@ -4445,10 +4541,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            // Use the default profile for now (per-profile sync is future work).
-            // Finding phlix-trakt-010: every user's scheduled pulls write into
-            // this one profile because the installation connects a single
-            // Trakt account; README.md discloses the consequence.
+            // S-trakt-012 (finding trakt-022): the tick pulls into the
+            // linked owner's profile row — the same resolution the push
+            // path applies — and into the sentinel only while the link is
+            // truly unbound (the posture README.md discloses).
             // S-trakt-015 (finding trakt-015): the shared ledger is stamped
             // only on a real completion. A null return means the pull never
             // reached Trakt (rate-limit window, credential-dead, refresh
@@ -4456,7 +4552,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // interval as done and silence every sibling process' retry until
             // the next full cadence. An int, including 0, means the pull ran
             // and finished: zero rows written is still a completion.
-            if ($this->pullHistoryWithAuthRecovery(self::DEFAULT_PROFILE_ID) !== null) {
+            if ($this->pullHistoryWithAuthRecovery($this->resolveSyncProfileId()) !== null) {
                 $this->recordScheduledPullCompletion();
             }
         } catch (\Throwable $e) {

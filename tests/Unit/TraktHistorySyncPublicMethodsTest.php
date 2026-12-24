@@ -384,7 +384,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $this->assertFalse($sync->syncPhlixToTrakt('media-id', 'now', null));
+        $this->assertFalse($sync->syncPhlixToTrakt('default', 'media-id', 'now', null));
     }
 
     /**
@@ -410,7 +410,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $this->assertTrue($sync->syncPhlixToTrakt('media-id', '2024-01-15T10:30:00Z', null));
+        $this->assertTrue($sync->syncPhlixToTrakt('default', 'media-id', '2024-01-15T10:30:00Z', null));
     }
 
     public function testSyncTraktToPhlixSkipsItemsNotFoundLocally(): void
@@ -489,7 +489,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync(settings: $settings);
 
-        $result = $sync->syncPhlixToTrakt('media-id', 'now', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', 'now', null);
 
         $this->assertFalse($result);
     }
@@ -505,7 +505,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync(settings: $settings);
 
-        $result = $sync->syncPhlixToTrakt('media-id', 'now', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', 'now', null);
 
         $this->assertFalse($result);
     }
@@ -517,7 +517,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync(watchHistory: $watchHistory);
 
-        $result = $sync->syncPhlixToTrakt('media-id', 'now', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', 'now', null);
 
         $this->assertFalse($result);
     }
@@ -530,7 +530,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync(watchHistory: $watchHistory);
 
-        $result = $sync->syncPhlixToTrakt('media-id', 'now', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', 'now', null);
 
         $this->assertFalse($result);
     }
@@ -553,7 +553,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $result = $sync->syncPhlixToTrakt('media-id', '2024-01-15T10:30:00Z', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', '2024-01-15T10:30:00Z', null);
 
         $this->assertTrue($result);
     }
@@ -575,7 +575,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $result = $sync->syncPhlixToTrakt('media-id', 'now', null);
+        $result = $sync->syncPhlixToTrakt('default', 'media-id', 'now', null);
 
         $this->assertFalse($result);
     }
@@ -598,7 +598,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $result = $sync->syncPhlixToTrakt('my-media-id', '2024-06-15T12:00:00Z', null);
+        $result = $sync->syncPhlixToTrakt('default', 'my-media-id', '2024-06-15T12:00:00Z', null);
 
         $this->assertTrue($result);
     }
@@ -629,7 +629,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $this->assertNull($sync->syncPhlixToTrakt('my-media-id', '2024-06-15T12:00:00Z', null));
+        $this->assertNull($sync->syncPhlixToTrakt('default', 'my-media-id', '2024-06-15T12:00:00Z', null));
     }
 
     /**
@@ -793,7 +793,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $sync = $this->createSync($api, $watchHistory);
 
         $this->expectException(\Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException::class);
-        $sync->syncPhlixToTrakt('media-id', '2024-01-15T10:30:00Z', null);
+        $sync->syncPhlixToTrakt('default', 'media-id', '2024-01-15T10:30:00Z', null);
     }
 
     public function testSyncRatingsPhlixToTraktRethrowsAuthenticationFailure(): void
@@ -861,7 +861,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 
         $sync = $this->createSync($api, $watchHistory);
 
-        $this->assertTrue($sync->syncPhlixToTrakt('media-id', 'not-a-date', null));
+        $this->assertTrue($sync->syncPhlixToTrakt('default', 'media-id', 'not-a-date', null));
     }
 
     // --- S-trakt-06: loud drops + unified id comparison ----------------------

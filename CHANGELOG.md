@@ -21,6 +21,22 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**S-trakt-012** — 2026-12-24 (findings trakt-012, trakt-022)
+
+- Profile binding symmetry: on a BOUND install (`linked_user_id` set) both
+  sides of the history sync now honor the linked owner's own watch-history
+  row instead of the `default` sentinel. The completion push
+  (`TraktPlugin::syncToTrakt()`, journaled replay included) judges the >=90%
+  bar against the owner's profile row, and both pull entries
+  (`syncHistoryFromTrakt()` and the scheduled tick) reconcile into it — the
+  owner's active profile, else earliest-created, else lowest id, the host's
+  deterministic tiebreak. Previously a bound install judged every event
+  against the sentinel row (trakt-012) and wrote every import into it
+  (trakt-022), so the owner's real row was neither read nor written. The
+  sentinel answers only when the link is truly unbound (the disclosed
+  single-account posture) or the owner's row cannot be resolved — and a
+  bound-but-unresolvable fallback is logged loudly.
+
 **PLATE2-TRAKT** — 2026-12-13 (S-trakt-08 r1 INFO-1 cure, owner-funded)
 
 - The completion-push replay journal now only accepts work a replay could
