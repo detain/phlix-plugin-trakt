@@ -15,11 +15,13 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 use Phlix\Auth\WatchHistory;
 use Phlix\Media\Library\MediaItem;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPushJournal;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
@@ -440,6 +442,95 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
     }
 
     /**
+     * S-trakt-050 (finding trakt-060): the proactive refresh consults the
+     * window too — inside it the rotation defers one-shot with zero outbound
+     * exchanges (a POST into a known-active limiter buys a second 429), and
+     * the same call rotates normally once the window ends.
+     */
+    public function testTokenRefreshDefersWhileRateLimitWindowIsOpen(): void
+    {
+        $refreshes = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('refreshAccessToken')
+            ->willReturnCallback(function (string $refreshToken) use (&$refreshes): array {
+                $refreshes++;
+
+                return [
+                    'access_token' => 'rotated-access',
+                    'refresh_token' => 'rotated-refresh',
+                    'expires_in' => 3600,
+                ];
+            });
+
+        $plugin = new TraktPlugin(
+            new TraktSettings(
+                accessToken: 'stale-access',
+                refreshToken: 'stale-refresh',
+                expiresAt: time() - 10,
+                username: 'testuser'
+            ),
+            new NullLogger(),
+            $api,
+            new RefreshWindowRepository()
+        );
+
+        TraktPlugin::noteRateLimit(600);
+
+        $this->assertFalse(
+            $plugin->ensureFreshToken(),
+            'S-trakt-050: a refresh needed inside an open 429 window defers one-shot'
+        );
+        $this->assertSame(0, $refreshes, 'S-trakt-050: no outbound exchange during the window');
+
+        // Outside the window the same expired credential rotates as before.
+        TraktPlugin::resetRateLimit();
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertSame(1, $refreshes);
+    }
+
+    /**
+     * S-trakt-050 (finding trakt-060): the reactive 401-recovery half — a
+     * refreshAfterAuthFailure() arriving inside an open window defers with
+     * zero exchanges instead of firing the token POST into the limiter.
+     */
+    public function testAuthFailureRefreshDefersWhileRateLimitWindowIsOpen(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $refreshes = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('refreshAccessToken')
+            ->willReturnCallback(function (string $refreshToken) use (&$refreshes): array {
+                $refreshes++;
+
+                return [
+                    'access_token' => 'rotated-access',
+                    'refresh_token' => 'rotated-refresh',
+                    'expires_in' => 3600,
+                ];
+            });
+
+        $plugin = $this->makePlugin($logger, $api);
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'refreshAfterAuthFailure');
+        $method->setAccessible(true);
+
+        TraktPlugin::noteRateLimit(600);
+
+        $this->assertFalse(
+            $method->invoke($plugin, new TraktAuthenticationException('Expired token', 401), 'unit test'),
+            'S-trakt-050: 401 recovery inside an open 429 window defers'
+        );
+        $this->assertSame(0, $refreshes, 'S-trakt-050: no outbound exchange during the window');
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'warning',
+            'Trakt plugin: token refresh deferred; Trakt rate-limit window is active'
+        ));
+    }
+
+    /**
      * phlix-trakt-014: inside a window, syncToTrakt queues once and does not
      * forget — a journaled completion survives the success path only via the
      * replay actually landing on Trakt.
@@ -803,6 +894,23 @@ final class RateLimitSeamPlugin extends TraktPlugin
     protected function makeHistorySync(): TraktHistorySync
     {
         return $this->syncSeam ?? parent::makeHistorySync();
+    }
+}
+
+/**
+ * Writer seam for the S-trakt-050 pins: satisfies the PG-139 hard
+ * precondition (a linked plugin must have a settings writer before it
+ * rotates) so the only gate standing between the expired pair and the
+ * exchange is the 429 window under test.
+ */
+final class RefreshWindowRepository implements TraktSettingsRepository
+{
+    /** @var list<array<string, mixed>> */
+    public array $saved = [];
+
+    public function save(array $settings): void
+    {
+        $this->saved[] = $settings;
     }
 }
 

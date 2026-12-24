@@ -1588,6 +1588,22 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return true;
         }
 
+        // S-trakt-050 (finding trakt-060): the refresh consults the 429 defer
+        // window like every other network arm. Inside it the limiter is
+        // known-active, so the rotation defers one-shot — exactly the
+        // sibling-process lock refusal below — instead of POSTing an
+        // exchange that only buys a second 429. A still-valid token took
+        // the fast path above; only a refresh that would touch the network
+        // defers, and the next call retries by cadence once the window ends.
+        if (self::rateLimitActive()) {
+            $this->logger->debug(
+                'Trakt plugin: token refresh deferred — Trakt rate-limit window is active',
+                ['until' => self::rateLimitedUntil()]
+            );
+
+            return false;
+        }
+
         // Another caller is already refreshing: await it, then re-check.
         if ($this->refreshInProgress) {
             $this->awaitInFlightRefresh();
@@ -2071,6 +2087,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->warning('Trakt plugin: token refresh after auth failure deferred; cooldown active', [
                 'context' => $context,
             ]);
+
+            return false;
+        }
+
+        // S-trakt-050 (finding trakt-060): the reactive half of the same law.
+        // A 401 that lands while a 429 defer window is open must not POST its
+        // exchange into the known-active limiter either — it defers one-shot
+        // and the caller skips its retry, exactly as the cooldown arm does.
+        if (self::rateLimitActive()) {
+            $this->logger->warning(
+                'Trakt plugin: token refresh deferred; Trakt rate-limit window is active',
+                ['context' => $context, 'until' => self::rateLimitedUntil()]
+            );
 
             return false;
         }
