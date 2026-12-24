@@ -43,6 +43,9 @@ use ReflectionMethod;
  *   generation whose in-memory credential is stale against storage ADOPTS
  *   the advanced stored pair instead of exchanging (or clobbering) it — on
  *   both owner paths, at park-flush time, and in the write-time merge base.
+ * - phlix-trakt-004 (S-trakt-043, finding trakt-047): the adoption drift
+ *   predicate compares the whole credential triple — an expiry-only advance
+ *   in storage is adopted pair-preservingly instead of read as no drift.
  */
 final class CrossProcessRefreshRaceTest extends TestCase
 {
@@ -458,6 +461,54 @@ final class CrossProcessRefreshRaceTest extends TestCase
         $this->assertSame(0, $api->refreshCalls, 'storage is ahead — the exchange must not fire at all');
         $this->assertSame([], $repo->saved, 'adoption writes nothing back; storage is already current');
         $this->assertSame('advanced-access', $this->rawSettings($plugin)->accessToken);
+        $this->assertTrue($logger->hasWarningContaining('adopted credential state from storage'));
+    }
+
+    /**
+     * S-trakt-043 (finding trakt-047): storage advanced the deadline while
+     * the token bytes stayed identical — an expiry-only rotation. The pair
+     * is the same credential generation, so a predicate comparing only the
+     * token bytes read this as no drift and kept acting on the stale local
+     * deadline. The triple now compares: ensureFreshToken() must ADOPT the
+     * newer expiry pair-preservingly (no exchange, no write-back) rather
+     * than rotate early or trust the revoked validity.
+     */
+    public function testExpiryOnlyAdvanceIsAdoptedPairPreservingly(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceRotateApi();
+        $logger = new RaceCapturingLogger();
+
+        $stale = new TraktSettings(
+            accessToken: 'same-access',
+            refreshToken: 'same-refresh',
+            expiresAt: time() - 60,
+            username: 'adalyn',
+        );
+
+        // A sibling process re-stamped the deadline without rotating the
+        // bytes: same pair, newer expires_at.
+        $advanced = array_merge(
+            $stale->toArray(),
+            [
+                'enabled' => true,
+                'client_id' => 'cid-exp',
+                'expires_at' => time() + 7200,
+            ]
+        );
+        $repo->stored = $advanced;
+
+        $plugin = new TraktPlugin($stale, $logger, $api, $repo, null, self::scratchLockPath('adopt-exp'));
+        $plugin->configure(array_merge($stale->toArray(), ['enabled' => true, 'client_id' => 'cid-exp']));
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'the adopted stored deadline serves the caller');
+        $this->assertSame(0, $api->refreshCalls, 'an expiry-only advance must not trigger an exchange');
+        $this->assertSame([], $repo->saved, 'adoption writes nothing back; storage is already current');
+
+        $raw = $this->rawSettings($plugin);
+        $this->assertSame('same-access', $raw->accessToken, 'adoption persists the pair');
+        $this->assertSame('same-refresh', $raw->refreshToken, 'adoption persists the pair');
+        $this->assertSame($advanced['expires_at'], $raw->expiresAt, 'the newer deadline is adopted');
         $this->assertTrue($logger->hasWarningContaining('adopted credential state from storage'));
     }
 

@@ -3559,8 +3559,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * The current stored document IFF its credential bytes differ from this
-     * generation's last-observed baseline (drift).
+     * The current stored document IFF its credential fields differ from this
+     * generation's last-observed baseline (drift): the token pair AND its
+     * expiry.
+     *
+     * Expiry participates in the predicate (S-trakt-043, finding trakt-047):
+     * the token triple is one credential generation, so a stored row whose
+     * `expires_at` moved under identical token bytes is still newer than
+     * this snapshot. Comparing only the token bytes left such an advance
+     * unadopted, and the resident generation kept acting on a deadline
+     * storage no longer carries — rotating early for a pair the row calls
+     * live, or trusting a validity the row has already revoked. Adopting an
+     * expiry-only advance is pair-preserving: the token bytes are identical,
+     * so re-hydration moves only the deadline.
      *
      * A row without tokens carries no adoption signal — a clear is not a
      * newer credential generation, and treating a transient empty read as a
@@ -3590,6 +3601,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         if (
             ($saved['access_token'] ?? null) === ($baseline['access_token'] ?? null)
             && ($saved['refresh_token'] ?? null) === ($baseline['refresh_token'] ?? null)
+            && ($saved['expires_at'] ?? null) === ($baseline['expires_at'] ?? null)
         ) {
             return null;
         }

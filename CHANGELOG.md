@@ -21,6 +21,21 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**S-trakt-043** — 2026-12-24 (finding trakt-047)
+
+- The S-trakt-04c adoption drift predicate now compares the WHOLE credential
+  triple — `access_token`, `refresh_token` AND `expires_at` — not just the
+  token bytes. The token triple is one credential generation, so a stored
+  row whose `expires_at` moved under identical token bytes was a newer
+  generation the predicate read as no drift: the resident generation kept
+  acting on a deadline storage no longer carries, rotating early for a pair
+  the row calls live or trusting a validity the row has already revoked.
+  Such an expiry-only advance is now adopted pair-preservingly (the bytes
+  are identical, so re-hydration moves only the deadline — zero exchanges,
+  zero write-back), and the `adoptAdvancedStorage()` docblock states the
+  token-bytes law and the stale-pair consequence explicitly.
+  `CrossProcessRefreshRaceTest` gains the expiry-only rotation pin.
+
 **S-trakt-025** — 2026-12-24 (findings trakt-026, trakt-056)
 
 - The UNWIRED ratings seam (PG-141) is hardened before any wiring wave can
