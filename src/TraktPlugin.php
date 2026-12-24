@@ -104,6 +104,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const REFRESH_COOLDOWN_MS = 60000;
 
     /**
+     * trakt-025 (S-trakt-024): how long a retained scrobble timer marker may
+     * sit in {@see self::$scrobbleTimerMarkers} before the age-sweep drops it.
+     *
+     * A one-shot fires on the next event-loop tick; an entry still pending
+     * this long after its arm describes a dead timer (the loop reaped it, or
+     * the callback was never reached), whose only remaining consumer —
+     * onDisable()'s cancel — is best-effort anyway. 60s matches the adjacent
+     * refresh cooldown: comfortably beyond any legitimate scheduling delay,
+     * short enough that abandoned arms cannot grow the resident array.
+     */
+    private const SCROBBLE_MARKER_MAX_AGE_MS = 60000;
+
+    /**
      * Maximum time (milliseconds) a coroutine may wait on another caller's
      * in-flight token refresh before deferring (S-trakt-05b).
      *
@@ -393,9 +406,29 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * timer callback flips true when it runs; onDisable cancels the ids
      * whose marker is still false.
      *
+     * trakt-025 (S-trakt-024): the array is bounded by the age-sweep
+     * {@see self::sweepScrobbleTimerMarkers()}, run on every arm from
+     * {@see self::scheduleScrobbleTask()}: fired entries drop out at the
+     * next arm, and abandoned entries (ids whose callback never ran) are
+     * pruned once older than {@see self::SCROBBLE_MARKER_MAX_AGE_MS}.
+     * Before that sweep existed the docblock promised a "next sweep" that
+     * was never implemented, and a resident worker accumulated one slot
+     * per scrobble for the life of the process.
+     *
      * @var array<int, bool>
      */
     private array $scrobbleTimerMarkers = [];
+
+    /**
+     * Arm instants (monotonic milliseconds) for the ids retained in
+     * {@see self::$scrobbleTimerMarkers} — the age the sweep prunes by.
+     *
+     * trakt-025 (S-trakt-024): kept in lockstep with the marker map; every
+     * path that adds or removes an id touches both arrays.
+     *
+     * @var array<int, int>
+     */
+    private array $scrobbleTimerArmedAtMs = [];
 
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
@@ -1355,8 +1388,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * phlix-trakt-036 (S-trakt-05): when the arm succeeds the timer id is
      * RETAINED alongside a by-ref fired-marker, so {@see self::onDisable()}
-     * can cancel scrobbles that have not yet run; fired entries need no
-     * cancel and drop out of the map on their own next sweep.
+     * can cancel scrobbles that have not yet run. trakt-025 (S-trakt-024):
+     * that promised sweep now exists — every successful arm calls
+     * {@see self::sweepScrobbleTimerMarkers()}, which retires fired entries
+     * and prunes ids abandoned past {@see self::SCROBBLE_MARKER_MAX_AGE_MS},
+     * bounding the map across the resident worker's lifetime.
      *
      * @param callable $task The scrobble work to defer
      *
@@ -1372,6 +1408,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                     $task();
                 }, [], false);
                 $this->scrobbleTimerMarkers[$timerId] = &$fired;
+                $this->scrobbleTimerArmedAtMs[$timerId] = self::monotonicNowMs();
+                $this->sweepScrobbleTimerMarkers();
 
                 return;
             } catch (\Throwable) {
@@ -1405,6 +1443,39 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $this->scrobbleTimerMarkers = [];
+        $this->scrobbleTimerArmedAtMs = [];
+    }
+
+    /**
+     * Retire fired and abandoned scrobble timer markers.
+     *
+     * trakt-025 (S-trakt-024): phlix-trakt-036's docblock promised fired
+     * entries would retire on a later sweep, but no sweep ever ran — every
+     * scrobble armed by a resident worker left a slot
+     * behind forever, and abandoned/failed ids (callbacks the loop never
+     * reached) were never pruned. This is the promised sweep: fired entries
+     * retire at once (onDisable needs no cancel for them), and pending
+     * entries are pruned by age once they exceed
+     * {@see self::SCROBBLE_MARKER_MAX_AGE_MS}. It runs from
+     * {@see self::scheduleScrobbleTask()} on every successful arm, so the
+     * array stays bounded without owning a timer of its own.
+     */
+    private function sweepScrobbleTimerMarkers(): void
+    {
+        if ($this->scrobbleTimerMarkers === []) {
+            return;
+        }
+
+        $cutoffMs = self::monotonicNowMs() - self::SCROBBLE_MARKER_MAX_AGE_MS;
+
+        foreach ($this->scrobbleTimerMarkers as $timerId => $fired) {
+            $armedAtMs = $this->scrobbleTimerArmedAtMs[$timerId] ?? null;
+
+            if ($fired || ($armedAtMs !== null && $armedAtMs <= $cutoffMs)) {
+                unset($this->scrobbleTimerMarkers[$timerId]);
+                unset($this->scrobbleTimerArmedAtMs[$timerId]);
+            }
+        }
     }
 
     /**

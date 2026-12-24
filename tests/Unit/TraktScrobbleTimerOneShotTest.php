@@ -480,6 +480,109 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
     }
 
     /**
+     * trakt-025 (S-trakt-024): the age-sweep phlix-trakt-036's docblock
+     * promised now exists — abandoned/failed timer ids are pruned by age
+     * and the retention map stays BOUNDED across a resident worker's life.
+     *
+     * Mutation-verified intent: with the sweep call removed from
+     * scheduleScrobbleTask() (the shipped shape) the 100 aged pending ids
+     * survive the fresh dispatch and the key assertion reddens. The YOUNG
+     * pending id must SURVIVE the sweep — pruning it eagerly would delete
+     * exactly the pending entries onDisable() exists to cancel.
+     */
+    public function testAgeSweepPrunesAbandonedMarkersAndBoundsTheArray(): void
+    {
+        Timer::reset();
+
+        $api = new FakeTraktApi();
+        $plugin = $this->wiredPlugin($api);
+
+        $markers = new \ReflectionProperty(TraktPlugin::class, 'scrobbleTimerMarkers');
+        $markers->setAccessible(true);
+        $armed = new \ReflectionProperty(TraktPlugin::class, 'scrobbleTimerArmedAtMs');
+        $armed->setAccessible(true);
+
+        $nowMs = intdiv((int) hrtime(true), 1000000);
+        $agedMs = $nowMs - 90_000; // past SCROBBLE_MARKER_MAX_AGE_MS (60s)
+
+        // 100 failed scrobbles: ids retained whose callbacks never ran, all
+        // aged past the sweep window — plus one young pending id that a
+        // disable could still legitimately cancel.
+        /** @var array<int, bool> $injected */
+        $injected = [];
+        /** @var array<int, int> $armedMap */
+        $armedMap = [];
+        for ($id = 100; $id < 200; $id++) {
+            $pending = false;
+            $injected[$id] = &$pending;
+            $armedMap[$id] = $agedMs;
+        }
+        $young = false;
+        $injected[999] = &$young;
+        $armedMap[999] = $nowMs;
+
+        $markers->setValue($plugin, $injected);
+        $armed->setValue($plugin, $armedMap);
+
+        // A fresh dispatch arms through scheduleScrobbleTask(), which runs
+        // the sweep; the loop-back stub fires the one-shot inline, so the
+        // new marker retires in the same sweep.
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
+
+        $this->assertSame(
+            [999],
+            array_keys($markers->getValue($plugin)),
+            'aged abandoned ids are pruned by the sweep; the young pending id survives'
+        );
+        $this->assertSame(
+            [999],
+            array_keys($armed->getValue($plugin)),
+            'the arm-instant map is pruned in lockstep with the marker map'
+        );
+
+        // Bounded under real traffic: 100 dispatched scrobbles all fire
+        // through the stub, and every fired marker retires at the next arm.
+        $event = new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0);
+        for ($i = 0; $i < 100; $i++) {
+            $plugin->onPlaybackStarted($event);
+        }
+
+        $this->assertSame(101, $api->scrobbleStartCalls);
+        $this->assertSame(
+            [999],
+            array_keys($markers->getValue($plugin)),
+            'fired markers never accumulate — the map cannot grow with traffic'
+        );
+
+        // The young pending id is still cancellable at disable: the sweep
+        // prunes by age, not eagerly.
+        $plugin->onDisable();
+        $this->assertContains(999, Timer::$cancels, 'a not-yet-aged pending id must still be cancelled by onDisable');
+        $this->assertSame([], $markers->getValue($plugin), 'disable clears the marker map');
+        $this->assertSame([], $armed->getValue($plugin), 'disable clears the arm-instant map too');
+    }
+
+    /**
+     * trakt-025 (S-trakt-024) companion census: the promised sweep must be
+     * wired into the arm path, and the docblock must no longer promise a
+     * sweep that does not exist.
+     */
+    public function testSourceCensusPinsTheAgeSweepWiring(): void
+    {
+        $src = file_get_contents(__DIR__ . '/../../src/TraktPlugin.php');
+        $this->assertIsString($src);
+
+        $this->assertStringContainsString('private function sweepScrobbleTimerMarkers(): void', $src);
+        $this->assertStringContainsString('$this->sweepScrobbleTimerMarkers();', $src);
+        $this->assertStringContainsString('$this->scrobbleTimerArmedAtMs[$timerId] = self::monotonicNowMs();', $src);
+        $this->assertStringContainsString('SCROBBLE_MARKER_MAX_AGE_MS', $src);
+
+        // The stale promise ("drop out of the map on their own next sweep")
+        // must be gone now that the sweep is real and named.
+        $this->assertStringNotContainsString('drop out of the map on their own next sweep', $src);
+    }
+
+    /**
      * phlix-trakt-012 (S-trakt-05): a FAILED refresh exchange arms a
      * cooldown; while armed, playback-event dispatch must not re-attempt the
      * synchronous exchange at all — an expired-token storm must not stall the
