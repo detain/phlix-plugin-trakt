@@ -301,34 +301,52 @@ example under `/var/phlix`).
 ## Unlinking, and what happens to the credential upstream
 
 Pressing **Disconnect** on the admin Services page clears the stored
-`access_token` / `refresh_token` / `expires_at` / `username` and re-delivers
-that tokenless document to the plugin, which drops the credential from memory
-— the local unlink is complete and unconditional at that point.
+`access_token` / `refresh_token` / `expires_at` / `username`. On the shipped
+host that write reaches **storage only** — the host stores settings without
+re-delivering them to the running plugin (finding trakt-021; see "Rate Limits
+and Scheduling"), so the resident process keeps its in-memory credential
+until it notices otherwise. It does notice: the plugin's own custody read
+seam (S-trakt-053 cure, review d23oh r1) compares what this instance holds
+with what storage carries now, on every credential use — a playback event, a
+sync tick, a token freshness check. When storage no longer carries the pair
+while this instance still does, that is the unlink signal: local custody
+drops immediately (the scrobble/sync legs stop on the spot) and one
+best-effort revoke rides the next event-loop tick. A host that *does*
+re-deliver settings fires the same revoke inline on the delivery edge.
 
 Clearing local custody is not the whole story, and the plugin says so
-(S-trakt-053, finding trakt-064): **Trakt keeps a refresh token live until
-natural expiry (roughly 90 days after last use)**, so on a shared machine an
-unlink that only dropped local bytes would leave a working grant upstream.
-On the unlink edge the plugin therefore makes one **best-effort** call to
+(finding trakt-064): **Trakt keeps a refresh token live until natural expiry
+(roughly 90 days after last use)**, so on a shared machine an unlink that
+only dropped local bytes would leave a working grant upstream. On the unlink
+edge the plugin therefore makes one **best-effort** call to
 `POST /oauth/revoke`, revoking the refresh token — Trakt ends the whole grant
 when its refresh token is revoked, so the access token goes with it (a link
 that ever held only an access token revokes that instead).
+
+The reachability boundary, stated plainly: the automated revoke runs only
+while a process that still holds the credential is alive to detect the
+clear. If the worker restarts before the plugin's next credential use, the
+fresh process hydrates the already-cleared row, never held the pair, and no
+revoke is attempted — the grant stays live upstream until Trakt expiry.
+Until the host re-delivers settings to resident plugins, **plan on the manual
+revoke below as the primary check after any Disconnect**, not as a fallback.
 
 The posture is deliberately asymmetric, and it is a privacy posture, not just
 an error-handling one:
 
 | Concern | What the plugin does |
 |---|---|
-| Does the revoke ever block or reverse the local unlink? | **No.** Hydration drops the credential first; the revoke runs after and cannot undo it. |
-| How long can the unlink path wait on Trakt? | **At most 5 s.** The revoke rides its own short-budget transport (`REVOKE_TIMEOUT_SEC`), not the 15 s every ordinary API leg may use. |
-| How many attempts? | **One.** No retry, no queue, no timer — a leg that can't land now isn't worth stalling anything for. |
-| Is a failure silent? | **No.** It logs a WARNING naming the consequence and the manual remedy. The token value is never echoed to the log. |
+| When does the revoke actually run? | On the plugin's next credential use after the clear (playback event or sync tick), via the read-seam detection. A restart that beats that moment skips the automated leg entirely — see the boundary above. |
+| Does the revoke ever block or reverse the local unlink? | **No.** The detection drops local custody first and the leg rides the house one-shot timer, so no caller waits on it; the delivery edge likewise runs the revoke after hydration already completed. |
+| How long can a leg wait on Trakt? | **At most 5 s.** The revoke rides its own short-budget transport (`REVOKE_TIMEOUT_SEC`), not the 15 s every ordinary API leg may use. |
+| How many attempts? | **One.** No retry, no queue — a leg that can't land now isn't worth stalling anything for. |
+| Is a failure silent? | **No.** It logs a WARNING naming the consequence and the manual remedy. The token value is never echoed to the log. A 2xx answer that carries an OAuth error body is treated as a failure, not a success. |
 | What if there is no API client at all (operator credentials absent)? | The unlink still completes, and a WARNING states plainly that the credential **stays live upstream until Trakt expiry** — the gap is disclosed, not hidden. |
 
-**Manual remedy when the automated leg fails** (or when the plugin was never
-able to run it): revoke the Phlix application from your Trakt account at
-<https://app.trakt.tv/settings/connections>. That ends the grant regardless of
-what this install has in memory.
+**Manual remedy** — the primary check after any Disconnect, and the fallback
+whenever the automated leg fails or never ran: revoke the Phlix application
+from your Trakt account at <https://app.trakt.tv/settings/connections>. That
+ends the grant regardless of what this install has in memory.
 
 ## History and multi-user limitations
 
