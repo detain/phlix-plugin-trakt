@@ -589,10 +589,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Decrypt tokens on the way in when a cipher is available (they are
      * written encrypted by persistSettings()). When no cipher is present
-     * fromArray() takes the token fields verbatim, and the cipher itself
-     * passes through any value it does not recognise as its own ciphertext
-     * (legacy plaintext), so upgrades load correctly either way — and a
-     * re-hydration is idempotent for plaintext either direction.
+     * an ENVELOPE-MARKED token field is dropped to null with its expiry
+     * (PG-131 one-unit law) — a sealed envelope is not a bearer token
+     * (S-trakt-014, finding trakt-014); an unmarked value stays legacy
+     * plaintext and passes through, so upgrades load correctly either
+     * way — and a re-hydration is idempotent for plaintext either
+     * direction.
      *
      * S-trakt-053 (finding trakt-064): when a re-delivered document carries
      * NO token while this instance still holds one, that is the unlink
@@ -661,14 +663,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // credential, never a bearer token. The silent pass-through used to
         // loop the literal 'v1:...' string through Authorization headers
         // forever, exactly the failure the decrypt law closes for a corrupt
-        // envelope, so it is reported at the same level and names the fix.
-        if ($this->tokenCipher === null && TraktSettings::storageFormIsEncrypted($settings)) {
-            $this->logger->error(
-                'Trakt plugin: stored tokens are encrypted but no token cipher is available; the pair was'
-                . ' dropped and re-link required (configure token_encryption_key or bind '
-                . TokenCipher::class . ' to read the stored ciphertext)'
-            );
-        }
+        // envelope. The loud report does NOT live here: on the shipped host
+        // the cipher resolves only inside onEnable() (PG-126), so a null
+        // cipher at this point is the NORMAL boot shape, not a
+        // misconfiguration — erroring here fired a false "re-link required"
+        // alarm on every healthy start (review r1 major). The report lives in
+        // {@see self::resolveTokenCipher()}, after resolution has actually
+        // failed.
 
         // S-trakt-053: the local unlink is ALREADY done — hydration above
         // dropped the credential unconditionally — so this leg runs after
@@ -1122,6 +1123,25 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $this->tokenCipher = SodiumTokenCipher::fromConfig($config['token_encryption_key'] ?? null);
 
         if ($this->tokenCipher === null) {
+            // S-trakt-014 (finding trakt-014, review r1 major): the cipher-null
+            // drop consequence lives HERE, not in hydrateSettings() — this is
+            // the first point at which "no cipher" is a settled verdict rather
+            // than the normal pre-resolution boot shape. Storage carrying v1:
+            // envelopes with no key to open them means hydration has dropped
+            // the pair: a sealed credential, never a bearer token. Loud, and
+            // naming the real remedy.
+            if (
+                $this->configuredSettings !== null
+                && TraktSettings::storageFormIsEncrypted($this->configuredSettings)
+            ) {
+                $this->logger->error(
+                    'Trakt plugin: stored tokens are encrypted but no token cipher is available; the pair was'
+                    . ' dropped and re-link required (configure token_encryption_key or bind '
+                    . TokenCipher::class . ' to read the stored ciphertext)'
+                );
+                return;
+            }
+
             $this->logger->warning(
                 'Trakt plugin: no token encryption key; an existing link keeps storing OAuth tokens unencrypted'
                 . ' and a NEW link will be refused until a key is configured'

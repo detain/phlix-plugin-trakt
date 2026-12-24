@@ -326,27 +326,38 @@ final class TraktSettingsTest extends TestCase
         $restored = TraktSettings::fromArray([
             'access_token' => $cipher->encrypt('sealed-access'),
             'refresh_token' => $cipher->encrypt('sealed-refresh'),
+            'expires_at' => 1700000000,
         ]);
 
         $this->assertNull($restored->accessToken, 'an envelope with no cipher is not a token');
         $this->assertNull($restored->refreshToken);
         $this->assertFalse($restored->hasTokens());
+        // PG-131 (review r1 minor): the triplet drops as one unit — the
+        // corruption arm clears it through withTokenPair(null, null, null)
+        // and so does this arm. A surviving expiry would project
+        // token_expires_at next to has_tokens: false.
+        $this->assertNull($restored->expiresAt, 'the expiry drops with the sealed pair (PG-131)');
+        $this->assertNull($restored->toSpaArray()['token_expires_at'], 'the SPA must not show a live expiry');
 
         // Half-row: the envelope leg drops, the legacy plaintext leg rides.
         $half = TraktSettings::fromArray([
             'access_token' => $cipher->encrypt('sealed-access'),
             'refresh_token' => 'legacy-plain-refresh',
+            'expires_at' => 1700000000,
         ]);
         $this->assertNull($half->accessToken);
         $this->assertSame('legacy-plain-refresh', $half->refreshToken);
+        $this->assertNull($half->expiresAt, 'a sealed leg takes the expiry with it');
 
-        // Plaintext storage (no marker) still loads verbatim.
+        // Plaintext storage (no marker) still loads verbatim — expiry included.
         $plain = TraktSettings::fromArray([
             'access_token' => 'legacy-plain-access',
             'refresh_token' => 'legacy-plain-refresh',
+            'expires_at' => 1700000000,
         ]);
         $this->assertSame('legacy-plain-access', $plain->accessToken);
         $this->assertSame('legacy-plain-refresh', $plain->refreshToken);
+        $this->assertSame(1700000000, $plain->expiresAt, 'an unmarked row keeps its expiry');
     }
 
     /**

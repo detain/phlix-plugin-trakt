@@ -376,8 +376,18 @@ final class TraktPluginTest extends TestCase
      * must drop and the degrade be loud, exactly like the corruption arm:
      * prefs survive, hasTokens() is false, the reconnect gate applies, and
      * no exception escapes configure().
+     *
+     * Review r1 [major] cure: the loud report must NOT fire during the
+     * configure() pass. On the shipped host the cipher is resolved only
+     * inside onEnable() (PG-126), so a null cipher at configure() time is the
+     * NORMAL boot shape — erroring there told every correctly configured
+     * encrypted install to re-link on each start, one pass before the cipher
+     * decrypted the pair fine. The drop still happens at configure() (a
+     * sealed envelope is never a bearer token), but the alarm is held until
+     * cipher resolution has actually failed, and is then raised by
+     * resolveTokenCipher() during onEnable().
      */
-    public function testConfigureDropsEncryptedPairWhenNoCipherIsAvailable(): void
+    public function testSealedPairDropsQuietlyAtConfigureAndIsLoudOnlyAfterCipherResolutionFails(): void
     {
         $cipher = new SodiumTokenCipher(str_repeat("\x33", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
         $stored = [
@@ -403,19 +413,82 @@ final class TraktPluginTest extends TestCase
         $this->assertFalse($settings->hasTokens(), 'the dropped pair must not read as custody');
         $this->assertFalse($settings->isConfigured(), 'the account must read as needing a fresh link');
         $this->assertFalse($plugin->getSettingsForSpa()['has_tokens']);
+        // PG-131 (review r1 minor): the expiry drops with the pair, so the SPA
+        // cannot show a live clock beside has_tokens: false.
+        $this->assertNull($settings->expiresAt);
+        $this->assertNull($plugin->getSettingsForSpa()['token_expires_at']);
         // The non-custody preferences survive the degrade untouched:
         $this->assertFalse($settings->syncEnabled);
         $this->assertSame('hana', $settings->username);
+        $this->assertFalse(
+            $logger->hasErrorContaining('no token cipher'),
+            'the configure() pass is the normal boot shape: the drop is silent there',
+        );
+
+        // The cipher resolves (and fails to resolve) only inside onEnable().
+        // The capture logger must ride the container: wireServices() swaps a
+        // NullLogger-descendant (CapturingLogger is one) for the container's
+        // LoggerInterface, so an unregistered id would clobber the capture
+        // (house pattern, cf. the overlay wiring pins below).
+        $plugin->onEnable(new StubContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+        ]));
+
         $this->assertTrue(
             $logger->hasErrorContaining('no token cipher'),
-            'the cipher-null drop is loud (ERROR), mirroring the corruption arm',
+            'the cipher-null drop is loud (ERROR) once resolution has actually failed',
+        );
+        $this->assertFalse(
+            $logger->hasWarningContaining('keeps storing OAuth tokens unencrypted'),
+            'the sealed-pair ERROR replaces the plaintext-downgrade warning, it does not join it',
+        );
+    }
+
+    /**
+     * Review r1 [major] false-alarm half: a correctly configured encrypted
+     * install must boot SILENTLY about cipher-null. The host delivers
+     * configure() before onEnable(), so the pair is dropped on the first pass
+     * and restored by the cipher pass — no ERROR may name a re-link the
+     * install does not need.
+     */
+    public function testHealthyCipherBootNeverWarnsOfAMissingCipher(): void
+    {
+        $key = str_repeat("\x44", SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
+        $cipher = new SodiumTokenCipher($key);
+        $stored = [
+            'enabled' => true,
+            'access_token' => $cipher->encrypt('healthy-access'),
+            'refresh_token' => $cipher->encrypt('healthy-refresh'),
+            'expires_at' => time() + 3600,
+            'username' => 'hana',
+        ];
+        $logger = new CapturingLogger();
+
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, null);
+        $plugin->configure($stored);
+
+        // The host resolves the cipher exactly here — after configure() ran.
+        // Logger rides the container (see the cipher-null pin above).
+        $plugin->onEnable(new StubContainer([
+            TokenCipher::class => $cipher,
+            \Psr\Log\LoggerInterface::class => $logger,
+        ]));
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertSame('healthy-access', $settings->accessToken);
+        $this->assertSame('healthy-refresh', $settings->refreshToken);
+        $this->assertTrue($settings->hasTokens(), 'the cipher pass restores the pair configure() had to drop');
+        $this->assertFalse(
+            $logger->hasErrorContaining('no token cipher'),
+            'a healthy encrypted install must not be told to re-link',
         );
     }
 
     /**
      * S-trakt-014 companion arm: legacy PLAINTEXT storage with no cipher
      * still hydrates verbatim — the pass-through law the upgrade path leans
-     * on survives the envelope drop.
+     * on survives the envelope drop. A plaintext row must also never trip
+     * the sealed-pair ERROR; it gets the ordinary no-key warning instead.
      */
     public function testConfigureKeepsLegacyPlaintextWhenNoCipherIsAvailable(): void
     {
@@ -439,6 +512,15 @@ final class TraktPluginTest extends TestCase
             $logger->hasErrorContaining('no token cipher'),
             'a plaintext row must not trigger the envelope-drop error',
         );
+
+        // Same posture through the real boot order: the plaintext row keeps
+        // the plaintext-downgrade warning, never the sealed-pair ERROR.
+        // Logger rides the container (see the cipher-null pin above).
+        $plugin->onEnable(new StubContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+        ]));
+        $this->assertFalse($logger->hasErrorContaining('no token cipher'));
+        $this->assertTrue($logger->hasWarningContaining('keeps storing OAuth tokens unencrypted'));
     }
 
     // --- unlink revoke (S-trakt-053, finding trakt-064) ----------------------

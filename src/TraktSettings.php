@@ -105,13 +105,15 @@ final class TraktSettings
      * `refresh_token` values are decrypted on the way in (they are written
      * encrypted by {@see TraktSettings::toStorageArray()}). When no cipher is
      * supplied — e.g. host has no encryption key, or a caller passing
-     * plaintext test data — an ENVELOPE-MARKED field is dropped to null:
-     * without a key to open it, a `v1:` value is a sealed credential, not a
-     * token, and the verbatim pass-through used to hand the literal envelope
-     * string onward as the bearer value (finding trakt-014, S-trakt-014 —
-     * the cipher-null twin of the decrypt law M-TRAKT-20 closes for corrupt
-     * envelopes). An unmarked value stays legacy plaintext and passes
-     * through, so tokens written before encryption was enabled still load.
+     * plaintext test data — an ENVELOPE-MARKED field is dropped to null,
+     * and with it the expiry (PG-131: the three token fields drop as one
+     * unit): without a key to open it, a `v1:` value is a sealed
+     * credential, not a token, and the verbatim pass-through used to hand
+     * the literal envelope string onward as the bearer value (finding
+     * trakt-014, S-trakt-014 — the cipher-null twin of the decrypt law
+     * M-TRAKT-20 closes for corrupt envelopes). An unmarked value stays
+     * legacy plaintext and passes through, so tokens written before
+     * encryption was enabled still load.
      *
      * @param array<string, mixed> $data Key-value array from settings_json
      * @param TokenCipher|null $cipher Optional decryptor for the token fields
@@ -124,6 +126,7 @@ final class TraktSettings
     {
         $accessToken = is_string($data['access_token'] ?? null) ? $data['access_token'] : null;
         $refreshToken = is_string($data['refresh_token'] ?? null) ? $data['refresh_token'] : null;
+        $expiresAt = is_int($data['expires_at'] ?? null) ? $data['expires_at'] : null;
 
         if ($cipher !== null) {
             $accessToken = $accessToken !== null ? $cipher->decrypt($accessToken) : null;
@@ -132,19 +135,31 @@ final class TraktSettings
             // S-trakt-014 (finding trakt-014): no cipher means nothing here
             // can open a v1: envelope, so an envelope-marked field is not a
             // token — it drops. Unmarked values keep the documented legacy
-            // plaintext pass-through.
+            // plaintext pass-through, so a half-ciphertext row still rides
+            // its plaintext leg. An expiry drops with either sealed leg:
+            // PG-131's one-unit law (see withTokenPair(), the route the
+            // corruption arm takes) — leaving it behind projected
+            // token_expires_at next to has_tokens: false, a live clock on a
+            // credential the plugin had just declared it does not hold
+            // (review r1 minor).
+            $sealedLegDropped = false;
             if (SodiumTokenCipher::isEnvelope($accessToken)) {
                 $accessToken = null;
+                $sealedLegDropped = true;
             }
             if (SodiumTokenCipher::isEnvelope($refreshToken)) {
                 $refreshToken = null;
+                $sealedLegDropped = true;
+            }
+            if ($sealedLegDropped) {
+                $expiresAt = null;
             }
         }
 
         return new self(
             accessToken: $accessToken,
             refreshToken: $refreshToken,
-            expiresAt: is_int($data['expires_at'] ?? null) ? $data['expires_at'] : null,
+            expiresAt: $expiresAt,
             syncEnabled: is_bool($data['sync_enabled'] ?? null) ? $data['sync_enabled'] : true,
             syncIntervalMinutes: is_int($data['sync_interval_minutes'] ?? null) ? $data['sync_interval_minutes'] : 30,
             scrobbleEnabled: is_bool($data['scrobble_enabled'] ?? null) ? $data['scrobble_enabled'] : true,
