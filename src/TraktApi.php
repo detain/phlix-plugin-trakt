@@ -305,11 +305,13 @@ class TraktApi
      *                      revoke — never a stored cipher envelope
      *
      * @return void Trakt answers a successful revoke with an empty 2xx body;
-     *              there is nothing to return.
+     *              there is nothing to return. A 2xx that carries an OAuth
+     *              error key is NOT success — it throws like any other
+     *              failure (see below).
      *
      * @throws TraktApiException|TraktAuthenticationException|TraktRateLimitException
-     *         On any non-2xx or transport failure — callers catch broadly
-     *         by design, this is a best-effort leg.
+     *         On any non-2xx, transport failure, or error-bearing 2xx body —
+     *         callers catch broadly by design, this is a best-effort leg.
      * @since 1.6.0
      */
     public function revokeToken(string $token): void
@@ -321,7 +323,21 @@ class TraktApi
         ];
 
         $http = $this->revokeHttp ?? $this->http;
-        $http->post($this->baseUrl . '/oauth/revoke', $params, $this->apiHeaders());
+        $response = $http->post($this->baseUrl . '/oauth/revoke', $params, $this->apiHeaders());
+
+        // MINOR-1 cure (review d23oh r1): the transport throws only on
+        // >=400, so a middlebox (or a Trakt posture change) answering 200
+        // with {"error": ...} would otherwise return as success and the
+        // caller would log a grant still live upstream as revoked. Same
+        // boundary law as refreshAccessToken() right above: check the shape,
+        // fail loud; the never-blocks-the-unlink policy stays the caller's.
+        if (isset($response['error'])) {
+            $message = is_string($response['error_description'] ?? null)
+                ? $response['error_description']
+                : (is_string($response['error'] ?? null) ? $response['error'] : 'Token revoke failed');
+            // PG-144: same boundary law as exchangeCode().
+            throw new TraktApiException(RemoteText::bound($message));
+        }
     }
 
     /**

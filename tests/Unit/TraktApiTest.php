@@ -421,6 +421,31 @@ final class TraktApiTest extends TestCase
         $this->assertSame('https://api.trakt.tv/oauth/revoke', $http->lastUrl);
     }
 
+    public function testRevokeTokenFailsLoudOnErrorBearingTwoHundred(): void
+    {
+        // MINOR-1 cure (review d23oh r1): HttpClient::parseResponse throws
+        // only on >=400, so a middlebox (or a Trakt posture change) that
+        // answers 200 with {"error": ...} would otherwise return as success
+        // and the unlink leg would log a still-live grant as revoked. Same
+        // boundary law as refreshAccessToken(): an error key is a failure.
+        $http = new MockHttpClient([['error' => 'invalid_token', 'error_description' => 'Unknown token']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessage('Unknown token');
+        $api->revokeToken('dead-token');
+    }
+
+    public function testRevokeTokenFailsOnErrorBearingTwoHundredWithoutDescription(): void
+    {
+        $http = new MockHttpClient([['error' => 'server_error']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $this->expectException(TraktApiException::class);
+        $this->expectExceptionMessage('server_error');
+        $api->revokeToken('dead-token');
+    }
+
     public function testExchangeCodeSendsMandatoryTraktHeaders(): void
     {
         $http = new MockHttpClient([
