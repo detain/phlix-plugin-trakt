@@ -27,15 +27,25 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * Construct via {@see SodiumTokenCipher::fromConfig()} which accepts the key as
  * base64, hex, or raw 32 bytes.
  *
- * DECRYPT LAW (S-trakt-11 adjudication of finding phlix-trakt-029): a stored
- * value that carries our own "v1:" marker but fails to decode or open is a
- * hard custody failure and MUST throw {@see TokenDecryptionFailedException} —
- * this cipher never returns a marked envelope verbatim. A value WITHOUT the
- * marker stays legacy plaintext and passes through unchanged by design. The
- * host-side copy (Phlix\Server\Integrations\Trakt\SodiumTokenCipher) still
- * answers corrupt envelopes with the verbatim string; the routed SRV-SEC host
- * row converges it onto THIS law. Anything rewiring token custody follows the
- * throw branch, not the host's legacy pass-through branch.
+ * DECRYPT LAW — THE corrupt-envelope contract (S-trakt-11 adjudication of
+ * finding phlix-trakt-029, unified by S-trakt-026 for findings trakt-027/059):
+ * a stored value that carries our own "v1:" marker but fails to decode or
+ * open is a hard custody failure and MUST throw
+ * {@see TokenDecryptionFailedException} — this cipher never returns a marked
+ * envelope verbatim. A value WITHOUT the marker stays legacy plaintext and
+ * passes through unchanged by design. This is THE contract for token custody
+ * in this repo, pinned by the {@see TokenCipher} interface and consumed on
+ * the throw branch at TraktPlugin::hydrateSettings(). The server-side copy
+ * this docblock once pointed at as answering corrupt envelopes verbatim was
+ * deleted (server 65c17f7e delegated Trakt token custody onto the shared
+ * v0.60.0 SSOT), so no third contract exists any more. The shared package's
+ * Phlix\Shared\Security\SodiumTokenCipher keeps its own documented null-on-
+ * corrupt posture — the resident-worker no-throw law of that package, not a
+ * verbatim leak — and the two ciphers stay byte-compatible on the envelope
+ * SHAPE while differing on corrupt handling; the parity fixture
+ * (tests/Unit/SodiumTokenCipherParityTest.php) pins both halves of that
+ * relationship. Anything rewiring token custody in THIS repo follows the
+ * throw branch.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
@@ -47,6 +57,28 @@ final class SodiumTokenCipher implements TokenCipher
      * token lacking this prefix is treated as legacy plaintext on decrypt.
      */
     private const PREFIX = 'v1:';
+
+    /**
+     * Minimum base64 body length of a well-formed v1 envelope. The payload
+     * is nonce || secretbox(plain), never shorter than
+     * SODIUM_CRYPTO_SECRETBOX_NONCEBYTES (24) + SODIUM_CRYPTO_SECRETBOX_MACBYTES
+     * (16) = 40 bytes, and 40 bytes base64-encode to at least 56 characters.
+     * A shorter body is corrupt on its face: it is rejected BEFORE decoding
+     * (trakt-059 check-first), and it would otherwise reach
+     * sodium_crypto_secretbox_open() with a body shorter than the MAC and
+     * leak a raw SodiumException instead of the documented
+     * {@see TokenDecryptionFailedException}.
+     */
+    private const MIN_ENVELOPE_BODY_CHARS = 56;
+
+    /**
+     * Maximum base64 body length accepted for a v1 envelope — a check-first
+     * ceiling (trakt-059): a hostile or corrupted megabyte-scale stored
+     * value must be rejected BEFORE base64_decode() materialises it, not
+     * after. 16 KiB of base64 is ~12 KiB of token, orders of magnitude
+     * above any real Trakt OAuth credential.
+     */
+    private const MAX_ENVELOPE_BODY_CHARS = 16384;
 
     /**
      * @param string $key Raw 32-byte (SODIUM_CRYPTO_SECRETBOX_KEYBYTES) secret key
@@ -179,7 +211,22 @@ final class SodiumTokenCipher implements TokenCipher
             return $cipher;
         }
 
-        $payload = base64_decode(substr($cipher, strlen(self::PREFIX)), true);
+        $body = substr($cipher, strlen(self::PREFIX));
+
+        // trakt-059 (check-first): length sanity BEFORE base64_decode. A
+        // megabyte stored value must never be fully decoded just to discover
+        // it is not an envelope, and an under-length body must never reach
+        // sodium_crypto_secretbox_open() with a sub-MAC body. The post-decode
+        // payload check below stays as the exact-byte second line: base64
+        // character count alone does not fix the decoded byte count.
+        $bodyLen = strlen($body);
+        if ($bodyLen < self::MIN_ENVELOPE_BODY_CHARS || $bodyLen > self::MAX_ENVELOPE_BODY_CHARS) {
+            throw new TokenDecryptionFailedException(
+                'Stored token carries the v1 envelope marker but its payload length is outside v1 envelope bounds'
+            );
+        }
+
+        $payload = base64_decode($body, true);
         if (!is_string($payload) || strlen($payload) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES) {
             // M-TRAKT-20 (srphp m12): a value WE marked (v1:) that is not a
             // decodable v1 envelope is a hard custody failure — returning it
