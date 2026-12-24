@@ -336,6 +336,12 @@ final class TraktManifestTest extends TestCase
      * told different halves of the same story (sync cadence detail, self-host
      * token truth). The table is the manifest's echo — byte-exact descriptions,
      * same key set in the same order.
+     *
+     * S-trakt-030 (finding trakt-031) widens the mirror to the whole row: the
+     * expires_at line claimed Secret=Yes while plugin.json carries no secret
+     * flag there (only access_token/refresh_token are secret), and the old
+     * description-only pin could not see it. Type, Required and Secret cells
+     * are now derived from the manifest and reddened on any drift.
      */
     public function testReadmeSettingsTableMirrorsManifestDescriptions(): void
     {
@@ -348,7 +354,7 @@ final class TraktManifestTest extends TestCase
                 continue;
             }
             $cells = array_map('trim', explode('|', $line));
-            $rows[trim($cells[1], '`')] = $cells[7];
+            $rows[trim($cells[1], '`')] = $cells;
         }
 
         $this->assertSame(
@@ -359,8 +365,27 @@ final class TraktManifestTest extends TestCase
         );
         foreach ($settings as $key => $entry) {
             $this->assertSame(
+                $entry['type'],
+                $rows[$key][2],
+                "README table row `{$key}` Type cell diverged from plugin.json.settings.{$key}.type"
+                . ' — the manifest is the source the host renders (S-trakt-030).'
+            );
+            $this->assertSame(
+                $entry['required'] ? 'Yes' : 'No',
+                $rows[$key][3],
+                "README table row `{$key}` Required cell diverged from plugin.json.settings.{$key}.required"
+                . ' (S-trakt-030).'
+            );
+            $this->assertSame(
+                ($entry['secret'] ?? false) ? 'Yes' : 'No',
+                $rows[$key][4],
+                "README table row `{$key}` Secret cell diverged from plugin.json.settings.{$key}.secret"
+                . ' — only the token rows are secret; expires_at is a plain timestamp'
+                . ' (finding trakt-031, S-trakt-030).'
+            );
+            $this->assertSame(
                 $entry['description'],
-                $rows[$key],
+                $rows[$key][7],
                 "README table row `{$key}` diverged from plugin.json.settings.{$key}.description."
                 . ' The manifest is the source the host renders; edit it first, then re-mirror'
                 . ' the row (S-trakt-13).'
