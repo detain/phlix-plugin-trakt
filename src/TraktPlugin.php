@@ -198,6 +198,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const SYNC_STATE_KEY = 'trakt.sync_last_run_at';
 
     /**
+     * S-trakt-017 (finding trakt-017): absolute cap on the per-process
+     * initial-delay offset folded into the periodic pull arm.
+     *
+     * {@see self::scheduledPullStartJitter()} caps the offset at this many
+     * seconds AND at a quarter of the cadence, so a short interval is never
+     * stretched out of proportion while a long one still staggers its
+     * co-booted workers.
+     */
+    public const SYNC_START_JITTER_MAX_SEC = 300;
+
+    /**
      * phlix-trakt-011: every consumed HTTP 429 hint opens a defer window of
      * Retry-After plus this floor. The floor keeps a sub-second (or absent)
      * hint from becoming a hammer, and gives a sustained limiter breathing
@@ -3793,6 +3804,46 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * S-trakt-017 (finding trakt-017): deterministic per-process offset folded
+     * into the periodic pull arm, in seconds.
+     *
+     * Every resident worker of one boot armed the sync timer at the identical
+     * interval, so at every cadence boundary all N workers started a full walk
+     * simultaneously — the completion ledger only stamps AFTER a pull
+     * finishes, so nothing suppressed the simultaneous first starters.
+     * Staggering the arm by a hash of the worker pid spreads those boundaries
+     * so the ledger check has a completed stamp to act on before the siblings
+     * fire.
+     *
+     * Pure and pid-keyed (not random): two processes get distinct offsets, a
+     * process re-arming with the same cadence gets the same offset, and tests
+     * can pin the bounds without seeding anything. The offset is capped at
+     * {@see self::SYNC_START_JITTER_MAX_SEC} absolute AND at a quarter of the
+     * cadence, so a 1-minute interval is never stretched out of proportion
+     * while a 7-day one still staggers. A non-positive interval (or an
+     * unresolvable pid — getmypid() fails on some SAPIs) yields 0: jitter is
+     * an optimisation, never a reason to arm differently than before.
+     *
+     * @param int      $intervalSeconds The resolved cadence being armed.
+     * @param int|false|null $pid Worker pid; null resolves the current process.
+     */
+    public static function scheduledPullStartJitter(int $intervalSeconds, int|false|null $pid = null): int
+    {
+        $pid ??= getmypid();
+
+        $cap = (int) min(self::SYNC_START_JITTER_MAX_SEC, intdiv(max(0, $intervalSeconds), 4));
+
+        if ($cap <= 0 || $pid === false || $pid <= 0) {
+            return 0;
+        }
+
+        // crc32 is stable across processes and PHP builds (no per-boot hash
+        // seed), and non-negative on 64-bit — the offset must never be a
+        // surprise float or a negative pull-forward.
+        return crc32('trakt-sync-' . $pid) % ($cap + 1);
+    }
+
+    /**
      * phlix-trakt-011: consume a 429 hint by opening (or extending) the
      * process-wide defer window: now + min(max(0, retryAfter), the cap)
      * + the floor, saturating at PHP_INT_MAX (S-trakt-010). Called from
@@ -3966,10 +4017,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * what used to multiply full pulls alongside the sweep. When no store
      * resolves — standalone installs, half-conformed bindings — the timer
      * arms as before, and every tick re-checks the shared stamp before
-     * pulling, so processes that booted together no longer all pull: the
-     * first completed pull inside an interval wins and the rest self-
-     * silence. A process that skipped arming re-checks at the next enable;
-     * while the store stays readable the host sweep keeps the cadence.
+     * pulling. The suppression is after-the-fact, not atomic: the stamp is
+     * written only when a pull COMPLETES, so processes firing in the same
+     * second used to all start a full walk before the first one stamped
+     * (finding trakt-017). The arm now folds
+     * {@see self::scheduledPullStartJitter()} into its delay, so co-booted
+     * workers reach each boundary staggered and the first completed pull
+     * inside an interval wins while the staggered siblings self-silence. A
+     * process that skipped arming re-checks at the next enable; while the
+     * store stays readable the host sweep keeps the cadence.
      *
      * @param ContainerInterface $container Host PSR-11 container
      *
@@ -4000,11 +4056,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // syncIntervalSeconds() is deterministic over the readonly
             // settings (its out-of-range logging never changes the value),
             // so the due-gate read above and this arm read yield the same
-            // cadence; the inline call shape is pinned by the source census
-            // tests.
-            $this->periodicSyncTimerId = \Workerman\Timer::add($this->syncIntervalSeconds(), function (): void {
-                $this->runScheduledSync();
-            });
+            // cadence; this call shape is pinned by the source census tests.
+            // S-trakt-017 (finding trakt-017): the cadence rides the arm plus
+            // the per-process pid jitter, so the host's co-booted workers no
+            // longer reach every cadence boundary in the same second — the
+            // ledger stamp written after the first completion then has a real
+            // chance to suppress the siblings before they pull.
+            $intervalSeconds = $this->syncIntervalSeconds();
+            $this->periodicSyncTimerId = \Workerman\Timer::add(
+                $intervalSeconds + self::scheduledPullStartJitter($intervalSeconds),
+                function (): void {
+                    $this->runScheduledSync();
+                }
+            );
         } catch (\Throwable) {
             // Timer not available outside Workerman process (unit tests, CLI)
             $this->periodicSyncTimerId = null;

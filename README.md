@@ -452,9 +452,14 @@ shared completion ledger, the host-persisted `trakt.sync_last_run_at`
 setting: when this plugin enables in a resident process it reads that stamp
 first, and a pull completed inside the interval suppresses its own arm (the
 active scheduler keeps the cadence). Ticks that did arm re-check the same
-stamp before pulling, and a completed scheduled pull refreshes it — so
-across the host's many resident processes the first scheduled pull of an
-interval wins and the rest self-silence instead of multiplying full pulls.
+stamp before pulling, and a completed scheduled pull refreshes it. The
+suppression is after-the-fact, not atomic: the stamp is written only when a
+pull COMPLETES, so processes whose timers fire in the same second used to all
+start a full walk before any of them could stamp (finding trakt-017). Each arm
+now adds a per-process initial-delay offset — a hash of the worker pid capped
+at 5 minutes and a quarter of the cadence — so the host's co-booted workers
+reach each boundary staggered, the first scheduled pull of an interval wins,
+and the staggered siblings self-silence instead of multiplying full pulls.
 If the store cannot be resolved — or it offers no write leg, so nothing
 could refresh the ledger — the plugin falls back to arming ungated exactly
 as before. On-demand paths (the admin sync, `syncHistoryFromTrakt`) stay

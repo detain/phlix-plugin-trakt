@@ -315,7 +315,16 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
 
         $recurring = array_values(array_filter(Timer::$arms, static fn(array $arm): bool => $arm['persistent']));
         $this->assertCount(1, $recurring, 'onEnable must arm exactly one recurring sync timer');
-        $this->assertSame(1800.0, $recurring[0]['interval']);
+        // S-trakt-017: the cadence rides the arm plus this process' pid
+        // jitter. Pin the resolved 1800s cadence IS the base (the jitter is
+        // bounded by the interval test's own suite) — assert the arm sits in
+        // [1800, 1800+cap] so a dropped resolver or a runaway offset reddens.
+        $this->assertGreaterThanOrEqual(1800.0, $recurring[0]['interval']);
+        $this->assertLessThanOrEqual(
+            1800.0 + TraktPlugin::SYNC_START_JITTER_MAX_SEC,
+            $recurring[0]['interval'],
+            'the recurring pull arm must be the cadence plus at most the jitter cap'
+        );
         $this->assertSame(0, $api->scrobbleStartCalls, 'arming the recurring timer must not scrobble');
 
         $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
@@ -364,9 +373,23 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         // onDisable/re-arm can cancel it (review trakt__srphp m14) — match on
         // the call fragment, not the whole assignment line.
         $this->assertStringContainsString(
-            '\Workerman\Timer::add($this->syncIntervalSeconds()',
+            '$this->periodicSyncTimerId = \Workerman\Timer::add(',
             implode("\n", $callSites),
             'the periodic pull arm must live in schedulePeriodicSync()'
+        );
+        // S-trakt-017 (finding trakt-017): the arm delay is the resolved
+        // cadence PLUS the per-process pid jitter. Pin both legs feeding the
+        // same Timer::add call, so the stagger can neither drop the resolver
+        // (back to a constant) nor drop the jitter (back to a stampede).
+        $this->assertStringContainsString(
+            '$intervalSeconds = $this->syncIntervalSeconds();',
+            $src,
+            'the periodic arm must resolve the cadence through syncIntervalSeconds()'
+        );
+        $this->assertStringContainsString(
+            '$intervalSeconds + self::scheduledPullStartJitter($intervalSeconds)',
+            $src,
+            'the periodic arm must fold the pid jitter into the resolved cadence'
         );
         $srcHasIdCapture = str_contains($src, '$this->periodicSyncTimerId = \Workerman\Timer::add(');
         $this->assertTrue($srcHasIdCapture, 'the periodic arm must store its timer id for cancellation');

@@ -103,6 +103,23 @@ final class TraktSyncIntervalTest extends TestCase
     }
 
     /**
+     * The arm record a boot at the given cadence must produce: the resolved
+     * cadence plus this process' deterministic pid jitter (S-trakt-017),
+     * computed through the same public helper the arm folds in — so the
+     * assertion pins the STAGGERED shape (cadence + jitter) while the jitter
+     * bounds themselves are pinned by their own tests below.
+     *
+     * @return array{interval: float, persistent: bool}
+     */
+    private function expectedArm(int $cadence): array
+    {
+        return [
+            'interval' => (float) ($cadence + TraktPlugin::scheduledPullStartJitter($cadence)),
+            'persistent' => true,
+        ];
+    }
+
+    /**
      * CONSEQUENCE: the configured interval must determine the timer period,
      * in range, with no logging noise.
      *
@@ -181,10 +198,19 @@ final class TraktSyncIntervalTest extends TestCase
         $src = file_get_contents(__DIR__ . '/../../src/TraktPlugin.php');
         $this->assertIsString($src);
 
+        // S-trakt-017: the cadence is resolved once into $intervalSeconds and
+        // the arm feeds that value plus the per-process pid jitter. The
+        // resolver must still be the source of the period — the defect this
+        // test guards against is the arm using the raw constant instead.
         $this->assertStringContainsString(
-            'Timer::add($this->syncIntervalSeconds()',
+            '$intervalSeconds = $this->syncIntervalSeconds();',
             $src,
-            'schedulePeriodicSync() must arm the timer with the configured interval.'
+            'schedulePeriodicSync() must resolve the cadence through syncIntervalSeconds().'
+        );
+        $this->assertStringContainsString(
+            '$intervalSeconds + self::scheduledPullStartJitter($intervalSeconds)',
+            $src,
+            'the periodic arm must feed the resolved cadence plus the pid jitter (finding trakt-017).'
         );
         $this->assertStringNotContainsString(
             'Timer::add(self::SYNC_INTERVAL_SEC',
@@ -222,14 +248,14 @@ final class TraktSyncIntervalTest extends TestCase
         $logger = new IntervalLogCapture();
         $plugin = $this->boot($logger, 30);
 
-        $this->assertSame([['interval' => 1800.0, 'persistent' => true]], Timer::$arms);
+        $this->assertSame([$this->expectedArm(1800)], Timer::$arms);
         $this->assertSame(1, $this->liveTimerId($plugin));
 
         Timer::reset();
         $bad = new IntervalLogCapture();
         $this->boot($bad, 0);
 
-        $this->assertSame([['interval' => 1800.0, 'persistent' => true]], Timer::$arms);
+        $this->assertSame([$this->expectedArm(1800)], Timer::$arms);
         $this->assertNotEmpty($bad->warnings, 'The boot fallback must be logged, not silent.');
         $this->assertNotEmpty(
             array_filter(
@@ -255,7 +281,7 @@ final class TraktSyncIntervalTest extends TestCase
         $this->assertSame([1], Timer::$cancels, 'The old timer id must be cancelled.');
         $this->assertCount(2, Timer::$arms);
         $this->assertSame(
-            ['interval' => 2700.0, 'persistent' => true],
+            $this->expectedArm(2700),
             Timer::$arms[1],
             'The re-arm must use the NEW interval.'
         );
@@ -304,7 +330,7 @@ final class TraktSyncIntervalTest extends TestCase
         // ...and flipping the gate open re-arms the current cadence live.
         $plugin->configure($this->settingsArray(45));
         $this->assertCount(2, Timer::$arms);
-        $this->assertSame(['interval' => 2700.0, 'persistent' => true], Timer::$arms[1]);
+        $this->assertSame($this->expectedArm(2700), Timer::$arms[1]);
         $this->assertSame(2, $this->liveTimerId($plugin));
     }
 
@@ -325,6 +351,82 @@ final class TraktSyncIntervalTest extends TestCase
 
         $this->assertCount(1, Timer::$arms, 'Disabled lifecycle: no re-arm from settings.');
         $this->assertSame([1], Timer::$cancels);
+    }
+
+    /**
+     * S-trakt-017: the jitter is bounded by BOTH the absolute cap and a
+     * quarter of the cadence, so a short interval is never stretched out of
+     * proportion while a long one still staggers.
+     */
+    public function test_jitter_is_capped_absolutely_and_proportionally(): void
+    {
+        // Quarter-cadence binds below 1200s (4 * 300): a 60s interval can
+        // never be jittered by more than 15s.
+        for ($pid = 1; $pid <= 500; $pid++) {
+            $this->assertLessThanOrEqual(15, TraktPlugin::scheduledPullStartJitter(60, $pid));
+            $this->assertGreaterThanOrEqual(0, TraktPlugin::scheduledPullStartJitter(60, $pid));
+
+            // Absolute cap binds above 1200s: the default 1800s cadence and
+            // the 7-day ceiling never take an offset larger than the cap.
+            $this->assertLessThanOrEqual(300, TraktPlugin::scheduledPullStartJitter(1800, $pid));
+            $this->assertLessThanOrEqual(300, TraktPlugin::scheduledPullStartJitter(604800, $pid));
+        }
+    }
+
+    /**
+     * S-trakt-017: the whole point is that distinct worker pids do NOT all
+     * arm the same delay. Across a realistic pid spread the offsets must
+     * actually vary (a hash that collapsed to one value would keep the
+     * stampede).
+     */
+    public function test_jitter_varies_across_pids(): void
+    {
+        $offsets = [];
+        for ($pid = 1; $pid <= 200; $pid++) {
+            $offsets[TraktPlugin::scheduledPullStartJitter(1800, $pid)] = true;
+        }
+
+        $this->assertGreaterThan(
+            1,
+            count($offsets),
+            'Distinct pids must produce more than one offset — a constant jitter is no stagger.'
+        );
+    }
+
+    /**
+     * S-trakt-017: the offset is a pure function of (cadence, pid) — a
+     * process re-arming the same cadence gets the same delay, and the
+     * current-process default resolves deterministically within a call.
+     */
+    public function test_jitter_is_deterministic_per_pid(): void
+    {
+        $this->assertSame(
+            TraktPlugin::scheduledPullStartJitter(1800, 4321),
+            TraktPlugin::scheduledPullStartJitter(1800, 4321),
+            'The same (cadence, pid) must yield the same offset.'
+        );
+
+        $resolved = TraktPlugin::scheduledPullStartJitter(1800);
+        $this->assertSame(
+            $resolved,
+            TraktPlugin::scheduledPullStartJitter(1800),
+            'The no-pid default must be stable within a process.'
+        );
+        $this->assertIsInt($resolved);
+    }
+
+    /**
+     * S-trakt-017: jitter is an optimisation, never a way to arm differently
+     * than before. A non-positive cadence and an unresolvable pid (false, or
+     * a non-positive value) both collapse to a zero offset.
+     */
+    public function test_jitter_degrades_to_zero_on_degenerate_input(): void
+    {
+        $this->assertSame(0, TraktPlugin::scheduledPullStartJitter(0, 1234));
+        $this->assertSame(0, TraktPlugin::scheduledPullStartJitter(-100, 1234));
+        $this->assertSame(0, TraktPlugin::scheduledPullStartJitter(1800, false));
+        $this->assertSame(0, TraktPlugin::scheduledPullStartJitter(1800, 0));
+        $this->assertSame(0, TraktPlugin::scheduledPullStartJitter(1800, -5));
     }
 }
 
