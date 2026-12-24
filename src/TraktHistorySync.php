@@ -740,11 +740,12 @@ class TraktHistorySync
     /**
      * Batch-resolve local media item ids for a page of Trakt history entries.
      *
-     * Same semantics as the former per-entry lookup (tmdb, tvdb,
-     * imdb priority; JSON_EXTRACT equality first, LIKE fallback second), but
-     * each id-type costs one JSON_EXTRACT IN (...) query and at most one
-     * LIKE ... OR ... query for the whole page. All values stay bound
-     * parameters; LIKE metacharacters in remote values are neutralised.
+     * The rules are the ones the per-entry lookup applied before S-trakt-025
+     * retired it (tmdb, tvdb, imdb priority; JSON_EXTRACT equality first,
+     * LIKE fallback second), batched: each id-type costs one JSON_EXTRACT
+     * IN (...) query and at most one LIKE ... OR ... query for the whole
+     * page. All values stay bound parameters; LIKE metacharacters in remote
+     * values are neutralised.
      *
      * @param array<array-key, mixed> $items History entries keyed as the caller keys them
      *
@@ -795,9 +796,10 @@ class TraktHistorySync
             // S-trakt-06 (phlix-trakt-013): the compared side is wrapped in
             // JSON_UNQUOTE so it lands in the same string domain as the
             // bound values — a numeric-stored {"tmdb_id": 123} and a
-            // string-stored {"tmdb_id": "123"} both match "123". The single
-            // lookup applies the identical law; batch and single can never
-            // disagree on which entries resolve.
+            // string-stored {"tmdb_id": "123"} both match "123". S-trakt-025
+            // retired the single-row lookup with it, so this is the ONE
+            // external-id comparison domain in src/ and there is no second
+            // path left to disagree with (the retired name stays banned).
             $values = array_map('strval', array_keys($wanted));
             $jsonPath = '$.' . $idType . '_id';
             $marks = implode(',', array_fill(0, count($values), '?'));
@@ -1016,8 +1018,13 @@ class TraktHistorySync
 
         // Collect EVERY candidate — no LIMIT 1: which row the engine meets
         // first is storage order, and letting that decide the bind is the
-        // unintended-item hole this cure closes.
-        /** @var array<string, true> $candidates */
+        // unintended-item hole this cure closes. Dedupe by VALUE, not by
+        // array key: PHP coerces a decimal-string key to int, and
+        // parseIdColumnFromQueryResult lawfully returns (string) $id for an
+        // INT id column, so a keyed set would hand array_key_first() an int
+        // and the ?string return would die with a TypeError instead of the
+        // fail-closed null this method promises (r1 finding 1).
+        /** @var array<int, string> $candidates */
         $candidates = [];
         if (is_array($result)) {
             foreach ($result as $row) {
@@ -1025,8 +1032,8 @@ class TraktHistorySync
                     continue;
                 }
                 $id = $this->parseIdColumnFromQueryResult([$row]);
-                if ($id !== null) {
-                    $candidates[$id] = true;
+                if ($id !== null && !in_array($id, $candidates, true)) {
+                    $candidates[] = $id;
                 }
             }
         }
@@ -1042,7 +1049,7 @@ class TraktHistorySync
             return null;
         }
 
-        $mediaItemId = count($candidates) === 1 ? array_key_first($candidates) : null;
+        $mediaItemId = count($candidates) === 1 ? ($candidates[0] ?? null) : null;
         if ($mediaItemId === null) {
             return null;
         }
@@ -1613,9 +1620,11 @@ class TraktHistorySync
      * Trust a remote rating year only inside the plausible release range.
      *
      * The old arm cast anything is_numeric straight to int, so a payload
-     * year of '1e400' became PHP_INT_MAX under a deprecation; a number
-     * outside 1800-9999 is not a year and reads as "no year" — the same
-     * distrust of remote numeric shapes phlix-trakt-034 applied to runtime.
+     * year of '1e400' became int 0 (PHP 8.3: both the numeric-string cast
+     * and the out-of-range float cast land on 0, no notice) and that bogus
+     * year then drove the title/year lookup; a number outside 1800-9999 is
+     * not a year and reads as "no year" — the same distrust of remote
+     * numeric shapes phlix-trakt-034 applied to runtime.
      *
      * @param mixed $year Raw remote value
      *

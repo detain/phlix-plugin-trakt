@@ -967,7 +967,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
      * comparison domain in src/ and no path left to disagree with. The
      * retired name is banned by source scan.
      */
-    public function testBatchAndSingleIdLookupsCompareInTheSameQuotedDomain(): void
+    public function testBatchResolverIsTheOnlyExternalIdComparisonDomain(): void
     {
         $db = new TestableConnection();
         $db->setResults([[['id' => 'm1', 'ext_id' => '123']]]);

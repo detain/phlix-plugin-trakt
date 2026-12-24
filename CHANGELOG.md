@@ -39,7 +39,10 @@ covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
   seam itself stays unwired, and `TraktRatingsSeamHardeningTest` pins all
   of it: zero production callers, the banned substring arm, the
   batch-before-write order, and the survival of the PG-141/hardening
-  notes.
+  notes. Round-1 cure: the exact resolver dedupes candidates by VALUE, never
+  by array key — PHP coerces a numeric-string key to int, so an int-typed
+  id column used to hand `array_key_first()` an int and the `?string` return
+  died with a `TypeError` instead of the promised fail-closed null.
 
 **S-trakt-020** — 2026-12-24 (finding trakt-020)
 

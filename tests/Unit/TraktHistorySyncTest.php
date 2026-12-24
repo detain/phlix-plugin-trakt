@@ -591,6 +591,38 @@ final class TraktHistorySyncTest extends TraktTestCase
         $this->assertSame('only-one', $method->invoke($sync, 'Sole Item', null, 'movie'));
     }
 
+    /**
+     * S-trakt-025 r1 finding 1: parseIdColumnFromQueryResult lawfully admits
+     * an int id column and hands it back as a string, but PHP coerces a
+     * numeric-string ARRAY KEY to an int, so the candidate set's sole key was
+     * an int and array_key_first() returned an int into a ?string return —
+     * a TypeError under strict_types, not the fail-closed null the docblock
+     * promises. The shipped schema stores CHAR(36) UUIDs, so today it is
+     * unreachable; the resolver's own contract admits int ids, and pre-wiring
+     * day is exactly when that fires. It must return a string.
+     */
+    public function testExactTitleYearResolverStaysInTheStringDomainForIntIdColumns(): void
+    {
+        $db = new TraktHistorySyncTestDbDouble();
+        $db->setResults([
+            [['id' => 42]],                 // single int id
+            [['id' => 7], ['id' => 7]],     // same int id twice: one candidate
+            [['id' => 8], ['id' => 9]],     // two int ids: refuse the bind
+        ]);
+        $sync = $this->createSync($db);
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
+        $method->setAccessible(true);
+
+        $single = $method->invoke($sync, 'Integer Id Item', 2024, 'movie');
+        $this->assertSame('42', $single, 'an int id column resolves as a string id');
+        $this->assertIsString($single);
+
+        $this->assertSame('7', $method->invoke($sync, 'Repeated Int Id', 2024, 'movie'));
+        $this->assertNull($method->invoke($sync, 'Ambiguous Int Ids', 2024, 'movie'));
+    }
+
     public function testNormalizeTitleForMatchFailsClosedOnInvalidUtf8(): void
     {
         $method = new \ReflectionMethod(TraktHistorySync::class, 'normalizeTitleForMatch');
@@ -600,6 +632,31 @@ final class TraktHistorySyncTest extends TraktTestCase
         // \xA0 alone is invalid UTF-8: the /u collapse fails and the title
         // normalises to '' — an unnormalisable remote title binds nothing.
         $this->assertSame('', $method->invoke(null, "\xA0"));
+    }
+
+    /**
+     * S-trakt-025 r1 finding 5: the 1800-9999 trust gate on remote rating
+     * years is now pinned directly, not only through normal-year paths. The
+     * boundaries belong to the range; every corrupt numeric shape (the
+     * phlix-trakt-034 family) and every non-number reads as "no year".
+     */
+    public function testRatingYearTrustsOnlyThePlausibleReleaseRange(): void
+    {
+        $method = new \ReflectionMethod(TraktHistorySync::class, 'ratingYear');
+        $method->setAccessible(true);
+
+        $this->assertSame(2024, $method->invoke(null, '2024'));
+        $this->assertSame(1999, $method->invoke(null, 1999));
+        $this->assertSame(1800, $method->invoke(null, 1800));
+        $this->assertSame(9999, $method->invoke(null, '9999'));
+
+        $this->assertNull($method->invoke(null, 1799));
+        $this->assertNull($method->invoke(null, 10000));
+        $this->assertNull($method->invoke(null, '1e400'));
+        $this->assertNull($method->invoke(null, INF));
+        $this->assertNull($method->invoke(null, '99999999999999999999999999'));
+        $this->assertNull($method->invoke(null, 'n/a'));
+        $this->assertNull($method->invoke(null, null));
     }
 
     public function testParseWatchedAtWithValidDate(): void
