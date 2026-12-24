@@ -9,6 +9,7 @@ use Phlix\Plugins\Scrobbler\Trakt\HttpClientInterface;
 use Phlix\Plugins\Scrobbler\Trakt\RemoteText;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -1363,6 +1364,205 @@ final class TraktApiTest extends TestCase
         $this->assertNotSame($giant, $result2['watched_at']);
         $this->assertLessThanOrEqual(512 + 12, mb_strlen((string) $result2['watched_at']));
         $this->assertStringEndsWith(' [truncated]', (string) $result2['watched_at']);
+    }
+
+    // --- finding trakt-030: scrobble reply shape ----------------------------
+
+    /**
+     * Trakt documents the scrobble reply as a NESTED
+     * {"status":{"action":…,"ignore_type":…}} object. The nested shape is
+     * read first, and an `ignored` verdict keeps its reason — the historic
+     * code read only top-level keys, so every real reply looked empty.
+     */
+    public function testScrobbleParsesTheDocumentedNestedStatusShape(): void
+    {
+        $http = new MockHttpClient([[
+            'status' => [
+                'action' => 'ignored',
+                'ignore_type' => 'already_playing',
+                'watched_at' => '2026-06-28T00:00:00Z',
+            ],
+        ]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStart($this->makeMovieItem(), 10.0, 'tok');
+
+        $this->assertSame('ignored', $result['action']);
+        $this->assertSame('already_playing', $result['ignore_type']);
+        $this->assertSame('2026-06-28T00:00:00Z', $result['watched_at']);
+        $this->assertArrayNotHasKey('drift', $result);
+        $this->assertArrayNotHasKey('skipped', $result);
+    }
+
+    /**
+     * The legacy top-level shape still parses — a tolerant reader, not a
+     * second contract: same action, same watched_at, no drift flag.
+     */
+    public function testScrobbleStillToleratesTheLegacyTopLevelShape(): void
+    {
+        $http = new MockHttpClient([[
+            'action' => 'stop',
+            'watched_at' => '2026-06-28T00:00:00Z',
+            'ignore_type' => 'paused',
+        ]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStop($this->makeMovieItem(), 99.0, 'tok');
+
+        $this->assertSame('stop', $result['action']);
+        $this->assertSame('paused', $result['ignore_type']);
+        $this->assertSame('2026-06-28T00:00:00Z', $result['watched_at']);
+        $this->assertArrayNotHasKey('drift', $result);
+    }
+
+    /**
+     * The nested shape wins where both are present, so a proxy that echoes a
+     * top-level key cannot overrule the server's own status block.
+     */
+    public function testScrobblePrefersNestedStatusOverAConflictingTopLevelKey(): void
+    {
+        $http = new MockHttpClient([[
+            'action' => 'start',
+            'status' => ['action' => 'ignored', 'ignore_type' => 'too_high_percent'],
+        ]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStart($this->makeMovieItem(), 95.0, 'tok');
+
+        $this->assertSame('ignored', $result['action']);
+        $this->assertSame('too_high_percent', $result['ignore_type']);
+    }
+
+    /**
+     * The fabricated fallbacks are gone. A reply that names no action used to
+     * be answered with the action we ASKED for and a local date('c'), which
+     * made total shape drift indistinguishable from a confirmed scrobble;
+     * now the action is null, the reply is flagged, and a timestamp the
+     * server never sent is not invented.
+     */
+    public function testScrobbleReportsDriftInsteadOfFabricatingActionAndTimestamp(): void
+    {
+        $http = new MockHttpClient([['note' => 'no status here']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobblePause($this->makeMovieItem(), 50.0, 'tok');
+
+        $this->assertNull($result['action']);
+        $this->assertTrue($result['drift']);
+        $this->assertArrayNotHasKey('watched_at', $result);
+        $this->assertSame('POST', $http->lastMethod);
+    }
+
+    /**
+     * An action outside the enumerated set is drift, not a success — a
+     * non-string is the same. The allowed values are pinned as data so the
+     * list itself is under test, not just its use.
+     *
+     * @return array<string, array{mixed}>
+     */
+    public static function unenumeratedActionProvider(): array
+    {
+        return [
+            'invented verb' => ['refresh'],
+            'empty string' => [''],
+            'null' => [null],
+            'int' => [7],
+            'array' => [['start']],
+        ];
+    }
+
+    #[DataProvider('unenumeratedActionProvider')]
+    public function testScrobbleRejectsAnActionOutsideTheEnumeratedSet(mixed $rawAction): void
+    {
+        $http = new MockHttpClient([['status' => ['action' => $rawAction]]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStart($this->makeMovieItem(), 10.0, 'tok');
+
+        $this->assertNull($result['action']);
+        $this->assertTrue($result['drift']);
+    }
+
+    public function testScrobbleActionSetIsExactlyTheDocumentedFive(): void
+    {
+        $this->assertSame(
+            ['start', 'pause', 'stop', 'completed', 'ignored'],
+            TraktApi::SCROBBLE_ACTIONS,
+            'the accepted scrobble answers are enumerated, never widened by silence'
+        );
+    }
+
+    /**
+     * Every enumerated action parses honestly (and only `ignored` is expected
+     * to carry an ignore_type — the reader does not filter the field by
+     * action, so a reason beside any answer still reaches the caller).
+     *
+     * @return array<string, array{string}>
+     */
+    public static function enumeratedActionProvider(): array
+    {
+        return [
+            'start' => ['start'],
+            'pause' => ['pause'],
+            'stop' => ['stop'],
+            'completed' => ['completed'],
+            'ignored' => ['ignored'],
+        ];
+    }
+
+    #[DataProvider('enumeratedActionProvider')]
+    public function testEveryEnumeratedActionParsesFromTheNestedShape(string $action): void
+    {
+        $http = new MockHttpClient([['status' => ['action' => $action]]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStart($this->makeMovieItem(), 10.0, 'tok');
+
+        $this->assertSame($action, $result['action']);
+        $this->assertArrayNotHasKey('drift', $result);
+    }
+
+    /**
+     * A remote ignore_type is remote text and crosses the same bound as
+     * watched_at (finding 032 law applies to the new field too).
+     */
+    public function testScrobbleBoundsRemoteIgnoreTypeText(): void
+    {
+        $giant = str_repeat('E', 5000);
+        $http = new MockHttpClient([['status' => ['action' => 'ignored', 'ignore_type' => $giant]]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $result = $api->scrobbleStart($this->makeMovieItem(), 10.0, 'tok');
+
+        $this->assertNotSame($giant, $result['ignore_type']);
+        $this->assertLessThanOrEqual(512 + 12, mb_strlen((string) $result['ignore_type']));
+        $this->assertStringEndsWith(' [truncated]', (string) $result['ignore_type']);
+    }
+
+    /**
+     * The no-external-ID path never touched the wire, so its local action and
+     * timestamp stay honest — the removal above must not reach into it.
+     */
+    public function testScrobbleSkippedPathStillReportsLocallyKnownAction(): void
+    {
+        $http = new MockHttpClient([['status' => ['action' => 'ignored']]]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $item = new \Phlix\Media\Library\MediaItem(
+            id: 'mi-no-id-2',
+            name: 'Still No-ID',
+            type: 'movie',
+            path: '/movies/no-id.mkv',
+            metadata: [],
+        );
+
+        $result = $api->scrobbleStart($item, 10.0, 'tok');
+
+        $this->assertSame('start', $result['action']);
+        $this->assertTrue($result['skipped']);
+        $this->assertArrayHasKey('watched_at', $result);
+        $this->assertArrayNotHasKey('drift', $result);
+        $this->assertSame('', $http->lastMethod);
     }
 
     public function testAddToHistoryResponseDebugLogIsBounded(): void

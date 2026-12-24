@@ -60,6 +60,23 @@ class TraktApi
      */
     public const DEFAULT_REDIRECT_URI = 'https://localhost/api/v1/oauth/trakt/callback';
 
+    /**
+     * The `action` values Trakt is allowed to answer a scrobble with
+     * (finding trakt-030).
+     *
+     * The three states this plugin itself sends (start/pause/stop) plus the
+     * two verdicts only Trakt can issue: `completed` (a stop that closed the
+     * item out) and `ignored` (the server declined to record the scrobble —
+     * already in progress, playback too fast, high percent seen, and the
+     * rest, which arrive with an `ignore_type` explaining which). Anything
+     * else on the wire is reply-shape drift, never a success to absorb:
+     * {@see self::scrobble()} accepts an action from this list or reports
+     * that there was none.
+     *
+     * @var list<string>
+     */
+    public const SCROBBLE_ACTIONS = ['start', 'pause', 'stop', 'completed', 'ignored'];
+
     private readonly LoggerInterface $logger;
 
     private readonly string $redirectUri;
@@ -350,10 +367,12 @@ class TraktApi
      * @param float $progress Playback progress as a percentage (0-100)
      * @param string $accessToken OAuth access token
      *
-     * @return array<string, mixed> Scrobble response with `action` and
-     *         `watched_at`; when the item carries no Trakt-resolvable external
-     *         ID no request is sent and the response additionally carries
-     *         `'skipped' => true`
+     * @return array<string, mixed> Observed scrobble reply — `action` is what
+     *         Trakt answered with (null plus `'drift' => true` when the reply
+     *         shape is unrecognized), `ignore_type` when Trakt declined the
+     *         scrobble, and `watched_at` only when the remote sent one; when
+     *         the item carries no Trakt-resolvable external ID no request is
+     *         sent and the response additionally carries `'skipped' => true`
      *
      * @throws TraktApiException|TraktAuthenticationException On API error or auth failure
      * @since 1.1.0
@@ -373,10 +392,12 @@ class TraktApi
      * @param float $progress Playback progress as a percentage (0-100)
      * @param string $accessToken OAuth access token
      *
-     * @return array<string, mixed> Scrobble response with `action` and
-     *         `watched_at`; when the item carries no Trakt-resolvable external
-     *         ID no request is sent and the response additionally carries
-     *         `'skipped' => true`
+     * @return array<string, mixed> Observed scrobble reply — `action` is what
+     *         Trakt answered with (null plus `'drift' => true` when the reply
+     *         shape is unrecognized), `ignore_type` when Trakt declined the
+     *         scrobble, and `watched_at` only when the remote sent one; when
+     *         the item carries no Trakt-resolvable external ID no request is
+     *         sent and the response additionally carries `'skipped' => true`
      *
      * @throws TraktApiException|TraktAuthenticationException On API error or auth failure
      * @since 1.1.0
@@ -396,10 +417,12 @@ class TraktApi
      * @param float $progress Final playback progress as a percentage (0-100)
      * @param string $accessToken OAuth access token
      *
-     * @return array<string, mixed> Scrobble response with `action` and
-     *         `watched_at`; when the item carries no Trakt-resolvable external
-     *         ID no request is sent and the response additionally carries
-     *         `'skipped' => true`
+     * @return array<string, mixed> Observed scrobble reply — `action` is what
+     *         Trakt answered with (null plus `'drift' => true` when the reply
+     *         shape is unrecognized), `ignore_type` when Trakt declined the
+     *         scrobble, and `watched_at` only when the remote sent one; when
+     *         the item carries no Trakt-resolvable external ID no request is
+     *         sent and the response additionally carries `'skipped' => true`
      *
      * @throws TraktApiException|TraktAuthenticationException On API error or auth failure
      * @since 1.1.0
@@ -566,8 +589,15 @@ class TraktApi
      * @param float $progress Playback progress as a percentage (0-100)
      * @param string $accessToken OAuth access token
      *
-     * @return array<string, mixed> Scrobble response (`action` + `watched_at`,
-     *         plus `'skipped' => true` on the no-external-ID path)
+     * @return array<string, mixed> Observed scrobble reply: `action` is the
+     *         action Trakt actually answered with (one of
+     *         {@see self::SCROBBLE_ACTIONS}), or null when the reply carried
+     *         no recognizable one — in which case `'drift' => true` marks the
+     *         shape break instead of the historic `?? $action` absorbing it.
+     *         `watched_at` is present only when the remote sent one, and
+     *         `ignore_type` only when Trakt declined the scrobble. The
+     *         no-external-ID path sends nothing and returns the locally-known
+     *         `'action'`/`'watched_at'` plus `'skipped' => true`.
      *
      * @throws TraktApiException|TraktAuthenticationException
      */
@@ -606,17 +636,74 @@ class TraktApi
             'response' => self::boundResponse($response),
         ]);
 
-        return [
-            'action' => is_string($response['action'] ?? null) ? $response['action'] : $action,
-            // Finding 032: a remote watched_at is remote text — bound it on
-            // the way out too. Callers treat this value as an opaque
-            // display/log string; the normal ISO shape passes through
-            // RemoteText::bound() byte-identical, so honest values are
-            // untouched while oversized ones can no longer flood a log line.
-            'watched_at' => is_string($response['watched_at'] ?? null)
-                ? RemoteText::bound($response['watched_at'])
-                : date('c'),
-        ];
+        // Finding trakt-030: Trakt documents the scrobble reply as a NESTED
+        // {"status":{"action":…,"ignore_type":…}} object; the historic code
+        // read only top-level keys and papered over a missing one with
+        // `?? $action` / `?? date('c')`, so any reply-shape drift was
+        // indistinguishable from a confirmed scrobble. Read the documented
+        // nested shape first, tolerate the legacy top-level shape, and
+        // invent nothing: an answer outside SCROBBLE_ACTIONS is reported as
+        // no answer (action null + drift flag), never as the request we sent.
+        $status = is_array($response['status'] ?? null) ? $response['status'] : [];
+
+        $result = ['action' => self::scrobbleAction($status['action'] ?? $response['action'] ?? null)];
+        if ($result['action'] === null) {
+            $result['drift'] = true;
+        }
+
+        // An ignore carries the reason beside the action (already_playing,
+        // paused, too_high_percent, …). Surface it to the caller rather than
+        // discarding the only answer that says "Trakt did not record this".
+        $ignoreType = self::replyText($status['ignore_type'] ?? $response['ignore_type'] ?? null);
+        if ($ignoreType !== null) {
+            $result['ignore_type'] = $ignoreType;
+        }
+
+        // Finding 032 still holds on this leg: a remote watched_at is remote
+        // text, bound on the way out. It is now emitted only when the remote
+        // actually sent one — the local `date('c')` fabrication is gone, so a
+        // missing value can no longer masquerade as a server timestamp.
+        $watchedAt = self::replyText($status['watched_at'] ?? $response['watched_at'] ?? null);
+        if ($watchedAt !== null) {
+            $result['watched_at'] = $watchedAt;
+        }
+
+        return $result;
+    }
+
+    /**
+     * Narrow a remote scrobble `action` to the enumerated set (trakt-030).
+     *
+     * Anything that is not a string, or is a string Trakt has no such answer
+     * for, is shape drift and reports as null.
+     *
+     * @param mixed $value Raw decoded value from the reply
+     *
+     * @return string|null One of {@see self::SCROBBLE_ACTIONS}, or null
+     */
+    private static function scrobbleAction(mixed $value): ?string
+    {
+        return is_string($value) && in_array($value, self::SCROBBLE_ACTIONS, true) ? $value : null;
+    }
+
+    /**
+     * Read one remote string field through the RemoteText bound (trakt-030).
+     *
+     * A non-string or empty answer is "the remote did not say"; an honest
+     * value passes {@see RemoteText::bound()} byte-identical while an
+     * oversized one can no longer flood a log line (finding 032 law).
+     *
+     * @param mixed $value Raw decoded value from the reply
+     *
+     * @return string|null The bounded text, or null when there is none
+     */
+    private static function replyText(mixed $value): ?string
+    {
+        if (!is_string($value) || $value === '') {
+            return null;
+        }
+
+        return RemoteText::bound($value);
     }
 
     /**

@@ -272,6 +272,144 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         );
     }
 
+    // --- finding trakt-030: the scrobble reply is consumed, not discarded ---
+
+    /**
+     * The 'submitted' INFO line now carries the action Trakt ACTUALLY
+     * answered with, so the log distinguishes a server-confirmed start from
+     * a start we asked for and nobody acknowledged.
+     */
+    public function testScrobbleSubmittedLineCarriesTheObservedStatus(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')->willReturn(['action' => 'start']);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Pawnee Zoo', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $context = $this->logContext($logs, 'info', 'Trakt plugin: scrobble start submitted');
+        $this->assertNotNull($context);
+        $this->assertSame('start', $context['status']);
+        $this->assertNull(
+            $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start ignored by Trakt'),
+            'an accepted scrobble must not raise the ignore warning'
+        );
+    }
+
+    /**
+     * The meaningful ignore answers (already_playing, too_high_percent, …)
+     * reach the log as a warning carrying the reason, instead of riding the
+     * unqualified 'submitted' line as a success — the second half of the
+     * finding, and the half the historic code never observed at all.
+     */
+    public function testScrobbleIgnoreReachesCallerLogWithItsReason(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')->willReturn([
+            'action' => 'ignored',
+            'ignore_type' => 'already_playing',
+        ]);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Pawnee Zoo', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $context = $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start ignored by Trakt');
+        $this->assertNotNull($context, 'an ignored scrobble must surface as a warning');
+        $this->assertSame('already_playing', $context['ignore_type']);
+    }
+
+    /**
+     * A reply outside the enumerated shape is reported as drift rather than
+     * absorbed as the success that was requested.
+     */
+    public function testScrobbleReplyShapeDriftIsSurfaced(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStop')->willReturn(['action' => null, 'drift' => true]);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Pawnee Zoo', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'stop', $item, 99.0, 'fresh-access', $api);
+
+        $this->assertNotNull(
+            $this->logContext($logs, 'warning', 'Trakt plugin: scrobble stop reply shape unrecognized'),
+            'shape drift must not pass silently'
+        );
+        $this->assertNull(
+            $this->logContext($logs, 'warning', 'Trakt plugin: scrobble stop ignored by Trakt'),
+            'drift is not an ignore'
+        );
+    }
+
+    /**
+     * The locally-skipped path (no external ID, zero network) is not a
+     * server answer and must not raise either warning.
+     */
+    public function testScrobbleLocallySkippedReplyRaisesNoWarning(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')->willReturn([
+            'action' => 'start',
+            'watched_at' => '2026-06-28T00:00:00Z',
+            'skipped' => true,
+        ]);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Pawnee Zoo', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $this->assertSame([], array_values(array_filter(
+            $logs,
+            static fn (array $entry): bool => $entry['level'] === 'warning'
+        )), 'a locally-skipped scrobble logs no warning');
+    }
+
+    /**
+     * Both reply-consuming sites (first attempt and after-refresh retry)
+     * carry the observed status — pinned at source level for the retry leg,
+     * whose regime needs a 401 whose recovery adopts an advanced pair (same
+     * precedent as the trakt-040 pin above).
+     */
+    public function testBothScrobbleSubmittedSitesReportTheObservedStatus(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/TraktPlugin.php');
+
+        $codeOnly = (string) preg_replace('#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s', '', $source);
+
+        $this->assertSame(
+            2,
+            substr_count($codeOnly, "'status' => \$reply['action'] ?? null,"),
+            'both scrobble submitted log lines must carry the observed action (trakt-030)'
+        );
+        $this->assertSame(
+            2,
+            substr_count($codeOnly, '$this->noteScrobbleReply($action, $reply);'),
+            'both reply sites must route through the ignore/drift note (trakt-030)'
+        );
+    }
+
     /**
      * phlix-trakt-011: a 429 mid-walk keeps the fetched pages, notes the
      * window, and the frozen watermark forces a re-walk on the next tick.

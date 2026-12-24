@@ -1766,7 +1766,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         };
 
         try {
-            $post($accessToken);
+            // trakt-030: the reply is consumed, not discarded. `action` is
+            // whatever Trakt actually answered with, so an ignore (already
+            // playing etc.) or an unrecognized shape can no longer ride the
+            // 'submitted' line as an unqualified success.
+            $reply = $post($accessToken);
 
             $this->logger->info('Trakt plugin: scrobble ' . $action . ' submitted', [
                 // trakt-040 (SEC-005): the name is LOCAL text, but a
@@ -1775,18 +1779,24 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // remote titles do. Short titles pass byte-identical.
                 'title' => RemoteText::bound($mediaItem->name),
                 'progress' => $progressPercent,
+                'status' => $reply['action'] ?? null,
             ]);
+
+            $this->noteScrobbleReply($action, $reply);
         } catch (TraktAuthenticationException $e) {
             if ($this->refreshAfterAuthFailure($e, 'scrobble ' . $action)) {
                 try {
-                    $post($this->settings->accessToken ?? '');
+                    $reply = $post($this->settings->accessToken ?? '');
 
                     $this->logger->info('Trakt plugin: scrobble ' . $action . ' submitted after refresh', [
                         // trakt-040 (SEC-005): same bound as the first-attempt
                         // log line above.
                         'title' => RemoteText::bound($mediaItem->name),
                         'progress' => $progressPercent,
+                        'status' => $reply['action'] ?? null,
                     ]);
+
+                    $this->noteScrobbleReply($action, $reply);
                 } catch (TraktRateLimitException $retry) {
                     TraktPlugin::noteRateLimit($retry->retryAfter);
 
@@ -1825,6 +1835,48 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 'exception' => get_class($e),
                 'error' => $e->getMessage(),
             ]);
+        }
+    }
+
+    /**
+     * Surface the two answers a scrobble reply can carry that are NOT a
+     * plain acceptance (finding trakt-030).
+     *
+     * `ignored` is Trakt declining to record the scrobble — already playing,
+     * too high a percent already seen, paused at the wrong moment — and
+     * `ignore_type` says which. A reply whose action is outside the
+     * enumerated set arrives marked `drift`: the wire shape changed under us
+     * and the historic `?? $action` fallback used to report that as the
+     * success we asked for. Both are logged here, so the 'submitted' INFO
+     * line above is never the last word on a scrobble Trakt did not take.
+     *
+     * The locally-skipped path (no external ID) needs no note: the API layer
+     * already logged it and never sent a request.
+     *
+     * @param 'start'|'pause'|'stop' $action Scrobble action we sent
+     * @param array<string, mixed> $reply Parsed reply from the API layer
+     *
+     * @return void
+     */
+    private function noteScrobbleReply(string $action, array $reply): void
+    {
+        if (($reply['skipped'] ?? false) === true) {
+            return;
+        }
+
+        if (($reply['action'] ?? null) === 'ignored') {
+            $this->logger->warning('Trakt plugin: scrobble ' . $action . ' ignored by Trakt', [
+                'ignore_type' => $reply['ignore_type'] ?? null,
+            ]);
+
+            return;
+        }
+
+        // The raw reply body (bounded) is already on the wire at the API
+        // layer's 'Trakt API: scrobble response' debug line, so this warning
+        // names the break without re-echoing remote bytes.
+        if (isset($reply['drift'])) {
+            $this->logger->warning('Trakt plugin: scrobble ' . $action . ' reply shape unrecognized');
         }
     }
 
