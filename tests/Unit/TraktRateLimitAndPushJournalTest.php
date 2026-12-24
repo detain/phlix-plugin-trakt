@@ -216,13 +216,17 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
 
         $this->assertSame([null, null], $startAts);
 
-        // Truncated walks must not advance the watermark: the next tick
-        // re-walks from scratch instead of skipping the unfetched tail.
+        // Truncated walks must not advance the watermark. phlix-trakt-008
+        // pacing: the next tick runs INSIDE the window the 429 opened, so
+        // the walk stops before page 1 and fires no request at all — no
+        // repeat burst. The watermark stays at its last trusted point, so
+        // once the window ends a later tick re-walks from scratch instead
+        // of skipping the unfetched tail.
         $second = new TraktHistorySync($api, $watchHistory, $settings, $db, $logger);
         $second->syncTraktToPhlix('default');
 
-        $this->assertCount(4, $startAts);
-        $this->assertSame([null, null, null, null], $startAts);
+        $this->assertCount(2, $startAts, 'the next tick must not burst the walk again');
+        $this->assertSame([null, null], $startAts);
     }
 
     /**

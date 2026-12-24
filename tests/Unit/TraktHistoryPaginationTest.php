@@ -7,6 +7,8 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 use Phlix\Auth\WatchHistory;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
+use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
+use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
@@ -30,6 +32,18 @@ use Workerman\MySQL\Connection;
 #[AllowMockObjectsWithoutExpectations]
 final class TraktHistoryPaginationTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        // The pacing law (phlix-trakt-008) reads the process-wide defer
+        // window, so every walk in this file must start with it closed.
+        TraktPlugin::resetRateLimit();
+    }
+
+    protected function tearDown(): void
+    {
+        TraktPlugin::resetRateLimit();
+    }
+
     /**
      * @param list<list<array<string, mixed>>> $pages Successive API responses.
      */
@@ -436,5 +450,140 @@ final class TraktHistoryPaginationTest extends TestCase
             $lifted,
             'a cap-truncated walk has no known frontier; no tick may ride a watermark advanced over it'
         );
+    }
+
+    // --- page-walk pacing (phlix-trakt-008 / S-trakt-008) -------------------
+
+    /**
+     * CONSEQUENCE: the walk fires up to HISTORY_MAX_PAGES requests
+     * back-to-back. With pacing, the limiter is consulted at every page
+     * boundary BEFORE the request goes out — so a walk that starts inside
+     * an open defer window must not fire a single page request.
+     */
+    public function test_walk_started_inside_an_open_window_fires_no_page_request(): void
+    {
+        $calls = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit) use (&$calls): array {
+                $calls++;
+
+                return $this->fullPage();
+            }
+        );
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'pace-window-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        TraktPlugin::noteRateLimit(600);
+
+        $this->assertSame([], $this->fetchAll($sync));
+        $this->assertSame(
+            0,
+            $calls,
+            'an open rate-limit window must stop the walk before page 1 instead of bursting the cap at a known-limited endpoint'
+        );
+    }
+
+    /**
+     * CONSEQUENCE: a mid-walk 429 stops the walk at once — the remaining
+     * pages are NOT requested — and the Retry-After hint is honoured as the
+     * process-wide window that paces every later page boundary.
+     */
+    public function test_mid_walk_429_stops_the_walk_without_bursting_the_remaining_pages(): void
+    {
+        $calls = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit) use (&$calls): array {
+                $calls++;
+                if ($page === 1) {
+                    return $this->fullPage();
+                }
+
+                throw new TraktRateLimitException('limited', 42);
+            }
+        );
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'pace-midwalk-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        $all = $this->fetchAll($sync);
+
+        $this->assertSame(
+            2,
+            $calls,
+            'the walk must stop at the 429 (page 1 + the page that hit it); firing pages 3..cap is the burst this law forbids'
+        );
+        $this->assertCount($this->pageSize(), $all, 'pages fetched before the 429 are kept');
+        $this->assertTrue(TraktPlugin::rateLimitActive(), 'the hint opened the defer window');
+        $this->assertGreaterThan(
+            time() + 41,
+            (int) TraktPlugin::rateLimitedUntil(),
+            'Retry-After is honoured before any page N+1 request could fire'
+        );
+    }
+
+    /**
+     * CONSEQUENCE: the next tick must not repeat the burst. A walk cut
+     * short by a 429 leaves its pages un-advanced in the watermark AND
+     * leaves the window open, so the immediately following tick stops
+     * before page 1 — zero further requests — instead of re-bursting
+     * ~10 req/min of allowance in seconds.
+     */
+    public function test_next_tick_does_not_repeat_the_burst_and_the_watermark_is_kept(): void
+    {
+        $startAts = [];
+        $calls = 0;
+        $entry = ['movie' => ['ids' => ['tmdb' => 77]], 'watched_at' => '2024-06-01T00:00:00Z'];
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit, ?int $startAt = null) use (&$calls, &$startAts, $entry): array {
+                $calls++;
+                $startAts[] = $startAt;
+                if ($page === 1) {
+                    return array_fill(0, $this->pageSize(), $entry);
+                }
+
+                throw new TraktRateLimitException('limited', 42);
+            }
+        );
+        $make = fn (): TraktHistorySync => new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'pace-nexttick-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        $make()->syncTraktToPhlix('default');
+        $this->assertSame(2, $calls, 'tick 1: page 1 lands, page 2 hits the limiter, walk stops');
+        $this->assertTrue(TraktPlugin::rateLimitActive());
+
+        // Watermark kept: the truncated walk must not have lifted it.
+        $property = new \ReflectionProperty(TraktHistorySync::class, 'historyWatermarks');
+        $property->setAccessible(true);
+        $this->assertArrayNotHasKey(
+            'pace-nexttick-user',
+            $property->getValue(),
+            'a 429-truncated walk must leave the watermark at its last trusted point'
+        );
+
+        // Next tick, still inside the window: no repeat burst.
+        $make()->syncTraktToPhlix('default');
+        $this->assertSame(
+            2,
+            $calls,
+            'the next tick runs inside the window the 429 opened and must fire no page request'
+        );
+        $this->assertSame([null, null], $startAts);
     }
 }

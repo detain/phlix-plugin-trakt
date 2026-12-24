@@ -140,6 +140,14 @@ class TraktHistorySync
      * transient or credential — propagate verbatim; each caller decides
      * its own degradation law.
      *
+     * Pacing (phlix-trakt-008): the process-wide rate-limit window is
+     * consulted at EVERY page boundary, before the request goes out. A
+     * walk that starts inside an open window fires no request at all, and
+     * a mid-walk 429 — whose Retry-After opens the window the same tick —
+     * stops the walk at that page instead of bursting the remaining
+     * pages into a known-limited endpoint. Both arms mark the walk
+     * truncated, so the watermark is kept and a later tick re-walks.
+     *
      * @param callable(int): array<mixed> $fetchPage Receives the 1-based
      *        page number, returns that page's items.
      * @param string $what Label woven into the cap warning ("history",
@@ -156,6 +164,27 @@ class TraktHistorySync
         $all = [];
 
         for ($page = 1; $page <= self::HISTORY_MAX_PAGES; $page++) {
+            // phlix-trakt-008: honour Retry-After before page N+1 — the
+            // limiter is consulted mid-walk, not only at the tick entry.
+            // An open window stops the walk with the pages kept; marking
+            // it truncated keeps the watermark at its last trusted point
+            // so a later tick re-walks the un-fetched tail.
+            if (TraktPlugin::rateLimitActive()) {
+                $this->rateLimitTruncatedWalk = true;
+
+                $this->logger->warning(
+                    'Trakt history sync: rate-limit window active mid-'
+                    . $what . ' walk; stopping before page ' . $page,
+                    [
+                        'until' => TraktPlugin::rateLimitedUntil(),
+                        'pages_fetched' => $page - 1,
+                        'items_kept' => count($all),
+                    ]
+                );
+
+                break;
+            }
+
             try {
                 $batch = $fetchPage($page);
             } catch (TraktRateLimitException $e) {
@@ -163,6 +192,9 @@ class TraktHistorySync
                 // The window is noted for the whole process, the pages fetched
                 // so far are kept and processed normally, and the truncated
                 // walk below must not advance the watermark (re-walk next tick).
+                // phlix-trakt-008: the noted window is what paces the walk —
+                // the loop-top check above stops before page N+1, so the
+                // remaining pages are never burst into the limiter.
                 TraktPlugin::noteRateLimit($e->retryAfter);
                 $this->rateLimitTruncatedWalk = true;
 
