@@ -1138,6 +1138,46 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
+     * trakt-044 (S-trakt-041): a legacy/corrupt row — tokens present,
+     * expires_at null (the shape fromArray() coerces a missing/non-int
+     * expiry into) — must trigger the PROACTIVE refresh instead of leaning
+     * on reactive 401 recovery. On the parent this is RED: the null expiry
+     * with a present token read as "not expired", the fast path returned
+     * true, and the dead link kept its owner scrobble-less until a request
+     * bounced.
+     */
+    public function testNullExpiryTriggersProactiveRefresh(): void
+    {
+        $api = new FakeTraktApi();
+        $api->refreshResult = [
+            'access_token' => 'rotated-access',
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 7200,
+        ];
+        $repo = new RecordingSettingsRepository();
+
+        $plugin = new TraktPlugin(
+            new TraktSettings(
+                accessToken: 'legacy-access',
+                refreshToken: 'legacy-refresh',
+                // expiresAt deliberately null: the stored row written
+                // before expiry was kept.
+                username: 'testuser',
+            ),
+            new NullLogger(),
+            $api,
+            $repo,
+        );
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'an unknown expiry must heal by rotation');
+        $this->assertSame(1, $api->refreshCalls, 'unknown expiry must refresh proactively, not wait for a 401');
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertNotNull($settings->expiresAt, 'after rotation the row carries a real expiry');
+        $this->assertFalse($settings->isTokenExpired(), 'the healed row is no longer read as expired');
+    }
+
+    /**
      * PG-139: with a linked account the no-writer persist is a credential
      * custody incident, not a cosmetic miss — it must log at ERROR, and
      * name the missing binding (parent logged a warning).

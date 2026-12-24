@@ -182,6 +182,32 @@ final class TraktSettingsTest extends TestCase
         $this->assertTrue($settings->isTokenExpired());
     }
 
+    /**
+     * trakt-044 (S-trakt-041) pin: a token with an UNKNOWN expiry is expired.
+     * fromArray() coerces a missing/non-int `expires_at` to null, so legacy
+     * rows written before expiry was stored — and corrupt ones — arrive with
+     * a present access token and no expiry to check. "Cannot prove fresh"
+     * must read as expired so those rows take the proactive refresh path in
+     * TraktPlugin::ensureFreshToken() instead of leaning on reactive 401
+     * recovery (which on the parent this shape skipped entirely).
+     */
+    public function testIsTokenExpiredWhenExpiryIsUnknownDespiteToken(): void
+    {
+        $legacyRow = TraktSettings::fromArray([
+            'access_token' => 'legacy-access',
+            'refresh_token' => 'legacy-refresh',
+        ]);
+        $this->assertTrue(
+            $legacyRow->isTokenExpired(),
+            'a stored row with no expires_at must read as expired, not as fresh forever'
+        );
+
+        $this->assertTrue(
+            (new TraktSettings(accessToken: 'test', refreshToken: 'refresh'))->isTokenExpired(),
+            'null expires_at is expired whether it came from storage or the constructor'
+        );
+    }
+
     public function testIsTokenValidWhenNotExpired(): void
     {
         $settings = new TraktSettings(

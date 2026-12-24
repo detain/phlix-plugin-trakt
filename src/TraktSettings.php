@@ -350,14 +350,26 @@ final class TraktSettings
      * refresh the token before it actually expires, preventing edge-case failures
      * where the token expires mid-request.
      *
-     * @return bool True when expired or no token exists
+     * trakt-044 (S-trakt-041): a NULL expiry is expired, token present or not.
+     * {@see fromArray()} coerces any missing/non-int `expires_at` to null, so a
+     * legacy row written before expiry was stored — or a corrupt one — arrives
+     * here with no expiry to check. Reading that as "not expired" handed the
+     * link's liveness entirely to the reactive 401 recovery: a token Trakt had
+     * already let lapse kept its owner silently scrobble-less until a request
+     * bounced. A token whose expiry is unknown cannot be PROVEN fresh, so it
+     * takes the proactive refresh path in {@see TraktPlugin::ensureFreshToken()}
+     * exactly like one past its buffer; the exchange rewrites a real expiry and
+     * the row heals. (This mirrors the M-TRAKT-16 law at the refresh-apply
+     * site: no usable expiry means the next call re-checks and refreshes again.)
+     *
+     * @return bool True when expired, about to expire, or the expiry is unknown
      *
      * @since 1.1.0
      */
     public function isTokenExpired(): bool
     {
         if ($this->expiresAt === null) {
-            return $this->accessToken === null;
+            return true;
         }
 
         // Proactive refresh: consider token "expired" when it will expire within

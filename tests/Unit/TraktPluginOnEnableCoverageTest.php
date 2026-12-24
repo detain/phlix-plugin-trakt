@@ -573,6 +573,7 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
         $settings = new TraktSettings(
             accessToken: 'test-access',
             refreshToken: 'test-refresh',
+            expiresAt: time() + 3600, // trakt-044: null expiry now refreshes proactively
             username: 'testuser',
             syncEnabled: true,
         );
@@ -614,6 +615,7 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
         $settings = new TraktSettings(
             accessToken: 'test-access',
             refreshToken: 'test-refresh',
+            expiresAt: time() + 3600, // trakt-044: null expiry now refreshes proactively
             username: 'testuser',
             syncEnabled: true,
         );
@@ -691,6 +693,7 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
         $settings = new TraktSettings(
             accessToken: 'test-access',
             refreshToken: 'test-refresh',
+            expiresAt: time() + 3600, // trakt-044: the arm is REACTIVE 401, so pin a provably fresh expiry
             username: 'testuser',
             syncEnabled: true,
         );
@@ -735,6 +738,7 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
         $settings = new TraktSettings(
             accessToken: 'test-access',
             refreshToken: 'test-refresh',
+            expiresAt: time() + 3600, // trakt-044: the arm is REACTIVE 401, so pin a provably fresh expiry
             username: 'testuser',
             syncEnabled: true,
         );
