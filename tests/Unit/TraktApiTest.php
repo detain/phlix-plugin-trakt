@@ -393,7 +393,7 @@ final class TraktApiTest extends TestCase
             name: 'Test Episode',
             type: 'episode',
             path: '/tv/show/s01e02.mkv',
-            metadata: ['tvdb_id' => 555, 'season_number' => 1, 'episode_number' => 2],
+            metadata: ['tvdb_id' => 555, 'season' => 1, 'episode' => 2],
         );
 
         $api->scrobblePause($item, 15, 'scrobble-token');
@@ -451,7 +451,7 @@ final class TraktApiTest extends TestCase
             name: 'History Episode',
             type: 'episode',
             path: '/tv/show/s01e02.mkv',
-            metadata: ['tvdb_id' => 555, 'season_number' => 1, 'episode_number' => 2],
+            metadata: ['tvdb_id' => 555, 'season' => 1, 'episode' => 2],
         );
 
         $watchedAt = new \DateTimeImmutable('2026-06-28T12:34:56+00:00');
@@ -604,7 +604,7 @@ final class TraktApiTest extends TestCase
             name: 'Test Episode',
             type: 'episode',
             path: '/tv/show/s01e01.mkv',
-            metadata: ['tvdb_id' => 555, 'season_number' => 1, 'episode_number' => 2],
+            metadata: ['tvdb_id' => 555, 'season' => 1, 'episode' => 2],
         );
 
         $api->addRating($item, 8, 'access-token');
@@ -670,7 +670,7 @@ final class TraktApiTest extends TestCase
             name: 'Test Episode',
             type: 'episode',
             path: '/tv/show/s01e01.mkv',
-            metadata: ['tvdb_id' => 555, 'season_number' => 3, 'episode_number' => 7],
+            metadata: ['tvdb_id' => 555, 'season' => 3, 'episode' => 7],
         );
 
         $api->removeRating($item, 'access-token');
@@ -812,8 +812,8 @@ final class TraktApiTest extends TestCase
                 'tvdb_id' => '',
                 'imdb_id' => '',
                 'tmdb_id' => '',
-                'season_number' => 1,
-                'episode_number' => 1,
+                'season' => 1,
+                'episode' => 1,
             ],
         );
 
@@ -1012,6 +1012,50 @@ final class TraktApiTest extends TestCase
 
         $this->assertSame(3, $http->lastData['episode']['season'] ?? null);
         $this->assertArrayNotHasKey('number', $http->lastData['episode']);
+    }
+
+    /**
+     * Finding trakt-001: the server scanner writes metadata_json with
+     * `season`/`episode` keys, so those win; a row carrying only the legacy
+     * `season_number`/`episode_number` names must still resolve through the
+     * fallback rather than ship an unnumbered episode.
+     */
+    public function testScrobbleReadsServerSeasonEpisodeKeysWithLegacyFallback(): void
+    {
+        // Server shape (what metadata_json actually carries) — the historic
+        // legacy-only read dropped these numbers entirely.
+        $http = new MockHttpClient([['action' => 'start', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $serverItem = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-server-keys',
+            name: 'Server-Keyed Episode',
+            type: 'episode',
+            path: '/tv/show/s02e05.mkv',
+            metadata: ['tvdb_id' => 555, 'season' => 2, 'episode' => 5],
+        );
+
+        $api->scrobbleStart($serverItem, 10.0, 'scrobble-token');
+
+        $this->assertSame(2, $http->lastData['episode']['season'] ?? null);
+        $this->assertSame(5, $http->lastData['episode']['number'] ?? null);
+
+        // Legacy-only row still resolves through the fallback.
+        $http = new MockHttpClient([['action' => 'start', 'watched_at' => '2026-06-28T00:00:00Z']]);
+        $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
+
+        $legacyItem = new \Phlix\Media\Library\MediaItem(
+            id: 'ep-legacy-keys',
+            name: 'Legacy-Keyed Episode',
+            type: 'episode',
+            path: '/tv/show/s04e06.mkv',
+            metadata: ['tvdb_id' => 555, 'season_number' => 4, 'episode_number' => 6],
+        );
+
+        $api->scrobbleStart($legacyItem, 10.0, 'scrobble-token');
+
+        $this->assertSame(4, $http->lastData['episode']['season'] ?? null);
+        $this->assertSame(6, $http->lastData['episode']['number'] ?? null);
     }
 
     public function testAddToHistoryOmitsSeasonAndNumberWhenEpisodeCarriesNeither(): void

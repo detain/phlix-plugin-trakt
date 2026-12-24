@@ -388,12 +388,23 @@ class TraktApi
             // library carried neither, so every unnumbered episode shipped a
             // confidently wrong S01E01. Emit the keys only when a value
             // exists; null and '' are both "unknown" (resolvableId dialect).
-            $season = self::resolvableId($item->metadata['season_number'] ?? null);
+            //
+            // Finding trakt-001: the server scanner writes metadata_json with
+            // `season`/`episode` keys (MediaScanner::3661, MediaItem::fromRow
+            // decodes them verbatim), while `season_number`/`episode_number`
+            // are the legacy/API-shape names. Read the server key first and
+            // fall back to the legacy one — reading only the legacy name
+            // dropped the numbers on every real episode row.
+            $season = self::resolvableId(
+                $item->metadata['season'] ?? $item->metadata['season_number'] ?? null
+            );
             if ($season !== null) {
                 $episode['season'] = $season;
             }
 
-            $number = self::resolvableId($item->metadata['episode_number'] ?? null);
+            $number = self::resolvableId(
+                $item->metadata['episode'] ?? $item->metadata['episode_number'] ?? null
+            );
             if ($number !== null) {
                 $episode['number'] = $number;
             }
