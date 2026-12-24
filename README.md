@@ -307,8 +307,11 @@ are queued instead of attempted. A page-walk cut short by a 429 keeps and
 processes the pages fetched so far and — like any truncated walk — does
 not advance the sync watermark, so the next tick re-walks from the last
 trusted point. Failed or deferred completion pushes are journaled and
-replayed once per scheduled tick (Trakt's `/sync/history` endpoint is
-idempotent, so a replay is never a double count); the journal is
+replayed once per scheduled tick — a tick suppressed by the shared ledger
+drains the journal too, and so does each on-demand `syncHistoryFromTrakt()`
+pull, so a process that never arms its own timer still replays its
+completions (finding phlix-trakt-006). Trakt's `/sync/history` endpoint is
+idempotent, so a replay is never a double count; the journal is
 process-lifetime and does not survive a restart. Only failures a replay can
 actually fix take a slot: a completion skipped by local validation — the item
 carries no external ID at all, so nothing was ever sent and nothing ever
@@ -338,7 +341,9 @@ could refresh the ledger — the plugin falls back to arming ungated exactly
 as before. On-demand paths (the admin sync, `syncHistoryFromTrakt`) stay
 ungated, and the host stamps those around its own sweep. One residual
 remains: a process that skipped arming at enable only re-checks the ledger
-at its next enable, so it stays quiet while the host sweep is healthy.
+at its next enable, so it stays quiet for pulls while the host sweep is
+healthy. Its journaled completions are not stranded there: the on-demand
+pull drains them after each run (finding phlix-trakt-006).
 
 Each scheduled pull itself is a delta walk: the syncer remembers the newest
 `watched_at` it has seen for the configured user (in-process, per username —

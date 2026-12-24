@@ -583,6 +583,66 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertSame(2, $pushes);
     }
 
+    /**
+     * phlix-trakt-006: under a coordinated install the host sweep keeps the
+     * shared ledger fresh, so every tick is due-gate suppressed. The
+     * suppression may skip only the PULL — the journaled completions must
+     * still drain on the same tick, or the README's "replayed once per
+     * scheduled tick" promise is unreachable exactly where the ledger works.
+     */
+    public function testLedgerSuppressedTickStillDrainsPushJournal(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [false, true]);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-sup');
+        $this->assertSame(1, $pushes);
+        $this->assertSame(1, TraktPushJournal::count(), 'the transient failure took its replay slot');
+
+        // Fresh shared ledger: another scheduler completed a pull inside
+        // this interval, so the tick must not pull.
+        $store = new JournalLedgerStore(time());
+        $prop = new \ReflectionProperty(TraktPlugin::class, 'syncStateStore');
+        $prop->setAccessible(true);
+        $prop->setValue($plugin, $store);
+
+        $this->invokeRunScheduledSync($plugin);
+
+        $this->assertSame(0, $pulls, 'the fresh ledger must still suppress the pull');
+        $this->assertSame([], $store->writes, 'a suppressed tick must not stamp completion');
+        $this->assertSame(2, $pushes, 'a suppressed tick must still drain the journal');
+        $this->assertSame(0, TraktPushJournal::count());
+        $this->assertNotNull($this->logContext($logs, 'info', 'Trakt plugin: queued history completion replayed'));
+    }
+
+    /**
+     * phlix-trakt-006: the on-demand pull entry drains the journal too. A
+     * process whose enable found the ledger fresh arms no timer at all
+     * (schedulePeriodicSync's suppression), so without this arm nothing ever
+     * runs inside that process again until the next enable — and completions
+     * journaled by its own stop events would strand for the process lifetime.
+     */
+    public function testOnDemandSyncDrainsPushJournal(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [false, true]);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-ond');
+        $this->assertSame(1, TraktPushJournal::count());
+
+        $synced = $plugin->syncHistoryFromTrakt(new RateLimitMapContainer([]));
+
+        $this->assertSame(0, $synced, 'the seam records zero written rows');
+        $this->assertSame(1, $pulls, 'the on-demand entry performs the pull');
+        $this->assertSame(2, $pushes, 'the on-demand entry drains the journal');
+        $this->assertSame(0, TraktPushJournal::count());
+        $this->assertNotNull($this->logContext($logs, 'info', 'Trakt plugin: queued history completion replayed'));
+    }
+
     private function makePlugin(NullLogger $logger, TraktApi $api): TraktPlugin
     {
         $settings = new TraktSettings(
@@ -696,6 +756,39 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         }
 
         return null;
+    }
+}
+
+/**
+ * Shared sync-state ledger double for the phlix-trakt-006 pins: carries a
+ * configurable last-completed-pull stamp under the host's key and records
+ * every write, so a test can prove a suppressed tick neither pulls nor
+ * stamps. Mirrors FakeSyncStateStore from TraktPluginOnEnableCoverageTest
+ * without the cross-file class dependency (direct-path runs of this file
+ * must stand alone).
+ */
+final class JournalLedgerStore extends \Phlix\Admin\SettingsRepository
+{
+    /** @var list<array{0: string, 1: mixed, 2: string}> */
+    public array $writes = [];
+
+    public function __construct(private readonly mixed $lastRunAt)
+    {
+        parent::__construct([]);
+    }
+
+    public function getOverride(string $key): ?array
+    {
+        if ($key !== TraktPlugin::SYNC_STATE_KEY || $this->lastRunAt === null) {
+            return null;
+        }
+
+        return ['value' => $this->lastRunAt, 'value_type' => 'int'];
+    }
+
+    public function set(string $key, mixed $value, string $valueType): void
+    {
+        $this->writes[] = [$key, $value, $valueType];
     }
 }
 

@@ -887,7 +887,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * live inside the sync). It owns the credential lifecycle: the pull
      * proactively rotates an expired token through the single-flight gate and
      * treats a server-side 401 as "one gated refresh then one re-pull"
-     * ({@see self::pullHistoryWithAuthRecovery()}).
+     * ({@see self::pullHistoryWithAuthRecovery()}). After the pull it drains
+     * the replay journal (phlix-trakt-006): in a coordinated install the
+     * shared ledger can suppress this process' timer arm entirely, so this
+     * on-demand entry is the only cadence that ever runs inside it.
      *
      * Each tick the resident server resolves a fresh entry instance — a new
      * TraktPlugin object — which applies the persisted settings but does not
@@ -931,7 +934,17 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return 0;
         }
 
-        return $this->pullHistoryWithAuthRecovery($profileId);
+        $synced = $this->pullHistoryWithAuthRecovery($profileId);
+
+        // phlix-trakt-006: drain the replay journal here too. In a
+        // coordinated install the shared ledger can suppress this process'
+        // timer arm entirely (schedulePeriodicSync), so the host's
+        // resident-worker on-demand pull is the only cadence that ever runs
+        // inside it — without this drain, completions journaled by this
+        // process' own stop events would never replay until the next enable.
+        $this->replayPushJournal();
+
+        return $synced;
     }
 
     /**
@@ -3230,7 +3243,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * A tick whose due re-check ({@see self::scheduledPullDue()} against the
      * shared ledger) finds a completed pull inside the interval skips the
-     * pull entirely; a normally returned pull stamps the ledger via
+     * pull entirely but still drains the replay journal (phlix-trakt-006 —
+     * suppression may cost the pull, never the journaled completions); a
+     * normally returned pull stamps the ledger via
      * {@see self::recordScheduledPullCompletion()} — the host
      * TraktSyncBoot::runIfDue() law: record completion, never failure.
      *
@@ -3276,6 +3291,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 'Trakt plugin: scheduled sync tick skipped — a pull completed within the last interval (shared '
                 . self::SYNC_STATE_KEY . ')'
             );
+
+            // phlix-trakt-006: the suppression may skip the PULL only — it
+            // must never strand journaled completions. The drain is local
+            // work with its own per-entry rate-limit re-check, and skipping
+            // the pull is precisely the coordinated-install case where this
+            // process' journal would otherwise sit until the next due tick
+            // (or, with the arm suppressed at enable, until the next
+            // enable) — the README's replay promise stays live either way.
+            $this->replayPushJournal();
 
             return;
         }
@@ -3331,7 +3355,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // covers BOTH pull entries — the scheduled tick and the on-demand
         // syncHistoryFromTrakt(). Returning 0 here means "no items synced",
         // the same contract the token-expiry skip already uses; the journal
-        // is drained in runScheduledSync() after the pull attempt.
+        // is drained by both entries after the pull attempt
+        // (phlix-trakt-006), and by a ledger-suppressed tick too.
         if (self::rateLimitActive()) {
             $this->logger->debug(
                 'Trakt plugin: history pull deferred — Trakt rate-limit window is active',
