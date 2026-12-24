@@ -691,10 +691,10 @@ final class CrossProcessRefreshRaceTest extends TestCase
         $this->assertSame([], $repo->saved, 'detection writes nothing back; storage is already cleared');
 
         // INFO-1 cure: the leg rides the house one-shot timer arm, it does
-        // not run inline on the caller's path. The stub (always loaded by
-        // tests/bootstrap.php) fires one-shots immediately — the unit-test
-        // equivalent of "next tick" — so the attempt is observable either
-        // way; the arm record pins the deferral SHAPE.
+        // not run inline on the caller's path. S-trakt-051 makes that directly
+        // observable: the stub now queues (never fires inline), so the revoke
+        // has NOT run by the time ensureFreshToken() returns — the arm record
+        // pins the deferral SHAPE, and only an explicit tick runs the leg.
         $this->assertCount(
             $armsBefore + 1,
             \Workerman\Timer::$arms,
@@ -704,7 +704,9 @@ final class CrossProcessRefreshRaceTest extends TestCase
             \Workerman\Timer::$arms[$armsBefore]['persistent'],
             'the revoke arm is a one-shot, never a repeating timer'
         );
-        $this->assertSame(1, $api->revokeCalls, 'the revoke ran (stub one-shots fire on the next tick)');
+        $this->assertSame(0, $api->revokeCalls, 'the revoke did not run inline on the caller path (INFO-1)');
+        $this->assertSame(1, \Workerman\Timer::tick(), 'the queued revoke runs on the explicit tick');
+        $this->assertSame(1, $api->revokeCalls, 'the revoke ran via the deferred one-shot');
         $this->assertSame('live-refresh', $api->lastRevokeToken, 'the refresh token is the preferred subject');
     }
 
@@ -740,6 +742,9 @@ final class CrossProcessRefreshRaceTest extends TestCase
         $this->assertFalse($plugin->ensureFreshToken());
 
         $this->assertFalse($this->rawSettings($plugin)->hasTokens(), 'the unlink stands regardless of the leg');
+        // S-trakt-051: the revoke rides the deferred one-shot — drive the tick.
+        $this->assertSame(0, $api->revokeCalls, 'the revoke is queued, not run inline');
+        $this->assertSame(1, \Workerman\Timer::tick(), 'the queued revoke runs on the explicit tick');
         $this->assertSame(1, $api->revokeCalls);
         $this->assertTrue($logger->hasWarningContaining('unlink revoke failed'));
     }
@@ -844,6 +849,9 @@ final class CrossProcessRefreshRaceTest extends TestCase
             $logger->hasErrorContaining('storage was cleared while the write was queued'),
             'the discard is named'
         );
+        // S-trakt-051: the revoke rides the deferred one-shot; drive the tick.
+        $this->assertSame(0, $api->revokeCalls, 'the revoke is queued at detection, not inline');
+        $this->assertSame(1, \Workerman\Timer::tick(), 'the queued revoke runs on the explicit tick');
         $this->assertSame(1, $api->revokeCalls, 'the dropped generation rides the revoke');
         $this->assertSame(
             'live-refresh',

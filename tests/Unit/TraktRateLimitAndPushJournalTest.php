@@ -156,6 +156,11 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
 
         $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
 
+        // S-trakt-051: scheduleScrobble() now only arms — the throwing leg
+        // runs when the test drives the loop. The \Error must be swallowed
+        // inside the ticked callback, not escape into the tick driver.
+        $this->assertSame(1, Timer::tick(), 'the armed one-shot runs on the explicit tick');
+
         $this->assertNotNull(
             $this->logContext($logs, 'warning', 'Trakt plugin: scrobble start failed unexpectedly'),
             'the timer callback must swallow engine errors too'

@@ -18,10 +18,21 @@ namespace Workerman;
  *
  *  - the real signature INCLUDING `bool $persistent = true`, so an arm that
  *    forgets the 4th argument is recorded as persistent — the defect shape;
- *  - a non-persistent arm (`delay()`, i.e. one-shot) fires immediately, the
- *    unit-test equivalent of "next event-loop tick";
- *  - a persistent arm (`repeat()`) is recorded but NEVER fired, so the periodic
- *    sync timer can be inspected from onEnable() without driving a network call.
+ *  - QUEUE UNTIL TICKED (S-trakt-051, finding trakt-062): `add()` records the
+ *    arm and its callback and returns the id — it NEVER invokes the callback.
+ *    A test drives the loop with `Timer::tick()`, the explicit stand-in for the
+ *    event loop reaching that timer;
+ *  - a recurring arm (`repeat()`) is recorded but never fired, not even by a
+ *    tick, so the periodic sync timer can be inspected from onEnable() without
+ *    driving a network call; its tick behaviour is pinned by calling
+ *    `runScheduledSync()` through reflection (TraktPluginOnEnableCoverageTest).
+ *
+ * Why the queue matters: while `add()` fired one-shots inline the callback ran
+ * on the *handler's own stack*, so "no HTTP executes in the dispatch body" and
+ * "leg A runs before leg B" were unfalsifiable — they held whether or not the
+ * plugin deferred anything at all. Driving ticks explicitly is what turns those
+ * ordering laws into real assertions, and reintroducing sync-fire reddens them
+ * loudly (see the stub-contract pin in TraktScrobbleTimerOneShotTest).
  *
  * @internal test double
  */
@@ -42,7 +53,16 @@ class Timer
     public static array $cancels = [];
 
     /**
+     * Arms waiting for a tick, keyed by the timer id add() returned.
+     *
+     * @var array<int, array{func: callable, args: array<mixed>|null, persistent: bool}>
+     */
+    private static array $queue = [];
+
+    /**
      * Add a timer — mirrors `Workerman\Timer::add()` (upstream src/Timer.php).
+     *
+     * Queues the callback; nothing runs until {@see self::tick()}.
      *
      * @param float $timeInterval Seconds between/after firing; 0 means "next tick"
      * @param callable $func Callback to invoke
@@ -54,12 +74,41 @@ class Timer
     public static function add(float $timeInterval, callable $func, ?array $args = [], bool $persistent = true): int
     {
         self::$arms[] = ['interval' => $timeInterval, 'persistent' => $persistent];
+        $timerId = count(self::$arms);
+        self::$queue[$timerId] = ['func' => $func, 'args' => $args, 'persistent' => $persistent];
 
-        if (!$persistent) {
-            $func(...($args ?? []));
+        return $timerId;
+    }
+
+    /**
+     * Drive one pass of the event loop: fire every pending one-shot arm.
+     *
+     * One-shots run in registration order and are consumed by the tick, so a
+     * callback that arms a fresh one-shot during a tick is deferred to the NEXT
+     * tick — the way the real loop schedules work at `now + interval` instead of
+     * running it inside the callback that is already on the stack. Recurring arms
+     * stay queued (see the class docblock), and a cancelled id is gone from the
+     * queue, so work the plugin relinquished can never run after it.
+     *
+     * @return int How many callbacks ran in this tick
+     */
+    public static function tick(): int
+    {
+        $fired = 0;
+
+        // Iterating the by-value snapshot keeps arms made during this tick for
+        // the next one.
+        foreach (self::$queue as $timerId => $arm) {
+            if ($arm['persistent']) {
+                continue;
+            }
+
+            unset(self::$queue[$timerId]);
+            ($arm['func'])(...($arm['args'] ?? []));
+            $fired++;
         }
 
-        return count(self::$arms);
+        return $fired;
     }
 
     /**
@@ -68,7 +117,8 @@ class Timer
      *
      * Recorded so tests can pin that the plugin relinquishes what it armed
      * (the periodic pull timer must die with onDisable(), review
-     * trakt__srphp m14).
+     * trakt__srphp m14), and dropped from the queue so a cancelled arm never
+     * runs on a later tick.
      *
      * @param int $timerId Id previously returned by add()
      *
@@ -79,12 +129,13 @@ class Timer
     public static function del(int $timerId): bool
     {
         self::$cancels[] = $timerId;
+        unset(self::$queue[$timerId]);
 
         return true;
     }
 
     /**
-     * Discard recorded arms and cancels (call from test setUp).
+     * Discard recorded arms, cancels and queued callbacks (call from test setUp).
      *
      * @return void
      */
@@ -92,5 +143,6 @@ class Timer
     {
         self::$arms = [];
         self::$cancels = [];
+        self::$queue = [];
     }
 }

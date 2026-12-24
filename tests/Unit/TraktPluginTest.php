@@ -26,6 +26,7 @@ use Psr\Log\NullLogger;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionNamedType;
+use Workerman\Timer;
 
 final class TraktPluginTest extends TestCase
 {
@@ -750,6 +751,8 @@ final class TraktPluginTest extends TestCase
 
         $before = time();
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the stop legs ride a queued one-shot; drive the tick.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'expected exactly one refresh');
         $this->assertSame(1, $api->scrobbleStopCalls, 'scrobble should still be submitted');
@@ -783,6 +786,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStarted($this->startEvent());
+        // S-trakt-051: the scrobble rides a queued one-shot; drive the tick.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(0, $api->refreshCalls, 'fresh token must not refresh');
         $this->assertSame(1, $api->scrobbleStartCalls);
@@ -810,6 +815,9 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the 401→refresh→retry ceremony rides the queued stop
+        // arm; drive the tick before measuring the legs.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'one refresh after the 401');
         $this->assertSame(2, $api->scrobbleStopCalls, 'first call (401) + exactly one retry');
@@ -857,6 +865,9 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: drive the queued stop arm — the exchange and the PG-132
+        // skip both run inside it.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'the exchange is attempted once');
         $this->assertSame(0, $api->scrobbleStopCalls, 'the refused rotation leaves the credential expired: PG-132 skip');
@@ -880,6 +891,10 @@ final class TraktPluginTest extends TestCase
         }
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the second stop arms again; the tick runs it so the
+        // cooldown gate (checked inside the arm) is actually exercised — no
+        // second exchange is paid for the doomed credential.
+        $this->assertSame(1, Timer::tick());
         $this->assertSame(1, $api->refreshCalls, 'the refusal arms the refresh cooldown');
     }
 
@@ -909,6 +924,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the exchange + rejection happen inside the queued arm.
+        $this->assertSame(1, Timer::tick());
 
         $after = $this->rawSettings($plugin);
         $this->assertSame('old-access', $after->accessToken, 'no part of a poisoned reply enters custody');
@@ -957,6 +974,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: rotation + persist ride the queued stop arm.
+        $this->assertSame(1, Timer::tick());
 
         $after = $this->rawSettings($plugin);
         $this->assertSame($long, $after->accessToken, 'the 4096-byte boundary passes ingest');
@@ -995,6 +1014,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the 401→reactive-refresh→skip-retry path rides the arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'one exchange after the 401');
         $this->assertSame(1, $api->scrobbleStopCalls, 'the refused rotation skips the retry');
@@ -1293,6 +1314,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackPaused($this->pauseEvent());
+        // S-trakt-051: the pause scrobble rides a queued one-shot.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->scrobblePauseCalls);
         $this->assertSame(0, $api->scrobbleStartCalls);
@@ -1336,6 +1359,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackResumed($this->resumeEvent());
+        // S-trakt-051: resume maps onto the start leg, which rides a one-shot.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->scrobbleStartCalls);
         $this->assertSame(0, $api->scrobblePauseCalls);
@@ -1567,6 +1592,9 @@ final class TraktPluginTest extends TestCase
         $api->plugin = $plugin;
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: drive the owner's stop arm; its refresh re-enters (and
+        // ticks) the second stop inside the fake.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(
             1,
@@ -1612,9 +1640,14 @@ final class TraktPluginTest extends TestCase
         \Swoole\Coroutine\run(static function () use ($plugin): void {
             \Swoole\Coroutine\go(static function () use ($plugin): void {
                 $plugin->onPlaybackStopped(new PlaybackStopped('sess-a', 'user-1', 'mi-1', 'dev-1', 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND, false));
+                // S-trakt-051: the stop legs ride a queued one-shot; drive it
+                // inside this coroutine so the 401→await→retry race still runs
+                // cooperatively (the shipped inline stub fired it here).
+                Timer::tick();
             });
             \Swoole\Coroutine\go(static function () use ($plugin): void {
                 $plugin->onPlaybackStopped(new PlaybackStopped('sess-b', 'user-1', 'mi-1', 'dev-1', 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND, false));
+                Timer::tick();
             });
         });
 
@@ -1650,6 +1683,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: rotation + encrypted persist ride the queued stop arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls);
         $this->assertNotEmpty($repo->saved, 'persistence writer must be invoked');
@@ -1698,6 +1733,8 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the rotation + plaintext persist ride the queued arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls);
         $this->assertNotEmpty($repo->saved);
@@ -1876,6 +1913,8 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-1',
             positionTicks: 100 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
         ));
+        // S-trakt-051: the scrobble (and its computed progress) ride the arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->scrobbleStartCalls);
         $this->assertSame(50.0, $api->lastProgress, 'progress must be the percent, not the raw 100 seconds');
@@ -1907,6 +1946,8 @@ final class TraktPluginTest extends TestCase
             finalPositionTicks: 500 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
             reachedEnd: false,
         ));
+        // S-trakt-051: the stop scrobble rides the queued arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->scrobbleStopCalls);
         $this->assertSame(100.0, $api->lastProgress);
@@ -1935,6 +1976,8 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-1',
             positionTicks: 90 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
         ));
+        // S-trakt-051: the pause scrobble rides the queued arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->scrobblePauseCalls);
         $this->assertSame(0.0, $api->lastProgress);
@@ -2436,6 +2479,7 @@ final class TraktPluginTest extends TestCase
 
         // Control: the owner's own event still scrobbles.
         $plugin->onPlaybackStarted($this->startEvent());
+        $this->assertSame(1, Timer::tick(), "the owner's start rides the deferred one-shot");
         $this->assertSame(1, $api->scrobbleStartCalls, "the owner's event passes the gate");
 
         // User B's event must be refused, not scrobbled under A's link.
@@ -2446,6 +2490,10 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-2',
             positionTicks: 0,
         ));
+        // S-trakt-051: the refused event arms nothing, so a tick must not add a
+        // scrobble — driving it proves the gate held, not merely that we never
+        // fired the deferred leg.
+        $this->assertSame(0, Timer::tick(), 'a gated event must arm no one-shot');
 
         $this->assertSame(
             1,
@@ -2502,6 +2550,9 @@ final class TraktPluginTest extends TestCase
             finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
             reachedEnd: true,
         ));
+        // S-trakt-051: a gated stop arms nothing — the tick stays empty, so the
+        // zero below is the gate holding, not an undriven queue.
+        $this->assertSame(0, Timer::tick(), 'the foreign stop must not arm a one-shot');
 
         $this->assertSame(0, $api->scrobbleStopCalls, 'foreign stop must not scrobble');
         $this->assertSame(0, $api->addToHistoryCalls, 'foreign stop must not push a completion');
@@ -2520,6 +2571,8 @@ final class TraktPluginTest extends TestCase
             finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
             reachedEnd: true,
         ));
+        // S-trakt-051: drive the owner's stop arm (scrobble + push recovery).
+        $this->assertSame(1, Timer::tick(), "the owner's stop rides one one-shot");
 
         $this->assertSame(1, $api->scrobbleStopCalls, "the owner's stop does scrobble");
         $this->assertSame(
@@ -2554,6 +2607,9 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-2',
             positionTicks: 5_000_000,
         ));
+        // S-trakt-051: gated events arm nothing; the empty tick proves the gate,
+        // not an undriven queue.
+        $this->assertSame(0, Timer::tick(), 'a gated pause must not arm a one-shot');
         $this->assertSame(0, $api->scrobblePauseCalls, 'foreign pause must not scrobble');
 
         $plugin->onPlaybackResumed(new PlaybackResumed(
@@ -2563,6 +2619,7 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-2',
             positionTicks: 5_000_000,
         ));
+        $this->assertSame(0, Timer::tick(), 'a gated resume must not arm a one-shot');
         $this->assertSame(
             0,
             $api->scrobbleStartCalls,
@@ -2570,6 +2627,7 @@ final class TraktPluginTest extends TestCase
         );
 
         $plugin->onPlaybackPaused($this->pauseEvent());
+        $this->assertSame(1, Timer::tick(), "the owner's pause rides the deferred one-shot");
         $this->assertSame(1, $api->scrobblePauseCalls, "the owner's pause passes the gate");
         $this->assertCount(
             2,
@@ -2603,6 +2661,8 @@ final class TraktPluginTest extends TestCase
             deviceId: 'dev-2',
             positionTicks: 0,
         ));
+        // S-trakt-051: the unbound (legacy) start rides the deferred one-shot.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(
             1,
@@ -3095,6 +3155,9 @@ final class TraktPluginTest extends TestCase
         $plugin = $this->makeWiredPlugin($api, new RecordingSettingsRepository(), $this->expiredSettings());
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the credential check now runs INSIDE the deferred stop
+        // arm, so the tick is what attempts the refresh and proves the skip.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls);
         $this->assertSame(0, $api->scrobbleStopCalls);
@@ -3122,6 +3185,9 @@ final class TraktPluginTest extends TestCase
             finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
             reachedEnd: true,
         ));
+        // S-trakt-051: the whole stop ceremony (scrobble + push 401→refresh→
+        // re-push) rides the queued one-shot; drive the tick.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'exactly one gated refresh after the push 401');
         $this->assertSame(2, $api->addToHistoryCalls, 'the failed push must be replayed exactly once');
@@ -3151,6 +3217,8 @@ final class TraktPluginTest extends TestCase
             finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
             reachedEnd: true,
         ));
+        // S-trakt-051: drive the queued stop arm to run the failing ceremony.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'the recovery attempts one exchange');
         $this->assertSame(1, $api->addToHistoryCalls, 'an unrecoverable credential must not be re-grinded');
@@ -3211,6 +3279,8 @@ final class TraktPluginTest extends TestCase
         $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: rotation + container-writer persist ride the queued arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls, 'expired token must refresh');
         $this->assertNotEmpty($repo->saved, 'container-resolved writer must persist');
@@ -3271,6 +3341,11 @@ final class TraktPluginTest extends TestCase
 
     protected function setUp(): void
     {
+        // S-trakt-051: the Workerman Timer stub now queues one-shots until an
+        // explicit tick, so every test must start from a clean arm queue —
+        // a leftover pending arm from another test would fire into it.
+        Timer::reset();
+
         $this->envSnapshot = [];
 
         foreach (self::QUARANTINED_ENV_NAMES as $name) {
@@ -3376,6 +3451,8 @@ final class TraktPluginTest extends TestCase
         ));
 
         $plugin->onPlaybackStopped($this->stopEvent());
+        // S-trakt-051: the merge-preserving persist rides the queued stop arm.
+        $this->assertSame(1, Timer::tick());
 
         $this->assertSame(1, $api->refreshCalls);
         $this->assertNotEmpty($repo->saved, 'persistence writer must be invoked');
@@ -3754,6 +3831,12 @@ final class ReentrantAuth401Api extends TraktApi
                 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
                 false,
             ));
+            // S-trakt-051: the reentrant stop only ARMS under the queue-until-
+            // tick stub. Drive its one-shot HERE so its scrobble/401/gate-
+            // refusal runs while the owner's exchange is still in flight — the
+            // exact mid-exchange interleaving the shipped inline stub gave for
+            // free, and the single-flight gate law this test exists to pin.
+            Timer::tick();
             if ($this->refreshCalls > $callsBefore) {
                 $this->reentrantExchange = true;
             }

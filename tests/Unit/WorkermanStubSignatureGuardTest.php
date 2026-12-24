@@ -52,7 +52,8 @@ final class WorkermanStubSignatureGuardTest extends TestCase
      * The guarded surface, per stub class: the stub file, the upstream files
      * to search (most-derived first), and every public member classified as
      * strict-compared, existence-compared, or test-support (stub-only statics
-     * that exist to record state for assertions).
+     * that record state for assertions or drive the simulated behaviour —
+     * never called from src/).
      *
      * @var array<string, array{stub: string, upstream: list<string>, strict: list<string>, exists: list<string>, support: list<string>}>
      */
@@ -62,7 +63,13 @@ final class WorkermanStubSignatureGuardTest extends TestCase
             'upstream' => ['workerman/workerman/src/Timer.php'],
             'strict' => ['add', 'del'],
             'exists' => [],
-            'support' => ['reset'],
+            // S-trakt-051: `tick` is the test driver that turns the queued arms
+            // (add() no longer fires inline). Upstream has a PROTECTED static
+            // tick(): void — the event-loop reaper internal to Workerman, a
+            // different member with a different visibility and return type,
+            // which is why the parser (public members only) cannot compare it
+            // and why it is support, not strict: src/ must never call it.
+            'support' => ['reset', 'tick'],
         ],
         'Workerman\Http\Client' => [
             'stub' => 'Http/Client.php',

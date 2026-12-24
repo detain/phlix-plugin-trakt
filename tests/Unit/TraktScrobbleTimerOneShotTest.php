@@ -33,10 +33,15 @@ use Workerman\Timer;
  *
  * `tests/stubs/Workerman/Timer.php` mirrors the real signature — including the
  * `persistent = true` default, which is the defect shape — records every arm,
- * fires ONE-SHOT arms immediately (the unit-test equivalent of the next tick)
- * and never fires recurring arms. Before the stub existed, `class_exists()`
- * was false in this plugin's own vendor tree, so every test took the
- * synchronous fallback and the arguments were never exercised at all.
+ * QUEUES each callback without invoking it (S-trakt-051, finding trakt-062) and
+ * never fires recurring arms. A test drives the loop with `Timer::tick()`, the
+ * explicit stand-in for the event loop reaching the timer. Before the stub
+ * existed, `class_exists()` was false in this plugin's own vendor tree, so every
+ * test took the synchronous fallback and the arguments were never exercised at
+ * all. While the stub fired one-shots inline the callback ran on the handler's
+ * OWN stack, so the "no HTTP in the dispatch body" and "leg A before leg B"
+ * laws were unfalsifiable; the queue is what turns them into real assertions,
+ * and reintroducing sync-fire reddens them loudly.
  */
 final class TraktScrobbleTimerOneShotTest extends TestCase
 {
@@ -97,6 +102,9 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
                 "{$handler} armed a PERSISTENT timer: an interval-0 repeat is the "
                 . 'scrobble-spammer defect (review trakt__srphp C3).'
             );
+            // S-trakt-051: the stub queues the arm; drive the loop to run it.
+            $this->assertSame(0, $api->{$counter}, "{$handler} must defer, not fire inline");
+            $this->assertSame(1, Timer::tick(), 'the one-shot runs on the explicit tick');
             $this->assertSame(
                 1,
                 $api->{$counter},
@@ -127,7 +135,66 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
 
         $this->assertCount(3, Timer::$arms);
         $this->assertSame([false, false, false], array_column(Timer::$arms, 'persistent'));
+        // S-trakt-051: all three arms are queued, none fired inline. One tick
+        // drives the loop and runs each one-shot exactly once.
+        $this->assertSame(0, $api->scrobbleStartCalls, 'nothing runs before the loop is driven');
+        $this->assertSame(3, Timer::tick(), 'one tick fires all three queued one-shots');
         $this->assertSame(3, $api->scrobbleStartCalls);
+    }
+
+    /**
+     * STUB CONTRACT (S-trakt-051, finding trakt-062): the Workerman Timer test
+     * double must QUEUE, never fire inline. This is the sabotage probe the plan
+     * names: reintroduce inline fire in `tests/stubs/Workerman/Timer.php::add()`
+     * and the first assertion below reddens at once, because every ordering law
+     * in this file (dispatch-time-zero, refresh→scrobble→push) silently held
+     * while the callback ran on the handler's own stack.
+     *
+     * It also pins the two halves of the queue model the ordering laws lean on:
+     * a one-shot runs exactly once on an explicit tick and is then consumed, and
+     * a recurring arm is never fired by the test loop (its tick behaviour is
+     * pinned by calling runScheduledSync() through reflection, not by ticking).
+     */
+    public function testStubQueuesArmsAndFiresOnlyOnAnExplicitTick(): void
+    {
+        Timer::reset();
+
+        $oneShotRan = 0;
+        $recurringRan = 0;
+
+        $oneShotId = Timer::add(0, static function () use (&$oneShotRan): void {
+            $oneShotRan++;
+        }, [], false);
+        Timer::add(1800, static function () use (&$recurringRan): void {
+            $recurringRan++;
+        }); // persistent default: the periodic pull shape
+
+        // add() returns the 1-based arm id (the contract the age-sweep pins
+        // rely on to name the just-armed pending id).
+        $this->assertSame(1, $oneShotId, 'the first arm returns id 1');
+
+        // add() must NOT invoke either callback inline.
+        $this->assertSame(0, $oneShotRan, 'Timer::add() must queue a one-shot, never fire it inline');
+        $this->assertSame(0, $recurringRan, 'Timer::add() must never fire a recurring arm inline');
+
+        $this->assertSame(1, Timer::tick(), 'a tick runs the single pending one-shot');
+        $this->assertSame(1, $oneShotRan, 'the one-shot ran on the tick');
+        $this->assertSame(0, $recurringRan, 'the recurring arm is never fired by the test loop');
+
+        // The one-shot is consumed by its tick — it cannot replay (the C3
+        // immortal-loop shape the registration flag also pins).
+        $this->assertSame(0, Timer::tick(), 'a consumed one-shot does not re-fire on a later tick');
+        $this->assertSame(1, $oneShotRan, 'the one-shot body ran exactly once across the whole loop');
+
+        // del() relinquishes a queued arm so it can never run after a cancel.
+        Timer::reset();
+        $cancelledRan = 0;
+        $id = Timer::add(0, static function () use (&$cancelledRan): void {
+            $cancelledRan++;
+        }, [], false);
+        $this->assertTrue(Timer::del($id), 'a live id cancels (return type mirrors upstream)');
+        $this->assertSame(0, Timer::tick(), 'the cancelled arm is gone from the queue');
+        $this->assertSame(0, $cancelledRan, 'work the plugin relinquished never runs after it');
     }
 
     /**
@@ -135,20 +202,21 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
      * in the handler body — credential leg, stop scrobble and reachedEnd
      * completion push all ride ONE one-shot arm.
      *
-     * The loop-back stub fires one-shots synchronously, so "dispatch-time
-     * zero requests" cannot be measured by call counts; it is pinned by the
-     * call STACK instead: every leg must be observed from inside the
-     * `Timer::add()` invocation (the deferred world), never from the handler
-     * body (the shipped ~32s worker stall: synchronous refresh up front plus
-     * the inline push). Mutation-verified: restoring the pre-fix shape —
-     * `playbackCredentialUsable()` at the top of onPlaybackStopped() and
-     * `syncToTrakt()` after the scrobble arm — drops the refresh and push
-     * probes to false and reddens this test; only the scrobble leg rode the
-     * arm before the fix, which is why it is asserted alongside them.
+     * S-trakt-051 makes this law directly measurable. The stub now QUEUES the
+     * arm and only runs it on an explicit `Timer::tick()`, so "dispatch-time
+     * zero requests" is read straight off the call counts: immediately after
+     * `onPlaybackStopped()` returns the probe must have seen NOTHING (no leg
+     * ran on the handler's own stack — the shipped ~32s worker stall: a
+     * synchronous refresh up front plus the inline push), and the one-shot sits
+     * armed-but-pending. Driving one tick then runs all three legs in order.
+     *
+     * Sabotage probe (the seat's acceptance clause): reintroduce sync-fire in
+     * the stub and the empty-at-dispatch assertion reddens at once — the legs
+     * would have run before `onPlaybackStopped()` returned. That is exactly the
+     * law that was unfalsifiable while the stub fired inline.
      *
      * The ordering pin (refresh → scrobble → push, one arm) is the shape
-     * S-trakt-016 chains on; S-trakt-051 upgrades the discriminator to
-     * explicit tick-driving once the stub queues instead of firing.
+     * S-trakt-016 chains on.
      */
     public function testStopDispatchRunsEveryHttpLegInsideTheTimerArm(): void
     {
@@ -159,7 +227,7 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         // the wire and the probe would never see it.
         TraktPlugin::resetRateLimit();
 
-        $api = new StopLegStackProbeApi();
+        $api = new StopLegOrderProbeApi();
         $settings = new TraktSettings(
             accessToken: 'old-access',
             refreshToken: 'old-refresh',
@@ -206,19 +274,30 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $oneShots = array_values(array_filter(Timer::$arms, static fn (array $arm): bool => !$arm['persistent']));
         $this->assertCount(1, $oneShots, 'a stop event must arm exactly one one-shot covering all three legs');
 
+        // DISPATCH-TIME ZERO: the handler body performed no HTTP. The one-shot
+        // is armed but the queue has not been driven, so no leg may have run.
+        // This is the trakt-011 law, now falsifiable — under the old inline-firing
+        // stub the legs completed during the dispatch and call counts could not
+        // see the difference.
+        $this->assertSame(
+            [],
+            $api->callOrder,
+            'trakt-011: onPlaybackStopped() must defer every leg — no HTTP runs in the handler body'
+        );
+
+        // Drive the event loop: the single tick runs the whole deferred ceremony.
+        $this->assertSame(1, Timer::tick(), 'exactly the one stop one-shot fires on the tick');
+
         $this->assertSame(
             ['refresh', 'scrobble', 'push'],
             $api->callOrder,
             'the deferred ceremony is refresh first, then the scrobble, then the completion push'
         );
 
-        foreach ($api->legStack as $leg => $fromTimerArm) {
-            $this->assertTrue(
-                $fromTimerArm,
-                "the stop {$leg} leg ran from the handler body — trakt-011: no HTTP may execute "
-                    . 'inline in onPlaybackStopped(); every leg rides the one-shot arm.'
-            );
-        }
+        // A second tick fires nothing: the one-shot was consumed, so the stop
+        // legs cannot replay (the C3 immortal-loop shape).
+        $this->assertSame(0, Timer::tick(), 'a one-shot is consumed by its tick and never re-fires');
+        $this->assertSame(['refresh', 'scrobble', 'push'], $api->callOrder, 'no leg replays on a later tick');
     }
 
     /**
@@ -435,7 +514,9 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $plugin = $this->wiredPlugin($api);
 
         $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
-        $this->assertSame(1, $api->scrobbleStartCalls, 'the one-shot fired through the stub');
+        $this->assertSame(0, $api->scrobbleStartCalls, 'the arm is queued, not fired inline (S-trakt-051)');
+        $this->assertSame(1, Timer::tick(), 'the explicit tick runs the one-shot');
+        $this->assertSame(1, $api->scrobbleStartCalls, 'the one-shot fired through the tick');
 
         $plugin->onDisable();
 
@@ -525,33 +606,45 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $armed->setValue($plugin, $armedMap);
 
         // A fresh dispatch arms through scheduleScrobbleTask(), which runs
-        // the sweep; the loop-back stub fires the one-shot inline, so the
-        // new marker retires in the same sweep.
+        // the sweep. S-trakt-051: the queue-until-tick stub does NOT fire
+        // inline, so the new arm is still PENDING at this sweep — it survives
+        // alongside the young injected id, while the 100 aged abandoned ids
+        // are pruned. (Under the old inline-firing stub the new marker had
+        // already fired and retired in the same sweep, leaving just [999].)
+        $pendingId = count(Timer::$arms) + 1; // add() returns the next 1-based id
         $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
 
+        $keys = array_keys($markers->getValue($plugin));
+        $this->assertContains(999, $keys, 'the young pending id survives the sweep');
+        $this->assertContains($pendingId, $keys, 'the just-armed one-shot is still pending — the stub has not fired it');
+        $this->assertSame([], array_intersect(range(100, 199), $keys), 'aged abandoned ids are pruned by the sweep');
         $this->assertSame(
-            [999],
-            array_keys($markers->getValue($plugin)),
-            'aged abandoned ids are pruned by the sweep; the young pending id survives'
-        );
-        $this->assertSame(
-            [999],
+            $keys,
             array_keys($armed->getValue($plugin)),
             'the arm-instant map is pruned in lockstep with the marker map'
         );
 
-        // Bounded under real traffic: 100 dispatched scrobbles all fire
-        // through the stub, and every fired marker retires at the next arm.
+        // Drive the loop: the pending one-shot runs and its marker flips fired.
+        $this->assertSame(1, Timer::tick(), 'the queued scrobble runs on the explicit tick');
+        $this->assertSame(1, $api->scrobbleStartCalls);
+
+        // Bounded under real traffic: every dispatched scrobble fires on its
+        // tick, and a fired marker retires at the NEXT arm's sweep — so the
+        // map never grows past {young id, current pending id}.
         $event = new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0);
         for ($i = 0; $i < 100; $i++) {
             $plugin->onPlaybackStarted($event);
+            Timer::tick();
         }
 
         $this->assertSame(101, $api->scrobbleStartCalls);
+        $afterTraffic = array_keys($markers->getValue($plugin));
+        $lastArmedId = count(Timer::$arms); // the id the final dispatch armed
         $this->assertSame(
-            [999],
-            array_keys($markers->getValue($plugin)),
-            'fired markers never accumulate — the map cannot grow with traffic'
+            [999, $lastArmedId],
+            $afterTraffic,
+            'fired markers never accumulate: only the young injected id and the '
+            . 'current pending arm survive — the 100 aged ids and every fired id retired'
         );
 
         // The young pending id is still cancellable at disable: the sweep
@@ -636,6 +729,10 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $plugin->onPlaybackPaused(new PlaybackPaused('sess-1', 'user-1', 'mi-1', 'dev-1', 500));
 
         $this->assertSame(2, $api->refreshCalls, 'an expired window allows exactly one retry');
+        // S-trakt-051: the pause scrobble rides the deferred one-shot; the
+        // inline refresh above only clears the cooldown. Drive the tick to run
+        // the leg.
+        $this->assertSame(1, Timer::tick(), 'the successful retry arms a one-shot that the tick runs');
         $this->assertSame(1, $api->scrobblePauseCalls, 'the successful retry lets the leg proceed');
         $this->assertSame(0, (int) $cooldown->getValue($plugin), 'a successful exchange clears the cooldown');
     }
@@ -920,20 +1017,18 @@ final class GateHoldingRefreshApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktAp
 }
 
 /**
- * phlix-trakt-011 (S-trakt-011) probe: records every stop-path HTTP leg and
- * WHERE it ran. Each leg notes whether a `Workerman\Timer::add()` frame sits
- * on the call stack at execution time — inside the arm means the leg rode the
- * one-shot deferral (the fix); in the handler body means it blocked the
- * dispatch (the shipped defect). The loop-back stub fires one-shots inline,
- * so call COUNTS cannot tell the two worlds apart; the stack can.
+ * phlix-trakt-011 (S-trakt-011) probe: records every stop-path HTTP leg in
+ * execution order. S-trakt-051 makes the discriminator the tick boundary
+ * rather than the call stack: because the stub now queues, the handler body
+ * running a leg is observable directly — `callOrder` is non-empty BEFORE any
+ * `Timer::tick()`. The old backtrace-into-`Timer::add()` probe existed only
+ * because the inline-firing stub completed the legs during dispatch, so call
+ * counts could not tell the deferred world from the shipped defect.
  */
-final class StopLegStackProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
+final class StopLegOrderProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
 {
     /** @var list<string> legs in execution order */
     public array $callOrder = [];
-
-    /** @var array<string, bool> leg => ran inside a Timer::add() arm */
-    public array $legStack = [];
 
     public function __construct()
     {
@@ -942,7 +1037,7 @@ final class StopLegStackProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
 
     public function refreshAccessToken(string $refreshToken): array
     {
-        $this->record('refresh');
+        $this->callOrder[] = 'refresh';
 
         return [
             'access_token' => 'rotated-access',
@@ -953,7 +1048,7 @@ final class StopLegStackProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
 
     public function scrobbleStop(\Phlix\Media\Library\MediaItem $item, float $progress, string $accessToken): array
     {
-        $this->record('scrobble');
+        $this->callOrder[] = 'scrobble';
 
         return ['action' => 'stop', 'watched_at' => '2026-06-28T00:00:00Z'];
     }
@@ -963,23 +1058,8 @@ final class StopLegStackProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
         \DateTimeImmutable $watchedAt,
         string $accessToken
     ): array {
-        $this->record('push');
+        $this->callOrder[] = 'push';
 
         return ['added' => ['movies' => 1]];
-    }
-
-    private function record(string $leg): void
-    {
-        $this->callOrder[] = $leg;
-
-        $inArm = false;
-        foreach (\debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
-            if (($frame['class'] ?? null) === Timer::class && ($frame['function'] ?? null) === 'add') {
-                $inArm = true;
-                break;
-            }
-        }
-
-        $this->legStack[$leg] = $inArm;
     }
 }
