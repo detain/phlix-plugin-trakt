@@ -311,6 +311,45 @@ final class TraktSettingsTest extends TestCase
     }
 
     /**
+     * S-trakt-014 (finding trakt-014): the no-cipher arm of fromArray() must
+     * never launder a cipher envelope into a token. With no key to open it,
+     * a `v1:`-marked value is not custody of a credential — it is the sealed
+     * one — and the verbatim pass-through used to hand the literal envelope
+     * string onward as the bearer token. Envelope-marked fields drop to
+     * null; an unmarked value stays legacy plaintext and still passes
+     * through the same as before.
+     */
+    public function testFromArrayWithoutCipherDropsEnvelopeMarkedTokens(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x11", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+
+        $restored = TraktSettings::fromArray([
+            'access_token' => $cipher->encrypt('sealed-access'),
+            'refresh_token' => $cipher->encrypt('sealed-refresh'),
+        ]);
+
+        $this->assertNull($restored->accessToken, 'an envelope with no cipher is not a token');
+        $this->assertNull($restored->refreshToken);
+        $this->assertFalse($restored->hasTokens());
+
+        // Half-row: the envelope leg drops, the legacy plaintext leg rides.
+        $half = TraktSettings::fromArray([
+            'access_token' => $cipher->encrypt('sealed-access'),
+            'refresh_token' => 'legacy-plain-refresh',
+        ]);
+        $this->assertNull($half->accessToken);
+        $this->assertSame('legacy-plain-refresh', $half->refreshToken);
+
+        // Plaintext storage (no marker) still loads verbatim.
+        $plain = TraktSettings::fromArray([
+            'access_token' => 'legacy-plain-access',
+            'refresh_token' => 'legacy-plain-refresh',
+        ]);
+        $this->assertSame('legacy-plain-access', $plain->accessToken);
+        $this->assertSame('legacy-plain-refresh', $plain->refreshToken);
+    }
+
+    /**
      * The SPA projection NEVER contains the raw token strings; it exposes a
      * has_tokens flag and the editable preferences instead.
      */

@@ -104,11 +104,14 @@ final class TraktSettings
      * When a {@see TokenCipher} is supplied, the stored `access_token` /
      * `refresh_token` values are decrypted on the way in (they are written
      * encrypted by {@see TraktSettings::toStorageArray()}). When no cipher is
-     * supplied — e.g. host has no encryption key, or a caller passing plaintext
-     * test data — the token fields are taken verbatim. The cipher's `decrypt()`
-     * also passes through any value it does not recognise as its own ciphertext,
-     * so legacy plaintext tokens written before encryption was enabled still
-     * load correctly.
+     * supplied — e.g. host has no encryption key, or a caller passing
+     * plaintext test data — an ENVELOPE-MARKED field is dropped to null:
+     * without a key to open it, a `v1:` value is a sealed credential, not a
+     * token, and the verbatim pass-through used to hand the literal envelope
+     * string onward as the bearer value (finding trakt-014, S-trakt-014 —
+     * the cipher-null twin of the decrypt law M-TRAKT-20 closes for corrupt
+     * envelopes). An unmarked value stays legacy plaintext and passes
+     * through, so tokens written before encryption was enabled still load.
      *
      * @param array<string, mixed> $data Key-value array from settings_json
      * @param TokenCipher|null $cipher Optional decryptor for the token fields
@@ -125,6 +128,17 @@ final class TraktSettings
         if ($cipher !== null) {
             $accessToken = $accessToken !== null ? $cipher->decrypt($accessToken) : null;
             $refreshToken = $refreshToken !== null ? $cipher->decrypt($refreshToken) : null;
+        } else {
+            // S-trakt-014 (finding trakt-014): no cipher means nothing here
+            // can open a v1: envelope, so an envelope-marked field is not a
+            // token — it drops. Unmarked values keep the documented legacy
+            // plaintext pass-through.
+            if (SodiumTokenCipher::isEnvelope($accessToken)) {
+                $accessToken = null;
+            }
+            if (SodiumTokenCipher::isEnvelope($refreshToken)) {
+                $refreshToken = null;
+            }
         }
 
         return new self(

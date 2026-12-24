@@ -367,6 +367,80 @@ final class TraktPluginTest extends TestCase
         $this->assertSame('stale-user', $settings->username);
     }
 
+    /**
+     * S-trakt-014 (finding trakt-014): the twin of the corruption arm above —
+     * storage holds `v1:` envelopes but NO cipher resolved (key removed or
+     * never configured). The verbatim pass-through used to hydrate the
+     * literal envelope string as the bearer token, so every scrobble rode
+     * 'v1:...' in an Authorization header and bounced 401 forever. The pair
+     * must drop and the degrade be loud, exactly like the corruption arm:
+     * prefs survive, hasTokens() is false, the reconnect gate applies, and
+     * no exception escapes configure().
+     */
+    public function testConfigureDropsEncryptedPairWhenNoCipherIsAvailable(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x33", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $stored = [
+            'enabled' => true,
+            'access_token' => $cipher->encrypt('sealed-access'),
+            'refresh_token' => $cipher->encrypt('sealed-refresh'),
+            'expires_at' => time() + 3600,
+            'username' => 'hana',
+            'sync_enabled' => false,
+        ];
+        $logger = new CapturingLogger();
+
+        // Boot shape the finding is about: cipher-less plugin, envelope storage.
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, null);
+        $plugin->configure($stored);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertNull(
+            $settings->accessToken,
+            'a sealed envelope with no key to open it is not a bearer token',
+        );
+        $this->assertNull($settings->refreshToken);
+        $this->assertFalse($settings->hasTokens(), 'the dropped pair must not read as custody');
+        $this->assertFalse($settings->isConfigured(), 'the account must read as needing a fresh link');
+        $this->assertFalse($plugin->getSettingsForSpa()['has_tokens']);
+        // The non-custody preferences survive the degrade untouched:
+        $this->assertFalse($settings->syncEnabled);
+        $this->assertSame('hana', $settings->username);
+        $this->assertTrue(
+            $logger->hasErrorContaining('no token cipher'),
+            'the cipher-null drop is loud (ERROR), mirroring the corruption arm',
+        );
+    }
+
+    /**
+     * S-trakt-014 companion arm: legacy PLAINTEXT storage with no cipher
+     * still hydrates verbatim — the pass-through law the upgrade path leans
+     * on survives the envelope drop.
+     */
+    public function testConfigureKeepsLegacyPlaintextWhenNoCipherIsAvailable(): void
+    {
+        $stored = [
+            'enabled' => true,
+            'access_token' => 'legacy-access',
+            'refresh_token' => 'legacy-refresh',
+            'expires_at' => time() + 3600,
+            'username' => 'ivy',
+        ];
+        $logger = new CapturingLogger();
+
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, null);
+        $plugin->configure($stored);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertSame('legacy-access', $settings->accessToken);
+        $this->assertSame('legacy-refresh', $settings->refreshToken);
+        $this->assertTrue($settings->hasTokens());
+        $this->assertFalse(
+            $logger->hasErrorContaining('no token cipher'),
+            'a plaintext row must not trigger the envelope-drop error',
+        );
+    }
+
     // --- unlink revoke (S-trakt-053, finding trakt-064) ----------------------
 
     /**

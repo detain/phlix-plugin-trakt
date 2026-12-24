@@ -654,6 +654,22 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->settings = $fallback->withTokenPair(null, null, null);
         }
 
+        // S-trakt-014 (finding trakt-014): the cipher-null twin of the
+        // corruption arm above. Storage carries v1: envelopes but no cipher
+        // resolved, so {@see TraktSettings::fromArray()} has already dropped
+        // the pair — with no key to open it the envelope is a sealed
+        // credential, never a bearer token. The silent pass-through used to
+        // loop the literal 'v1:...' string through Authorization headers
+        // forever, exactly the failure the decrypt law closes for a corrupt
+        // envelope, so it is reported at the same level and names the fix.
+        if ($this->tokenCipher === null && TraktSettings::storageFormIsEncrypted($settings)) {
+            $this->logger->error(
+                'Trakt plugin: stored tokens are encrypted but no token cipher is available; the pair was'
+                . ' dropped and re-link required (configure token_encryption_key or bind '
+                . TokenCipher::class . ' to read the stored ciphertext)'
+            );
+        }
+
         // S-trakt-053: the local unlink is ALREADY done — hydration above
         // dropped the credential unconditionally — so this leg runs after
         // it and can never block or reverse it. Best-effort by law:
