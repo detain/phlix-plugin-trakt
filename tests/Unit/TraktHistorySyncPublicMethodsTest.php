@@ -958,8 +958,14 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
      * the single lookup compared external ids under DIFFERENT rules — the
      * raw JSON_EXTRACT vs string-parameter comparison is not symmetric for
      * numeric-typed stored or payload ids, so which shape of metadata
-     * matched depended on which code path ran first. Both paths must compare
-     * in the JSON_UNQUOTE string domain and resolve identically.
+     * matched depended on which code path ran first. Both paths had to
+     * compare in the JSON_UNQUOTE string domain and resolve identically.
+     *
+     * S-trakt-025 retired the second path entirely (the ratings pull moved
+     * onto the batch resolver and the single-row lookup lost its last
+     * caller), so the law is now stronger than parity: there is ONE external-id
+     * comparison domain in src/ and no path left to disagree with. The
+     * retired name is banned by source scan.
      */
     public function testBatchAndSingleIdLookupsCompareInTheSameQuotedDomain(): void
     {
@@ -978,16 +984,12 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
             'the batch IN list must compare in the unquoted string domain'
         );
 
-        $db2 = new TestableConnection();
-        $db2->setResults([[['id' => 'm1']]]);
-        $sync2 = $this->createSync(db: $db2);
-
-        $single = $this->invokePrivate($sync2, 'findMediaItemIdByExternalId', ['tmdb', '123']);
-        $this->assertSame('m1', $single);
-        $this->assertStringContainsString(
-            'WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) = ?',
-            $db2->getCalls()[0]['sql'],
-            'the single lookup must apply the identical comparison rule as the batch path'
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/TraktHistorySync.php');
+        $this->assertStringNotContainsString(
+            'findMediaItemIdByExternalId(',
+            $src,
+            'the retired single-row lookup must not come back — a second comparison domain '
+            . 'is exactly the phlix-trakt-013 divergence this pin exists to prevent'
         );
     }
 

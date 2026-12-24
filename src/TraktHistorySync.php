@@ -36,15 +36,29 @@ use Psr\Log\NullLogger;
  * history pair above is the only wired two-way flow; the ratings
  * entries await a future wiring wave that gives them a trigger.
  *
+ * Pre-wiring hardening (S-trakt-025, findings trakt-026 + trakt-056): the
+ * seam stays unwired, and the two things that would have made wiring it
+ * unsafe are cured here first, before PG-141 ever lands a trigger.
+ * Title/year resolution is now EXACT normalized title+year equality that
+ * REFUSES an ambiguous bind instead of a `name LIKE '%title%' LIMIT 1`
+ * substring guess, so a remote account can no longer name a popular
+ * fragment and steer a rating onto an unintended local item (trakt-026);
+ * and the ratings pull batch-resolves every media item id plus the one
+ * profile owner BEFORE its first write instead of ~8 statements per entry,
+ * so wiring it cannot import the trakt-007 N+1 failure mode (trakt-056).
+ * The seam-unchanged guard test pins that no production caller appeared
+ * while this hardening sat here.
+ *
  * Pull efficiency (S-trakt-06 / findings phlix-trakt-007 + phlix-trakt-013):
  * history walks request Trakt's maximum page size, a process-lifetime
  * per-username watermark turns a steady-state tick into a `start_at`
  * delta query instead of a full re-pull, unresolved entries are counted
  * and surfaced in the tick summary instead of dropped in silence, and
  * the local-duration fallback batches its metadata reads into one query.
- * Both external-id lookup paths (single and batch) compare in the same
- * JSON_UNQUOTE'd string domain, so numeric-stored and string-stored
- * metadata ids resolve identically regardless of which path runs. The
+ * External-id resolution runs through the batch path only — the former
+ * single-row lookup is retired (S-trakt-025), and the batch compares in
+ * the JSON_UNQUOTE'd string domain, so numeric-stored and string-stored
+ * metadata ids resolve identically. The
  * watermark advances past entries that failed to resolve, so an entry for
  * media added to the library later is retried at the next full pull (a
  * process restart) — the documented trade of the delta walk.
@@ -856,36 +870,6 @@ class TraktHistorySync
     }
 
     /**
-     * Resolve a local media item ID from a Trakt external-ID map.
-     *
-     * TMDB is most reliable for movies, TVDB for shows, IMDB is universal fallback.
-     * Malformed (non-scalar) ID values are skipped, mirroring the null/empty guard.
-     *
-     * @param array<mixed, mixed> $ids Trakt "ids" object with tmdb/tvdb/imdb keys
-     *
-     * @return string|null Local media_items.id if resolved, null otherwise.
-     */
-    private function findMediaItemIdByExternalIds(array $ids): ?string
-    {
-        foreach (['tmdb', 'tvdb', 'imdb'] as $idType) {
-            $externalId = $ids[$idType] ?? null;
-            if ($externalId === null || $externalId === '') {
-                continue;
-            }
-            if (!is_scalar($externalId)) {
-                continue;
-            }
-
-            $mediaItemId = $this->findMediaItemIdByExternalId($idType, (string) $externalId);
-            if ($mediaItemId !== null) {
-                return $mediaItemId;
-            }
-        }
-
-        return null;
-    }
-
-    /**
      * Parse the host row's progress percentage at the read boundary (PG-136).
      *
      * One narrow typed reader for `progress_percent`, the template every
@@ -990,111 +974,111 @@ class TraktHistorySync
     }
 
     /**
-     * Look up a local media item ID by external ID.
+     * Resolve a local media item ID by EXACT normalized title+year equality.
      *
-     * The metadata_json column stores external IDs like:
-     * {"tmdb_id": "123", "imdb_id": "tt123", "tvdb_id": "456"}
+     * S-trakt-025 (finding trakt-026): this fallback used to be
+     * `name LIKE '%title%' ... LIMIT 1` — a substring guess on
+     * upstream-supplied text, so a remote account could name a popular
+     * fragment and bind a rating to an unintended local item, and LIMIT 1
+     * silently kept whichever row the engine met first. The law now: the
+     * remote title is normalised (whitespace collapsed, trimmed,
+     * case-folded) and compared for EQUALITY, the year is compared in the
+     * JSON_UNQUOTE string domain (the old '%"year":"NNNN"%' LIKE arm missed
+     * a numeric-stored {"year":2024} outright), and a match against more
+     * than one distinct local item is REFUSED loudly instead of resolved
+     * by row order. Fail-closed everywhere: no unique exact hit, no bind.
      *
-     * Uses JSON_EXTRACT when available (MySQL 5.7+) for reliable extraction,
-     * falling back to LIKE pattern matching for older MySQL versions.
-     * All values travel as bound parameters through query($sql, $params):
-     * the production \Workerman\MySQL\Connection is PDO-based and exposes no
-     * escaping primitive (review trakt__srphp C1).
-     *
-     * @param string $idType tmdb, tvdb, or imdb
-     * @param string $externalId The external ID value
-     *
-     * @return string|null Local media_items.id if found, null otherwise.
-     */
-    private function findMediaItemIdByExternalId(string $idType, string $externalId): ?string
-    {
-        // LIKE fallback pattern: the remote-supplied id has its LIKE
-        // metacharacters neutralised (MySQL's default LIKE escape character is
-        // the backslash), so a payload value containing % or _ can only match
-        // literally. The structural underscore before `id` is escaped too —
-        // the stored JSON key holds a literal underscore. Values still travel
-        // as bound parameters, never interpolated into the SQL string.
-        $likePattern = '%"' . $idType . '\\_id":"' . self::escapeLikeWildcards($externalId) . '"%';
-
-        // Try JSON equality first (MySQL 5.7+) for reliable extraction.
-        // S-trakt-06 (phlix-trakt-013): JSON_UNQUOTE puts the compared side
-        // in the same string domain as the bound value, so this path and the
-        // batch path ({@see self::resolveMediaItemIdsBatch()}, identical wrap)
-        // resolve the exact same id classes — numeric-stored and
-        // string-stored metadata ids both match.
-        $jsonPath = '$.' . $idType . '_id';
-        $result = $this->db->query(
-            "SELECT id FROM media_items WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata_json, ?)) = ? LIMIT 1",
-            [$jsonPath, $externalId]
-        );
-
-        $mediaItemId = $this->parseIdColumnFromQueryResult($result);
-        if ($mediaItemId !== null) {
-            return $mediaItemId;
-        }
-
-        // Fallback to LIKE pattern matching for older MySQL or edge cases
-        // where the JSON value might be stored differently
-        $result = $this->db->query(
-            'SELECT id FROM media_items WHERE metadata_json LIKE ? LIMIT 1',
-            [$likePattern]
-        );
-
-        return $this->parseIdColumnFromQueryResult($result);
-    }
-
-    /**
-     * Find a local media item ID using title/year fallback matching.
-     *
-     * When external IDs don't resolve to a local item (e.g., different ID
-     * providers or metadata source mismatch), fall back to matching by
-     * title and year. This is less reliable but better than nothing.
-     *
-     * @param string $title Media title
+     * @param string $title Media title (remote text)
      * @param int|null $year Release year
      * @param string $type movie or episode
      *
-     * @return string|null Local media_items.id if found, null otherwise.
+     * @return string|null Local media_items.id when EXACTLY one item matches.
      */
-    private function findMediaItemIdByTitleYear(string $title, ?int $year, string $type): ?string
+    private function findMediaItemIdByExactTitleYear(string $title, ?int $year, string $type): ?string
     {
-        if ($title === '') {
+        $needle = self::normalizeTitleForMatch($title);
+        if ($needle === '') {
             return null;
         }
 
-        // The LIKE pattern neutralises metacharacters in the REMOTE-supplied
-        // title (Trakt payload): MySQL's LIKE honors % and _ inside patterns,
-        // so an unescaped wildcard in a title would broaden the fuzzy lookup
-        // and could bind the wrong local item. The value still travels as a
-        // bound parameter, never interpolated into the SQL string.
-        $titlePattern = '%' . self::escapeLikeWildcards($title) . '%';
-
         if ($year !== null) {
             $result = $this->db->query(
-                "SELECT id FROM media_items WHERE name LIKE ? AND metadata_json LIKE ? AND type = ? LIMIT 1",
-                [$titlePattern, '%"year":"' . $year . '"%', $type]
+                'SELECT id FROM media_items WHERE LOWER(name) = ?'
+                . " AND JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '\$.year')) = ? AND type = ?",
+                [$needle, (string) $year, $type]
             );
         } else {
             $result = $this->db->query(
-                'SELECT id FROM media_items WHERE name LIKE ? AND type = ? LIMIT 1',
-                [$titlePattern, $type]
+                'SELECT id FROM media_items WHERE LOWER(name) = ? AND type = ?',
+                [$needle, $type]
             );
         }
 
-        $mediaItemId = $this->parseIdColumnFromQueryResult($result);
-        if ($mediaItemId !== null) {
-            // Finding 032: $title is remote text (it lifted out of a Trakt
-            // payload upstream of this fallback) — bound it on the way into
-            // the log; year/type/id are locally-shaped values, not remote.
-            $this->logger->debug('Trakt history sync: resolved media item via title/year fallback', [
+        // Collect EVERY candidate — no LIMIT 1: which row the engine meets
+        // first is storage order, and letting that decide the bind is the
+        // unintended-item hole this cure closes.
+        /** @var array<string, true> $candidates */
+        $candidates = [];
+        if (is_array($result)) {
+            foreach ($result as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $id = $this->parseIdColumnFromQueryResult([$row]);
+                if ($id !== null) {
+                    $candidates[$id] = true;
+                }
+            }
+        }
+
+        if (count($candidates) > 1) {
+            $this->logger->warning('Trakt history sync: exact title/year match ambiguous; refusing to bind', [
                 'title' => RemoteText::bound($title),
                 'year' => $year,
                 'type' => $type,
-                'id' => $mediaItemId,
+                'candidates' => count($candidates),
             ]);
+
+            return null;
         }
 
+        $mediaItemId = count($candidates) === 1 ? array_key_first($candidates) : null;
+        if ($mediaItemId === null) {
+            return null;
+        }
+
+        // Finding 032: $title is remote text (it lifted out of a Trakt
+        // payload upstream of this fallback) — bound it on the way into
+        // the log; year/type/id are locally-shaped values, not remote.
+        $this->logger->debug('Trakt history sync: resolved media item via exact title/year fallback', [
+            'title' => RemoteText::bound($title),
+            'year' => $year,
+            'type' => $type,
+            'id' => $mediaItemId,
+        ]);
+
         return $mediaItemId;
+    }
+
+    /**
+     * Normalise a title for exact-equality matching (S-trakt-025).
+     *
+     * Collapse internal whitespace runs to single spaces, trim, case-fold.
+     * A PCRE failure (invalid UTF-8 under /u) yields '' — fail-closed: an
+     * unnormalisable remote title binds nothing.
+     *
+     * @param string $title Raw (possibly remote) title
+     *
+     * @return string Normalised needle, or '' when the title is unusable.
+     */
+    private static function normalizeTitleForMatch(string $title): string
+    {
+        $collapsed = preg_replace('/\s+/u', ' ', $title);
+        if ($collapsed === null) {
+            return '';
+        }
+
+        return mb_strtolower(trim($collapsed));
     }
 
     /**
@@ -1444,7 +1428,9 @@ class TraktHistorySync
      *
      * Pulls ratings from Trakt and persists them to the canonical
      * user_item_data.rating column for matched items.
-     * Uses the same robust ID matching as history sync, with title/year fallback.
+     * Uses the same batched external-id resolution as the history pull,
+     * with an EXACT normalized title/year fallback for entries the batch
+     * leaves unresolved (S-trakt-025).
      *
      * Two laws the history pull already carried and this surface now shares
      * (PG-133/PG-135): the fetch walks ALL pages (a page-1-only pull was a
@@ -1454,12 +1440,17 @@ class TraktHistorySync
      *
      * UNWIRED seam status (PG-141): no production caller triggers this
      * pull yet — it is exercised only by its tests until a wiring wave
-     * gives the ratings surfaces a trigger (see class docblock).
+     * gives the ratings surfaces a trigger (see class docblock). The
+     * pre-wiring hardening (S-trakt-025) landed first: the item resolver
+     * is exact-equality with multi-candidate refusal (trakt-026) and ids
+     * batch-resolve before any write (trakt-056); the seam itself stays
+     * unwired, pinned by tests/Unit/TraktRatingsSeamHardeningTest.php.
      *
      * @param string $profileId Profile ID to sync ratings for
      *
-     * @return int Number of ratings persisted (entries whose profile owner
-     *             cannot be resolved are skipped and not counted)
+     * @return int Number of ratings persisted (when the profile's owning
+     *             user cannot be resolved, nothing is written at all and
+     *             the pull returns 0)
      *
      * @throws TraktAuthenticationException When the credential is rejected
      *                                      (401) — caller owns recovery.
@@ -1493,32 +1484,72 @@ class TraktHistorySync
 
         $updated = 0;
 
-        foreach ($ratings as $rating) {
+        // S-trakt-025 (finding trakt-056): batch-resolve ids FIRST, on the
+        // history pull's pattern (TRK-10) — the pre-fix loop paid ~8 serial
+        // queries per rating (external-id lookups, fuzzy item fallback,
+        // profile owner) and would have imported the trakt-007 N+1 failure
+        // mode the moment PG-141 wires this seam. Pass 1: the chunked
+        // external-id batch. Pass 2: the exact title/year fallback, run
+        // only for entries the batch left unresolved. Pass 3: the profile
+        // owner, resolved ONCE for the whole pull — it never varied per
+        // entry, the old code just re-asked every row.
+        /** @var array<array-key, string|null> $resolved */
+        $resolved = [];
+        foreach (array_chunk($ratings, self::HISTORY_PAGE_SIZE, true) as $chunk) {
+            foreach ($this->resolveMediaItemIdsBatch($chunk) as $k => $v) {
+                $resolved[$k] = $v;
+            }
+        }
+
+        /** @var array<array-key, array{id: string, rating: array<mixed, mixed>}> $targets */
+        $targets = [];
+        foreach ($ratings as $key => $rating) {
             if (!is_array($rating)) {
                 continue;
             }
 
-            $mediaItemId = $this->findMediaItemIdFromRating($rating);
+            $mediaItemId = $resolved[$key] ?? null;
             if ($mediaItemId === null) {
-                continue;
+                $mediaItemId = $this->findMediaItemIdFromRating($rating);
             }
-
-            $ratingValue = $this->extractRatingValue($rating);
-            if ($ratingValue === null) {
-                continue;
+            if ($mediaItemId !== null) {
+                $targets[$key] = ['id' => $mediaItemId, 'rating' => $rating];
             }
+        }
 
-            // Persist through the canonical user_item_data.rating seam;
-            // only writes that actually landed are counted (pre-fix the
-            // counter incremented on a call that discarded the rating and
-            // zeroed the watch_history row instead).
-            if ($this->updateLocalRating($profileId, $mediaItemId, $ratingValue)) {
-                $updated++;
-
-                $this->logger->debug('Trakt history sync: synced rating from Trakt', [
-                    'media_item_id' => $mediaItemId,
-                    'rating' => $ratingValue,
+        if ($targets !== []) {
+            $userId = $this->findUserIdForProfile($profileId);
+            if ($userId === null) {
+                // Same C06 law as the per-entry arm it replaces: without a
+                // real owning account there is nothing honest to write —
+                // inventing an identity corrupts user data. Said once for
+                // the whole pull now instead of once per row.
+                $this->logger->warning('Trakt history sync: no user owns the sync profile; ratings not persisted', [
+                    'profile_id' => $profileId,
+                    'ratings_matched' => count($targets),
                 ]);
+            } else {
+                foreach ($targets as $entry) {
+                    $mediaItemId = $entry['id'];
+
+                    $ratingValue = $this->extractRatingValue($entry['rating']);
+                    if ($ratingValue === null) {
+                        continue;
+                    }
+
+                    // Persist through the canonical user_item_data.rating seam;
+                    // only writes that actually landed are counted (pre-fix the
+                    // counter incremented on a call that discarded the rating
+                    // and zeroed the watch_history row instead).
+                    if ($this->updateLocalRating($userId, $profileId, $mediaItemId, $ratingValue)) {
+                        $updated++;
+
+                        $this->logger->debug('Trakt history sync: synced rating from Trakt', [
+                            'media_item_id' => $mediaItemId,
+                            'rating' => $ratingValue,
+                        ]);
+                    }
+                }
             }
         }
 
@@ -1531,14 +1562,19 @@ class TraktHistorySync
     }
 
     /**
-     * Find media item ID from a Trakt rating entry.
+     * Find media item ID from a Trakt rating entry via the exact fallback.
      *
-     * Uses the same robust matching strategy as history sync, with
-     * title/year fallback for items not matched by external ID.
+     * S-trakt-025: the batch external-id pass has already run over every
+     * entry before this is called, so what reaches here is precisely the
+     * set the batch left unresolved — this is the title/year fallback
+     * ONLY. Re-asking the external-id path per entry would rebuild the
+     * N+1 the batch exists to remove, and the substring LIKE this used to
+     * fall through to is gone (finding trakt-026), replaced by
+     * {@see self::findMediaItemIdByExactTitleYear()}.
      *
      * @param array<mixed, mixed> $rating Trakt rating entry
      *
-     * @return string|null Local media item ID if resolved
+     * @return string|null Local media item ID if exactly one item matches
      */
     private function findMediaItemIdFromRating(array $rating): ?string
     {
@@ -1553,12 +1589,12 @@ class TraktHistorySync
         if (is_array($movie) && isset($movie['ids']) && is_array($movie['ids'])) {
             $ids = $movie['ids'];
             $title = $movie['title'] ?? null;
-            $year = isset($movie['year']) && is_numeric($movie['year']) ? (int) $movie['year'] : null;
+            $year = self::ratingYear($movie['year'] ?? null);
             $type = 'movie';
         } elseif (is_array($episode) && isset($episode['ids']) && is_array($episode['ids'])) {
             $ids = $episode['ids'];
             $title = $episode['title'] ?? null;
-            $year = isset($episode['year']) && is_numeric($episode['year']) ? (int) $episode['year'] : null;
+            $year = self::ratingYear($episode['year'] ?? null);
             $type = 'episode';
         }
 
@@ -1566,18 +1602,32 @@ class TraktHistorySync
             return null;
         }
 
-        // Try external ID matching first (most reliable)
-        $mediaItemId = $this->findMediaItemIdByExternalIds($ids);
-        if ($mediaItemId !== null) {
-            return $mediaItemId;
-        }
-
-        // Fall back to title/year matching
         if (is_string($title) && $title !== '') {
-            return $this->findMediaItemIdByTitleYear($title, $year, $type);
+            return $this->findMediaItemIdByExactTitleYear($title, $year, $type);
         }
 
         return null;
+    }
+
+    /**
+     * Trust a remote rating year only inside the plausible release range.
+     *
+     * The old arm cast anything is_numeric straight to int, so a payload
+     * year of '1e400' became PHP_INT_MAX under a deprecation; a number
+     * outside 1800-9999 is not a year and reads as "no year" — the same
+     * distrust of remote numeric shapes phlix-trakt-034 applied to runtime.
+     *
+     * @param mixed $year Raw remote value
+     *
+     * @return int|null Usable release year, or null.
+     */
+    private static function ratingYear(mixed $year): ?int
+    {
+        if (!is_numeric($year) || $year < 1800 || $year > 9999) {
+            return null;
+        }
+
+        return (int) $year;
     }
 
     /**
@@ -1623,29 +1673,18 @@ class TraktHistorySync
      * execution raises Warning 1287 and its removal is announced
      * (phlix-trakt-040). The rating path never writes watch_history.
      *
+     * @param string $userId Owning account UUID, resolved ONCE by the
+     *                       caller (S-trakt-025: the per-entry re-ask was
+     *                       part of the ratings N+1)
      * @param string $profileId Profile ID the sync runs for
      * @param string $mediaItemId Local media item ID
      * @param int $rating Rating value (1-10)
      *
      * @return bool True ONLY when the driver reports the write landed;
-     *              false when the owner is unresolvable or the query failed.
+     *              false when the query failed.
      */
-    private function updateLocalRating(string $profileId, string $mediaItemId, int $rating): bool
+    private function updateLocalRating(string $userId, string $profileId, string $mediaItemId, int $rating): bool
     {
-        $userId = $this->findUserIdForProfile($profileId);
-        if ($userId === null) {
-            // Without a real owning account there is nothing honest to
-            // write: inventing an identity corrupts user data, and the old
-            // watch_history rewrite corrupted it differently. Skip loudly
-            // and let the caller withhold the count.
-            $this->logger->warning('Trakt history sync: no user owns the sync profile; rating not persisted', [
-                'profile_id' => $profileId,
-                'media_item_id' => $mediaItemId,
-            ]);
-
-            return false;
-        }
-
         $result = $this->db->query(
             'INSERT INTO user_item_data (user_id, profile_id, item_id, rating)
              VALUES (?, ?, ?, ?)

@@ -111,8 +111,10 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
 
         $db = new TestableConnection();
         $db->setResults([
-            [['id' => self::MEDIA_ITEM_ID]],  // media_items external-id lookup
-            [['user_id' => self::USER_ID]],   // user_profiles owner resolution
+            // Batched external-id pass (S-trakt-025): rows carry ext_id so
+            // the resolver can map them back to the wanted payload values.
+            [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],
+            [['user_id' => self::USER_ID]],   // user_profiles owner resolution, once
             [],                               // user_item_data upsert
         ]);
 
@@ -150,9 +152,9 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
 
         $db = new TestableConnection();
         $db->setResults([
-            [['id' => self::MEDIA_ITEM_ID]],
-            [['user_id' => self::USER_ID]],
-            [],
+            [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],  // batched external-id pass
+            [['user_id' => self::USER_ID]],   // user_profiles owner resolution, once
+            [],                               // user_item_data upsert
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
@@ -348,8 +350,8 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
 
         $db = new TestableConnection();
         $db->setResults([
-            [['id' => self::MEDIA_ITEM_ID]],  // media_items external-id lookup
-            [['user_id' => self::USER_ID]],   // user_profiles owner resolution
+            [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],  // batched external-id pass
+            [['user_id' => self::USER_ID]],   // user_profiles owner resolution, once
             [],                               // user_item_data upsert
         ]);
 

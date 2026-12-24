@@ -28,9 +28,10 @@ use Workerman\MySQL\TestableConnection;
  *  1. a source-wide method allow-list (kills any fabricated host method);
  *  2. the external-ID lookup binding the RAW value for JSON_EXTRACT equality
  *     and a LIKE-metacharacter-neutralised pattern for the LIKE fallback;
- *  3. the title/year fallback binding a LIKE-metacharacter-neutralised
- *     pattern (review trakt__secaudit m7: remote titles carrying %/_ could
- *     otherwise broaden the fuzzy match and bind the wrong local item).
+ *  3. the title/year fallback binding the normalised remote title as an
+ *     EQUALITY parameter — S-trakt-025 (finding trakt-026) retired the LIKE
+ *     arm entirely, so there is no pattern left to neutralise: a remote
+ *     title can match one local item exactly or bind nothing.
  */
 #[AllowMockObjectsWithoutExpectations]
 final class TraktDbSeamTest extends TestCase
@@ -67,30 +68,44 @@ final class TraktDbSeamTest extends TestCase
         );
     }
 
+    /**
+     * S-trakt-025: the former single-row external-id lookup is retired —
+     * the batch path is now the ONLY external-id resolution, so these are
+     * the legs the C1 law must hold on. One hostile imdb id through the
+     * batch: JSON_EXTRACT equality binds the RAW value (leg 1), and the
+     * LIKE fallback binds a pattern whose metacharacters are neutralised
+     * (leg 2) — the structural `_` before `id` and any %, _ or \ from the
+     * payload are backslash-escaped, so the fallback can only ever match
+     * the literal JSON key/value. Values are still bound parameters (the
+     * host class exposes no SQL escaping primitive).
+     */
     public function testExternalIdLookupBindsRawEqualityValueAndNeutralisedLikePattern(): void
     {
+        $hostileId = "tt1'2\"3\\\\4";
+
         $db = new TestableConnection();
-        // JSON_EXTRACT lookup misses so the LIKE fallback also executes.
-        $db->setResults([[], [['id' => 'resolved-by-like']]]);
+        // JSON pass misses so the LIKE fallback also executes; the fallback
+        // row carries the metadata the batch re-verifies against the raw
+        // needle (the batch double-checks what LIKE matched server-side).
+        $db->setResults([[], [['id' => 'resolved-by-like', 'metadata_json' => '{"imdb_id":"' . $hostileId . '"}']]]);
         $sync = $this->createSync($db);
 
-        $hostileId = "tt1'2\"3\\\\4";
-        $result = $this->invokePrivate($sync, 'findMediaItemIdByExternalId', ['imdb', $hostileId]);
+        $items = [
+            ['movie' => ['ids' => ['imdb' => $hostileId]]],
+        ];
+        $out = $this->invokePrivate($sync, 'resolveMediaItemIdsBatch', [$items]);
 
-        $this->assertSame('resolved-by-like', $result);
+        $this->assertSame([0 => 'resolved-by-like'], $out);
 
         $calls = $db->getCalls();
         $this->assertCount(2, $calls);
 
         // Leg 1: JSON_EXTRACT binds the path and the RAW external id.
         $this->assertStringContainsString('JSON_EXTRACT', $calls[0]['sql']);
-        $this->assertSame(['$.imdb_id', $hostileId], $calls[0]['params']);
+        $this->assertSame(['$.imdb_id', '$.imdb_id', $hostileId], $calls[0]['params']);
 
-        // Leg 2: the LIKE fallback binds a pattern whose metacharacters are
-        // neutralised — the structural `_` before `id` and any %, _ or \ from
-        // the payload are backslash-escaped, so the fallback can only ever
-        // match the literal JSON key/value. The value is still a bound
-        // parameter (the host class exposes no SQL escaping primitive).
+        // Leg 2: the LIKE fallback pattern — % _ and \ from the payload all
+        // backslash-escaped.
         $this->assertStringContainsString('LIKE', $calls[1]['sql']);
         $this->assertSame(
             // Same $hostileId with its backslash doubled by the LIKE escaper.
@@ -200,24 +215,27 @@ final class TraktDbSeamTest extends TestCase
         );
     }
 
-    public function testTitleYearFallbackEscapesLikeWildcardsInTheTitle(): void
+    public function testTitleYearFallbackBindsNormalisedValueByEqualityNotLike(): void
     {
         $db = new TestableConnection();
         $db->setResults([[['id' => 'resolved-by-title']]]);
         $sync = $this->createSync($db);
 
+        // A title shaped to exploit the old LIKE arm: wildcards, escapes,
+        // ragged whitespace and case. Under the exact-equality law it is
+        // simply normalised (collapse + trim + case-fold) and bound raw —
+        // % and _ have no special meaning to `=`, so nothing to escape.
         $hostileTitle = '100%_done \\done';
-        $result = $this->invokePrivate($sync, 'findMediaItemIdByTitleYear', [$hostileTitle, 2024, 'movie']);
+        $result = $this->invokePrivate($sync, 'findMediaItemIdByExactTitleYear', [$hostileTitle, 2024, 'movie']);
 
         $this->assertSame('resolved-by-title', $result);
 
         $calls = $db->getCalls();
         $this->assertCount(1, $calls);
-        $this->assertStringContainsString('name LIKE', $calls[0]['sql']);
-        // % _ and \ from the remote title are all backslash-escaped inside the
-        // pattern; the surrounding % wildcards of the fuzzy match stay literal.
+        $this->assertStringNotContainsStringIgnoringCase('name LIKE', $calls[0]['sql']);
+        $this->assertStringNotContainsStringIgnoringCase('LIKE', $calls[0]['sql']);
         $this->assertSame(
-            ['%100\\%\\_done \\\\done%', '%"year":"2024"%', 'movie'],
+            ['100%_done \done', '2024', 'movie'],
             $calls[0]['params']
         );
     }

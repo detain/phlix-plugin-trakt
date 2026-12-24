@@ -300,6 +300,13 @@ final class TraktHistorySyncTest extends TraktTestCase
      * calls — it encoded the defect: the rating was dropped on the floor
      * (non-existent 6th argument) while the 0/0/completed upsert zeroed the
      * user's resume position, duration and progress.
+     *
+     * S-trakt-025 (finding trakt-056): the loop is batch-first now — ONE
+     * external-id query resolves the whole pull and the profile owner is
+     * asked ONCE, not per entry (the old shape seeded two owners because
+     * it re-resolved the same profile twice; the owner never varied by
+     * entry, that was the N+1). Two resolved entries therefore cost four
+     * statements: batch, owner, upsert, upsert.
      */
     public function testSyncRatingsTraktToPhlixFetchesAndPersistsRatings(): void
     {
@@ -313,12 +320,13 @@ final class TraktHistorySyncTest extends TraktTestCase
 
         $db = new TraktHistorySyncTestDbDouble();
         $db->setResults([
-            [['id' => 'local-id-1']],       // external-id lookup, entry 1
-            [['user_id' => 'user-1']],     // profile-owner resolution, entry 1
-            [],                             // rating upsert, entry 1
-            [['id' => 'local-id-2']],      // external-id lookup, entry 2
-            [['user_id' => 'user-2']],     // profile-owner resolution, entry 2
-            [],                             // rating upsert, entry 2
+            [                                 // ONE batched external-id query answers both entries
+                ['id' => 'local-id-1', 'ext_id' => '123'],
+                ['id' => 'local-id-2', 'ext_id' => '456'],
+            ],
+            [['user_id' => 'user-1']],       // profile owner, resolved once
+            [],                               // rating upsert, entry 1
+            [],                               // rating upsert, entry 2
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
@@ -347,11 +355,17 @@ final class TraktHistorySyncTest extends TraktTestCase
         $this->assertSame(2, $result);
 
         $calls = $db->getCalls();
-        $this->assertCount(6, $calls);
+        $this->assertCount(4, $calls);
+        $this->assertStringContainsString('IN (?,?)', $calls[0]['sql']);
+        $ownerQueries = array_filter(
+            $calls,
+            static fn (array $c): bool => str_contains($c['sql'], 'FROM user_profiles')
+        );
+        $this->assertCount(1, $ownerQueries, 'the profile owner must be resolved once per pull, not per entry');
         $this->assertStringContainsString('INSERT INTO user_item_data', $calls[2]['sql']);
         $this->assertSame(['user-1', 'profile-1', 'local-id-1', 8], $calls[2]['params']);
-        $this->assertStringContainsString('INSERT INTO user_item_data', $calls[5]['sql']);
-        $this->assertSame(['user-2', 'profile-1', 'local-id-2', 9], $calls[5]['params']);
+        $this->assertStringContainsString('INSERT INTO user_item_data', $calls[3]['sql']);
+        $this->assertSame(['user-1', 'profile-1', 'local-id-2', 9], $calls[3]['params']);
     }
 
     public function testSyncRatingsPhlixToTraktReturnsFalseWhenNotConfigured(): void
@@ -499,37 +513,93 @@ final class TraktHistorySyncTest extends TraktTestCase
 
     // --- Private method tests via reflection --------------------------------
 
-    public function testFindMediaItemIdByTitleYearReturnsNullWhenTitleEmpty(): void
+    public function testFindMediaItemIdByExactTitleYearReturnsNullWhenTitleEmpty(): void
     {
         $db = new TraktHistorySyncTestDbDouble();
         $sync = $this->createSync($db);
 
         $ref = new \ReflectionClass($sync);
-        $method = $ref->getMethod('findMediaItemIdByTitleYear');
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
         $method->setAccessible(true);
 
         $result = $method->invoke($sync, '', 2024, 'movie');
 
         $this->assertNull($result);
+        $this->assertCount(0, $db->getCalls(), 'an empty title must not even ask the DB');
     }
 
-    public function testFindMediaItemIdByTitleYearQueriesDbWithTitleAndYear(): void
+    public function testFindMediaItemIdByExactTitleYearQueriesDbWithEqualityNotLike(): void
     {
         $db = new TraktHistorySyncTestDbDouble();
         $db->setResults([[['id' => 'found-by-title']]]);
         $sync = $this->createSync($db);
 
         $ref = new \ReflectionClass($sync);
-        $method = $ref->getMethod('findMediaItemIdByTitleYear');
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
         $method->setAccessible(true);
 
-        $result = $method->invoke($sync, 'Test Movie', 2024, 'movie');
+        $result = $method->invoke($sync, '  Test   MOVIE ', 2024, 'movie');
 
         $this->assertSame('found-by-title', $result);
 
         $calls = $db->getCalls();
         $this->assertCount(1, $calls);
-        $this->assertStringContainsString('name LIKE', $calls[0]['sql']);
+        // S-trakt-025 (trakt-026): equality, never LIKE; the remote title
+        // is normalised (collapse + trim + case-fold) before it is bound.
+        $this->assertStringNotContainsStringIgnoringCase('name LIKE', $calls[0]['sql']);
+        $this->assertStringContainsString('LOWER(name) = ?', $calls[0]['sql']);
+        $this->assertStringContainsString("JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.year')) = ?", $calls[0]['sql']);
+        $this->assertSame(['test movie', '2024', 'movie'], $calls[0]['params']);
+    }
+
+    public function testExactTitleYearResolverRefusesMultiCandidateBinds(): void
+    {
+        // Two distinct local items match the exact normalized title+year:
+        // which one LIMIT 1 would have picked is storage order, and a
+        // remote payload must never steer that choice. Refuse instead.
+        $db = new TraktHistorySyncTestDbDouble();
+        $db->setResults([[['id' => 'cand-a'], ['id' => 'cand-b']]]);
+        $logs = [];
+        $sync = $this->createSync($db, $this->recordingLogger($logs));
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
+        $method->setAccessible(true);
+
+        $result = $method->invoke($sync, 'Star Wars', 1977, 'movie');
+
+        $this->assertNull($result, 'an ambiguous exact match must bind NOTHING');
+        $context = self::contextOf(
+            $logs,
+            'warning',
+            'Trakt history sync: exact title/year match ambiguous; refusing to bind'
+        );
+        $this->assertSame(2, $context['candidates'] ?? null);
+    }
+
+    public function testExactTitleYearResolverBindsASingleCandidate(): void
+    {
+        $db = new TraktHistorySyncTestDbDouble();
+        $db->setResults([[['id' => 'only-one'], ['id' => 'only-one']]]);
+        $sync = $this->createSync($db);
+
+        $ref = new \ReflectionClass($sync);
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
+        $method->setAccessible(true);
+
+        // The same id reported twice is one candidate, not an ambiguity.
+        $this->assertSame('only-one', $method->invoke($sync, 'Sole Item', null, 'movie'));
+    }
+
+    public function testNormalizeTitleForMatchFailsClosedOnInvalidUtf8(): void
+    {
+        $method = new \ReflectionMethod(TraktHistorySync::class, 'normalizeTitleForMatch');
+        $method->setAccessible(true);
+
+        $this->assertSame('a b', $method->invoke(null, " A\t\n b "));
+        // \xA0 alone is invalid UTF-8: the /u collapse fails and the title
+        // normalises to '' — an unnormalisable remote title binds nothing.
+        $this->assertSame('', $method->invoke(null, "\xA0"));
     }
 
     public function testParseWatchedAtWithValidDate(): void
@@ -596,7 +666,7 @@ final class TraktHistorySyncTest extends TraktTestCase
         $sync = $this->createSync($db, $this->recordingLogger($logs));
 
         $ref = new \ReflectionClass($sync);
-        $method = $ref->getMethod('findMediaItemIdByTitleYear');
+        $method = $ref->getMethod('findMediaItemIdByExactTitleYear');
         $method->setAccessible(true);
 
         $result = $method->invoke($sync, $giant, 2024, 'movie');
@@ -606,7 +676,7 @@ final class TraktHistorySyncTest extends TraktTestCase
         $context = self::contextOf(
             $logs,
             'debug',
-            'Trakt history sync: resolved media item via title/year fallback'
+            'Trakt history sync: resolved media item via exact title/year fallback'
         );
         $logged = $context['title'] ?? null;
         $this->assertIsString($logged);

@@ -21,6 +21,26 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**S-trakt-025** — 2026-12-24 (findings trakt-026, trakt-056)
+
+- The UNWIRED ratings seam (PG-141) is hardened before any wiring wave can
+  land a trigger. Item resolution on the ratings pull is now EXACT
+  normalized title+year equality — whitespace-collapsed, trimmed,
+  case-folded — replacing the `name LIKE '%title%' ... LIMIT 1` substring
+  guess that let a remote account name a popular fragment and bind a rating
+  to an unintended local item; a match against more than one distinct local
+  item is REFUSED loudly instead of decided by storage order, and the year
+  now compares in the JSON_UNQUOTE string domain (the old LIKE arm missed a
+  numeric-stored `{"year":2024}` outright) (trakt-026). The pull
+  batch-resolves every media item id and the profile owner BEFORE its first
+  write — the per-entry loop cost ~8 serial statements and would have
+  imported the trakt-007 N+1 failure mode the moment the seam got a trigger
+  (trakt-056). A remote rating year is trusted only inside 1800–9999. The
+  seam itself stays unwired, and `TraktRatingsSeamHardeningTest` pins all
+  of it: zero production callers, the banned substring arm, the
+  batch-before-write order, and the survival of the PG-141/hardening
+  notes.
+
 **S-trakt-020** — 2026-12-24 (finding trakt-020)
 
 - Settings persistence is now atomic against token rotation: the merge-base
