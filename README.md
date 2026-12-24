@@ -167,7 +167,7 @@ stored. In order:
 |---|---|---|---|---|---|---|
 | `enabled` | boolean | No | No | `standard` | `false` | Master switch for the integration: turns Trakt scrobbling and history sync on or off — every other Trakt setting does nothing while this is off. Optional; default off. |
 | `username` | string | No | No | `advanced` | `""` | The Trakt account Phlix is connected to; set automatically when the Trakt authorization (OAuth) flow completes. The plugin stays idle until it is present. |
-| `linked_user_id` | string | No | No | `advanced` | `null` | Optional owner binding: the Phlix user id whose playback may scrobble through this connection. When set, playback events from any other user are ignored (no scrobble, no completion push). When unset, every user's playback reports under the one connected Trakt account (finding phlix-trakt-010, see README). Copy the id from the host's user administration; it does not replace the Trakt connection. |
+| `linked_user_id` | string | No | No | `advanced` | `null` | Optional owner binding: the Phlix user id whose playback may scrobble through this connection. When set, playback events from any other user are ignored (no scrobble, no completion push). When unset, every user's playback reports under the one connected Trakt account (finding phlix-trakt-010, see README). Copy the id from the host's user administration; it does not replace the Trakt connection. The id is validated against the host users table: a binding naming a user that does not exist is refused at persist, and one whose user was deleted since is reported as unresolved on the admin plugins page rather than as healthy (finding trakt-065). |
 | `access_token` | string | No | Yes | `advanced` | `null` | Obtained automatically when the Trakt authorization (OAuth) flow completes — you do not enter this by hand. Self-host API credentials (client id/secret/redirect URI) are set host-side on the Phlix server (TRAKT_* environment variables or admin Settings), not in this field; see the README. |
 | `refresh_token` | string | No | Yes | `advanced` | `null` | Set automatically when the Trakt authorization (OAuth) flow completes; used to renew the access token. Not entered by hand. |
 | `expires_at` | integer | No | Yes | `advanced` | `null` | Unix timestamp when the access token expires. Managed automatically. |
@@ -382,10 +382,16 @@ by finding id in the settings copy above.
   scrobbling under user A's account, set the `linked_user_id` owner
   binding: while it is set, playback start/pause/resume/stop events
   from any other user are ignored outright — no scrobble, no
-  completion push — and each refusal is logged as a warning. Left
-  unset, every user's playback reports under the single connected
-  account, and user B's local history still receives user A's Trakt
-  pulls. Narrowing the scrobble leg is not per-user linkage: one
+  completion push — and each refusal is logged as a warning. The
+  binding is validated against the host users table (finding
+  trakt-065): a new binding naming a user that does not exist is
+  refused at persist (reverted to the stored value, logged as an
+  error), and a binding whose user was deleted since never blocks a
+  credential write but is reported as `unresolved` in the admin SPA
+  projection instead of looking healthy, with a warning naming the
+  dead id. Left unset, every user's playback reports under the single
+  connected account, and user B's local history still receives user A's
+  Trakt pulls. Narrowing the scrobble leg is not per-user linkage: one
   account per user needs a link-to-user model on the host side
   (future work), so until that lands, run this plugin where one
   shared viewing identity is acceptable — or bind it to one owner.

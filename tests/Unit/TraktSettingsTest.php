@@ -417,6 +417,98 @@ final class TraktSettingsTest extends TestCase
     }
 
     /**
+     * trakt-065 (S-trakt-054): the SPA projection pairs the raw
+     * `linked_user_id` with a verdict, so a binding can never read as
+     * healthy on the id alone. Unbound is a real healthy state and is
+     * reported without any caller input.
+     */
+    public function testSpaArrayReportsAnUnboundLinkWithoutACallerVerdict(): void
+    {
+        $spa = (new TraktSettings())->toSpaArray();
+
+        $this->assertNull($spa['linked_user_id']);
+        $this->assertSame(TraktSettings::LINKED_USER_UNBOUND, $spa['linked_user_status']);
+    }
+
+    /**
+     * A BOUND id the caller has not resolved reports 'unknown', never 'ok':
+     * TraktSettings cannot see the users table, and the whole finding was a
+     * dead id looking healthy. The plugin passes the real verdict when it has
+     * one.
+     */
+    public function testSpaArrayDegradesABoundIdWithoutAVerdictToUnknown(): void
+    {
+        $spa = (new TraktSettings(linkedUserId: 'ghost-user'))->toSpaArray();
+
+        $this->assertSame('ghost-user', $spa['linked_user_id']);
+        $this->assertSame(TraktSettings::LINKED_USER_UNKNOWN, $spa['linked_user_status']);
+    }
+
+    /**
+     * The caller-supplied verdict rides the projection verbatim — including
+     * the negative one the SPA must stop dressing up as healthy.
+     */
+    public function testSpaArrayCarriesTheResolvedOwnerBindingVerdict(): void
+    {
+        $unresolved = (new TraktSettings(linkedUserId: 'ghost-user'))
+            ->toSpaArray(false, TraktSettings::LINKED_USER_UNRESOLVED);
+        $ok = (new TraktSettings(linkedUserId: 'user-1'))
+            ->toSpaArray(false, TraktSettings::LINKED_USER_OK);
+
+        $this->assertSame(TraktSettings::LINKED_USER_UNRESOLVED, $unresolved['linked_user_status']);
+        $this->assertSame(TraktSettings::LINKED_USER_OK, $ok['linked_user_status']);
+    }
+
+    /**
+     * Anti-vacuity for the default above: a supplied verdict must win over
+     * the object's own degraded guess.
+     */
+    public function testSpaArrayPrefersTheCallerVerdictOverTheDegradedDefault(): void
+    {
+        $spa = (new TraktSettings())->toSpaArray(true, TraktSettings::LINKED_USER_OK);
+
+        $this->assertSame(TraktSettings::LINKED_USER_OK, $spa['linked_user_status']);
+    }
+
+    /**
+     * withLinkedUserId() is the custody-safe wither for the binding: one
+     * field moves and every other (including the credential pair) rides
+     * verbatim — the PG-131 law that governs the other withers.
+     */
+    public function testWithLinkedUserIdMovesOnlyTheBinding(): void
+    {
+        $base = new TraktSettings(
+            accessToken: 'keep-access',
+            refreshToken: 'keep-refresh',
+            expiresAt: 1700000000,
+            syncEnabled: false,
+            syncIntervalMinutes: 45,
+            scrobbleEnabled: false,
+            username: 'bob',
+            linkedUserId: 'ghost-user',
+        );
+
+        $rebound = $base->withLinkedUserId('user-2');
+        $unbound = $base->withLinkedUserId(null);
+
+        $this->assertSame('user-2', $rebound->linkedUserId);
+        $this->assertNull($unbound->linkedUserId);
+
+        foreach ([$rebound, $unbound] as $variant) {
+            $this->assertSame('keep-access', $variant->accessToken);
+            $this->assertSame('keep-refresh', $variant->refreshToken);
+            $this->assertSame(1700000000, $variant->expiresAt);
+            $this->assertFalse($variant->syncEnabled);
+            $this->assertSame(45, $variant->syncIntervalMinutes);
+            $this->assertFalse($variant->scrobbleEnabled);
+            $this->assertSame('bob', $variant->username);
+        }
+
+        // The original object is never mutated.
+        $this->assertSame('ghost-user', $base->linkedUserId);
+    }
+
+    /**
      * fromConfig() decodes raw/base64/hex 32-byte keys and rejects junk.
      */
     public function testSodiumCipherFromConfigKeyEncodings(): void

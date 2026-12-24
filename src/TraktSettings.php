@@ -44,6 +44,28 @@ final class TraktSettings
     private const REDACTION_MARKER = '[redacted]';
 
     /**
+     * Owner-binding verdicts reported to the admin SPA as
+     * `linked_user_status` (finding trakt-065, S-trakt-054).
+     *
+     * The binding is operator-typed metadata copied out of user
+     * administration, and the host deletes user rows when an account goes —
+     * so a stored id can stop meaning anything while the settings document
+     * keeps carrying it and the SPA keeps showing it as healthy. These four
+     * values are the whole vocabulary: {@see LINKED_USER_UNBOUND} and
+     * {@see LINKED_USER_OK} are the two healthy shapes,
+     * {@see LINKED_USER_UNRESOLVED} is the dead binding the finding is about,
+     * and {@see LINKED_USER_UNKNOWN} keeps "we could not look it up" out of
+     * the same box as "no such user".
+     */
+    public const LINKED_USER_UNBOUND = 'unbound';
+
+    public const LINKED_USER_OK = 'ok';
+
+    public const LINKED_USER_UNRESOLVED = 'unresolved';
+
+    public const LINKED_USER_UNKNOWN = 'unknown';
+
+    /**
      * The token properties are public readonly for in-process use only. The
      * raw accessor {@see TraktPlugin::getSettings()} is protected
      * (phlix-trakt-025: no public plugin surface hands out this object), and
@@ -263,11 +285,25 @@ final class TraktSettings
      * cipher posture on its own, so the default is the conservative false
      * and {@see TraktPlugin::getSettingsForSpa()} passes the truth.
      *
+     * `linked_user_status` (trakt-065, S-trakt-054) is the same pattern for
+     * the owner binding: the raw `linked_user_id` alone reads as healthy even
+     * when the user it names no longer exists, so the projection carries the
+     * validation verdict next to it. One of the {@see LINKED_USER_*} values.
+     * The settings object cannot see the users table, so a null argument
+     * degrades honestly — a bound id the caller has not resolved reports
+     * {@see LINKED_USER_UNKNOWN} rather than pretending to be fine — and
+     * {@see TraktPlugin::getSettingsForSpa()} passes the real verdict.
+     *
+     * @param bool $tokensEncrypted Whether the tokens at rest are cipher envelopes
+     * @param string|null $linkedUserStatus Resolved owner-binding verdict
+     *                                      ({@see LINKED_USER_*}); null means
+     *                                      the caller has not resolved it
+     *
      * @return array<string, mixed>
      *
      * @since 1.1.0
      */
-    public function toSpaArray(bool $tokensEncrypted = false): array
+    public function toSpaArray(bool $tokensEncrypted = false, ?string $linkedUserStatus = null): array
     {
         return [
             'username' => $this->username,
@@ -276,6 +312,9 @@ final class TraktSettings
             'scrobble_enabled' => $this->scrobbleEnabled,
             // Non-secret: which Phlix user the link is bound to (null = unbound).
             'linked_user_id' => $this->linkedUserId,
+            // trakt-065: whether that id still resolves to a real user.
+            'linked_user_status' => $linkedUserStatus
+                ?? ($this->linkedUserId === null ? self::LINKED_USER_UNBOUND : self::LINKED_USER_UNKNOWN),
             // Status only — never the raw tokens.
             'has_tokens' => $this->hasTokens(),
             'token_expires_at' => $this->expiresAt,
@@ -425,5 +464,23 @@ final class TraktSettings
             'refreshToken' => $refreshToken,
             'expiresAt' => $expiresAt,
         ]);
+    }
+
+    /**
+     * Same settings on a different owner binding (trakt-065, S-trakt-054).
+     *
+     * Used when a persist refuses to write a binding that no longer resolves
+     * to a real Phlix user: the dead id is reverted to whatever storage
+     * already held, and the credentials and preferences of the same write
+     * ride through untouched. Passing null is the UNBOUND projection.
+     *
+     * @param string|null $linkedUserId The Phlix user id to bind, or null for
+     *                                  the disclosed single-account mode
+     *
+     * @return self A new instance; this object is never mutated.
+     */
+    public function withLinkedUserId(?string $linkedUserId): self
+    {
+        return $this->copyWith(['linkedUserId' => $linkedUserId]);
     }
 }

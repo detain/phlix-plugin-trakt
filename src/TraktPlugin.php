@@ -1877,7 +1877,79 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function getSettingsForSpa(): array
     {
-        return $this->settings->toSpaArray($this->storedTokensEncrypted);
+        // trakt-065 (S-trakt-054): the raw `linked_user_id` next to a verdict
+        // on whether it still names a real user — a deleted or typo'd id used
+        // to sit in this projection looking healthy while every per-user
+        // scrobble was silently refused by the owner gate.
+        return $this->settings->toSpaArray(
+            $this->storedTokensEncrypted,
+            $this->resolveLinkedUserStatus($this->settings->linkedUserId),
+        );
+    }
+
+    /**
+     * Resolve whether a Phlix user id still names a real user (trakt-065).
+     *
+     * The `linked_user_id` owner binding is operator-copied metadata and the
+     * host deletes user rows when an account goes, so a stored id can stop
+     * meaning anything at any time; when it does, {@see
+     * self::playbackEventAllowedForLink()} refuses every playback event and
+     * the scrobble link goes dark without anything in the settings document
+     * changing. This is the validation seam that answers "is this binding
+     * live?" against the host `users` table, and the seam S-trakt-022's
+     * ceremony capture calls BEFORE it writes a fresh binding, so a typo'd
+     * authorizer id never lands in storage at all.
+     *
+     * Verdicts (see {@see TraktSettings::LINKED_USER_*}): an unbound link is
+     * always {@see TraktSettings::LINKED_USER_UNBOUND} (nothing to check, no
+     * query); an id with a matching user row is {@see
+     * TraktSettings::LINKED_USER_OK} — including a pending/disabled account,
+     * which still EXISTS and may be re-enabled, so the binding stays valid
+     * rather than being rewritten; no matching row is {@see
+     * TraktSettings::LINKED_USER_UNRESOLVED}; and {@see
+     * TraktSettings::LINKED_USER_UNKNOWN} means "no DB seam, or the lookup
+     * failed" — never folded into unresolved, because a transient read
+     * failure must not be reported as a dead user.
+     *
+     * Values travel as bound parameters only (the C1 db-seam law: the
+     * upstream connection exposes no escaping primitive).
+     *
+     * @param string|null $userId The Phlix user id to check, or null for "no binding".
+     *
+     * @return string One of the {@see TraktSettings::LINKED_USER_*} verdicts.
+     *
+     * @since 1.6.0
+     */
+    public function resolveLinkedUserStatus(?string $userId): string
+    {
+        if ($userId === null) {
+            return TraktSettings::LINKED_USER_UNBOUND;
+        }
+
+        if ($this->db === null) {
+            // No host DB seam in this process: the binding cannot be
+            // checked, which is NOT the same as it being dead.
+            return TraktSettings::LINKED_USER_UNKNOWN;
+        }
+
+        try {
+            $rows = $this->db->query('SELECT 1 FROM users WHERE id = ? LIMIT 1', [$userId]);
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'Trakt plugin: linked_user_id lookup failed; owner-binding status unknown',
+                ['error' => $e->getMessage()],
+            );
+
+            return TraktSettings::LINKED_USER_UNKNOWN;
+        }
+
+        if ($rows === false) {
+            // Upstream contract: query() signals statement failure with
+            // false. Again "cannot tell", not "dead".
+            return TraktSettings::LINKED_USER_UNKNOWN;
+        }
+
+        return $rows === [] ? TraktSettings::LINKED_USER_UNRESOLVED : TraktSettings::LINKED_USER_OK;
     }
 
     /**
@@ -2721,6 +2793,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * ({@see self::flushPendingPersist()}) — never a bare warning that lets
      * the next boot resurrect a refresh token Trakt has already consumed.
      *
+     * trakt-065 (S-trakt-054): the `linked_user_id` owner binding is
+     * validated against the host users table before the write below, through
+     * {@see self::resolveLinkedUserStatus()}. A binding NEWER than the last
+     * observed stored document that names no user is REFUSED (reverted in
+     * memory to the stored value, ERROR); a binding storage ALREADY holds is
+     * never allowed to block a credential write — PG-139 custody outranks it —
+     * so that arm warns and the SPA carries the live verdict instead.
+     *
      * @return void
      */
     private function persistSettings(): void
@@ -2806,6 +2886,51 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $stored = $this->readStoredDocument();
         if ($stored !== null) {
             $base = array_merge($base, $stored);
+        }
+
+        // trakt-065 (S-trakt-054): validate the owner binding before it rides
+        // the whole-column write below. A typo'd or since-deleted user id
+        // turns the gate in playbackEventAllowedForLink() into a permanent
+        // silent refusal (no live user can ever match it), and until this
+        // check existed the SPA showed the raw dead id looking healthy.
+        // Two arms, because "don't persist a dead binding" must not strand a
+        // credential rotation:
+        //  - A binding NEWER than the last observed stored document is
+        //    REFUSED outright: the write would mint the dead binding at rest,
+        //    so it is reverted in memory to exactly what storage holds and
+        //    the ERROR names the fix. This is the seam S-trakt-022's ceremony
+        //    capture consults, so a mistyped authorizer id never lands.
+        //  - A binding that storage ALREADY holds (the user was deleted after
+        //    the link) must not block the credential write — PG-139 custody
+        //    law outranks it — so the write proceeds unchanged and the
+        //    situation is surfaced as a warning; the SPA projection reports
+        //    the live verdict on every read, so the id never reads healthy.
+        // UNKNOWN (no db seam / failed lookup) is deliberately NOT refused:
+        // a transient read failure must not silently unbind a working link.
+        $binding = $this->settings->linkedUserId;
+        if (
+            $binding !== null
+            && $this->resolveLinkedUserStatus($binding) === TraktSettings::LINKED_USER_UNRESOLVED
+        ) {
+            $storedBinding = is_string($base['linked_user_id'] ?? null) && $base['linked_user_id'] !== ''
+                ? $base['linked_user_id']
+                : null;
+            if ($storedBinding === $binding) {
+                $this->logger->warning(
+                    'Trakt plugin: linked_user_id owner binding no longer resolves to a user; playback events'
+                    . ' are being refused by the gate (re-bind to a live user id or clear the binding to return'
+                    . ' to the disclosed single-account mode)',
+                    ['linked_user_id' => $binding],
+                );
+            } else {
+                $this->logger->error(
+                    'Trakt plugin: refusing to persist an owner binding to a user id that does not exist;'
+                    . ' the binding is reverted to the stored value (copy a live id from user administration,'
+                    . ' or clear the binding for the disclosed single-account mode)',
+                    ['linked_user_id' => $binding, 'kept_binding' => $storedBinding],
+                );
+                $this->settings = $this->settings->withLinkedUserId($storedBinding);
+            }
         }
 
         $payload = array_merge(

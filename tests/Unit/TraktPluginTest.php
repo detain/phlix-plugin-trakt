@@ -2230,7 +2230,7 @@ final class TraktPluginTest extends TestCase
 
     private function makeWiredPlugin(
         FakeTraktApi $api,
-        ?RecordingSettingsRepository $repo,
+        ?TraktSettingsRepository $repo,
         TraktSettings $settings,
         ?TokenCipher $cipher = null,
         ?\Psr\Log\LoggerInterface $logger = null,
@@ -2656,6 +2656,272 @@ final class TraktPluginTest extends TestCase
         $this->assertSame('user-1', $spa['linked_user_id'] ?? null);
         $this->assertArrayNotHasKey('access_token', $spa);
         $this->assertArrayNotHasKey('refresh_token', $spa);
+    }
+
+    // --- trakt-065 (S-trakt-054): the owner binding is validated, not trusted ---
+
+    /**
+     * A stored `linked_user_id` used to be shown to the admin SPA as plain
+     * healthy metadata even when no Phlix user matched it — the exact shape
+     * of the failure: a typo'd or since-deleted id silently kills per-user
+     * scrobbling (every event is refused by the owner gate) while the
+     * settings screen still advertises the binding. With the users-table
+     * seam answering, the projection carries the verdict beside the id.
+     */
+    public function testSpaProjectionReportsALiveOwnerBindingAsOk(): void
+    {
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: new RecordingSettingsRepository(),
+            settings: $this->boundSettings(),
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $db->setResults([[['1' => 1]]]);
+        $this->injectDb($plugin, $db);
+
+        $spa = $plugin->getSettingsForSpa();
+
+        $this->assertSame('user-1', $spa['linked_user_id']);
+        $this->assertSame(TraktSettings::LINKED_USER_OK, $spa['linked_user_status']);
+
+        // C1 db-seam law: the operator-supplied id travels as a bound
+        // parameter — the upstream connection exposes no escaping primitive.
+        $calls = $db->getCalls();
+        $this->assertCount(1, $calls);
+        $this->assertStringContainsString('FROM users WHERE id = ?', $calls[0]['sql']);
+        $this->assertSame(['user-1'], $calls[0]['params']);
+    }
+
+    public function testSpaProjectionReportsADeadOwnerBindingAsUnresolved(): void
+    {
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: new RecordingSettingsRepository(),
+            settings: $this->boundSettings('ghost-user'),
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $db->setResults([[]]); // no user row answers the id
+        $this->injectDb($plugin, $db);
+
+        $spa = $plugin->getSettingsForSpa();
+
+        $this->assertSame('ghost-user', $spa['linked_user_id']);
+        $this->assertNotSame(
+            TraktSettings::LINKED_USER_OK,
+            $spa['linked_user_status'],
+            'a dead id must never read as healthy'
+        );
+        $this->assertSame(TraktSettings::LINKED_USER_UNRESOLVED, $spa['linked_user_status']);
+    }
+
+    /**
+     * Unbound is the disclosed single-account mode, not a broken binding:
+     * there is nothing to look up, and the SPA read must not pay a query.
+     */
+    public function testSpaProjectionReportsUnboundWithoutTouchingTheDatabase(): void
+    {
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: new RecordingSettingsRepository(),
+            settings: $this->freshSettings(),
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $this->injectDb($plugin, $db);
+
+        $spa = $plugin->getSettingsForSpa();
+
+        $this->assertNull($spa['linked_user_id']);
+        $this->assertSame(TraktSettings::LINKED_USER_UNBOUND, $spa['linked_user_status']);
+        $this->assertSame([], $db->getCalls(), 'an unbound link has nothing to resolve');
+    }
+
+    /**
+     * No DB seam (the shipped host may hand the plugin no Connection) means
+     * "cannot tell", never "dead": the binding must not be reported as
+     * unresolvable just because this process cannot check it.
+     */
+    public function testSpaProjectionReportsUnknownWhenNoUsersTableSeamIsBound(): void
+    {
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: new RecordingSettingsRepository(),
+            settings: $this->boundSettings(),
+        );
+
+        // makeWiredPlugin's container registers no Connection, so $db is null.
+        $spa = $plugin->getSettingsForSpa();
+
+        $this->assertSame('user-1', $spa['linked_user_id']);
+        $this->assertSame(TraktSettings::LINKED_USER_UNKNOWN, $spa['linked_user_status']);
+    }
+
+    /**
+     * A failed lookup (throw, or upstream's `false` statement signal) is
+     * UNKNOWN — folding a transient read failure into UNRESOLVED would let a
+     * DB blake rewrite a working operator binding.
+     */
+    public function testResolveLinkedUserStatusNeverCallsAFailedLookupUnresolved(): void
+    {
+        $throwing = new class extends \Workerman\MySQL\Connection {
+            public function __construct()
+            {
+                parent::__construct('localhost', '3306', 'user', 'pass', 'test');
+            }
+
+            public function query(string $sql, array $params = []): array|false
+            {
+                throw new \RuntimeException('simulated read failure');
+            }
+        };
+        $logger = new CapturingLogger();
+        $plugin = new TraktPlugin($this->boundSettings(), $logger);
+        $this->injectDb($plugin, $throwing);
+
+        $this->assertSame(TraktSettings::LINKED_USER_UNKNOWN, $plugin->resolveLinkedUserStatus('user-1'));
+        $this->assertTrue(
+            $logger->hasWarningContaining('linked_user_id lookup failed'),
+            'a failed lookup is named, never silent'
+        );
+
+        $failedStatement = new \Workerman\MySQL\TestableConnection();
+        $failedStatement->setResults([false]);
+        $this->injectDb($plugin, $failedStatement);
+
+        $this->assertSame(TraktSettings::LINKED_USER_UNKNOWN, $plugin->resolveLinkedUserStatus('user-1'));
+    }
+
+    /**
+     * The persist-side half of the finding: a binding NEWER than the last
+     * observed stored document that names no user is refused — the dead id is
+     * reverted to storage's value in memory and the credential write of the
+     * same call still lands (PG-139 custody outranks the binding check).
+     * This is the seam S-trakt-022's ceremony capture consults, so a typo'd
+     * authorizer id never reaches settings_json at all.
+     */
+    public function testPersistRefusesToWriteABindingThatNamesNoUser(): void
+    {
+        $repo = new BindingStorageRepository();
+        // Storage currently binds a live user; memory carries a new, dead one.
+        $repo->stored = ['username' => 'testuser', 'linked_user_id' => 'user-live'];
+        $logger = new CapturingLogger();
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: $repo,
+            settings: $this->boundSettings('ghost-user'),
+            logger: $logger,
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $db->setResults([[]]);
+        $this->injectDb($plugin, $db);
+
+        $plugin->setAccessToken('new-access');
+
+        $this->assertNotSame([], $repo->saved, 'the credential write must still land');
+        $last = $repo->saved[array_key_last($repo->saved)];
+        $this->assertSame(
+            'user-live',
+            $last['linked_user_id'] ?? null,
+            'the refused binding is reverted to the stored value, never written dead'
+        );
+        $this->assertSame('new-access', $last['access_token'] ?? null);
+        $this->assertTrue(
+            $logger->hasErrorContaining('refusing to persist an owner binding'),
+            'the refusal is loud and names the fix'
+        );
+        $this->assertSame(
+            'user-live',
+            $this->rawSettings($plugin)->linkedUserId,
+            'fail closed in memory too: the SPA must not show the refused id'
+        );
+    }
+
+    /**
+     * The twin arm: when storage ALREADY holds the dead binding (the user was
+     * deleted after the link), refusing the write would strand a working
+     * credential rotation, and silently unbinding would flip the disclosed
+     * privacy posture from "only the owner scrobbles" to "everyone scrobbles"
+     * on its own. So the write proceeds, the binding stays as the operator
+     * left it, and the situation is surfaced as a warning plus the SPA
+     * verdict on every read.
+     */
+    public function testAPersistedDeadBindingWarnsButNeverBlocksTheCredentialWrite(): void
+    {
+        $repo = new BindingStorageRepository();
+        $repo->stored = ['username' => 'testuser', 'linked_user_id' => 'ghost-user'];
+        $logger = new CapturingLogger();
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: $repo,
+            settings: $this->boundSettings('ghost-user'),
+            logger: $logger,
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $db->setResults([[], []]);
+        $this->injectDb($plugin, $db);
+
+        $plugin->setAccessToken('new-access');
+
+        $this->assertNotSame([], $repo->saved, 'a dead binding must never block credential custody');
+        $last = $repo->saved[array_key_last($repo->saved)];
+        $this->assertSame('new-access', $last['access_token'] ?? null);
+        $this->assertSame(
+            'ghost-user',
+            $last['linked_user_id'] ?? null,
+            'the binding is not silently rewritten — clearing it changes who may scrobble'
+        );
+        $this->assertTrue(
+            $logger->hasWarningContaining('no longer resolves to a user'),
+            'the dead binding is named in the log, not swallowed'
+        );
+        $this->assertSame(
+            [],
+            $logger->errors,
+            'the warn arm must not escalate to a refusal'
+        );
+        $this->assertSame(
+            TraktSettings::LINKED_USER_UNRESOLVED,
+            $plugin->getSettingsForSpa()['linked_user_status'],
+            'and the SPA stops dressing the raw id up as healthy'
+        );
+    }
+
+    /**
+     * An unresolvable binding must not stop an UNLINKED preference save from
+     * reaching storage either: the revert is the whole intervention.
+     */
+    public function testPersistRevertsADeadBindingForAPreferenceOnlyWrite(): void
+    {
+        $repo = new BindingStorageRepository();
+        $repo->stored = ['username' => 'testuser', 'linked_user_id' => null];
+        $plugin = $this->makeWiredPlugin(
+            api: new FakeTraktApi(),
+            repo: $repo,
+            settings: $this->boundSettings('ghost-user'),
+        );
+        $db = new \Workerman\MySQL\TestableConnection();
+        $db->setResults([[]]);
+        $this->injectDb($plugin, $db);
+
+        (new ReflectionMethod(TraktPlugin::class, 'persistSettings'))->invoke($plugin);
+
+        $this->assertNotSame([], $repo->saved);
+        $last = $repo->saved[array_key_last($repo->saved)];
+        $this->assertArrayHasKey('linked_user_id', $last);
+        $this->assertNull(
+            $last['linked_user_id'],
+            'the dead binding is dropped back to the stored (unbound) value'
+        );
+    }
+
+    /**
+     * Inject the host DB seam the users-table lookup rides (wireServices()
+     * leaves it null for a container that registers no Connection).
+     */
+    private function injectDb(TraktPlugin $plugin, \Workerman\MySQL\Connection $db): void
+    {
+        $dbProp = (new ReflectionClass($plugin))->getProperty('db');
+        $dbProp->setAccessible(true);
+        $dbProp->setValue($plugin, $db);
     }
 
     /**
@@ -3553,6 +3819,34 @@ final class RecordingSettingsRepository implements TraktSettingsRepository
             throw new \RuntimeException('simulated write failure');
         }
         $this->saved[] = $settings;
+    }
+}
+
+/**
+ * Whole-document recorder that ALSO answers the read seam (S-trakt-054): the
+ * owner-binding validation compares the in-memory binding against the last
+ * observed stored document, so those tests need a repository whose
+ * `current()` is observable. Self-contained, like the doubles above.
+ *
+ * @internal test seam
+ */
+final class BindingStorageRepository implements TraktSettingsRepository, \Phlix\Plugins\Scrobbler\Trakt\TraktSettingsReader
+{
+    /** @var array<int, array<string, mixed>> */
+    public array $saved = [];
+
+    /** @var array<string, mixed>|null The observable stored row. */
+    public ?array $stored = null;
+
+    public function save(array $settings): void
+    {
+        $this->saved[] = $settings;
+        $this->stored = $settings;
+    }
+
+    public function current(): array
+    {
+        return $this->stored ?? [];
     }
 }
 
