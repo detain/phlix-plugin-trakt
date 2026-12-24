@@ -664,6 +664,193 @@ final class TraktPluginTest extends TestCase
     }
 
     /**
+     * trakt-019 (S-trakt-019): a refresh reply whose access_token is longer
+     * than the ingest ceiling (4096 bytes) is rejected WHOLE — the previous
+     * pair stands, the rejection is logged (naming the field, never echoing
+     * the credential), the reply's expires_in never re-stamps the kept pair,
+     * and nothing persists. The refusal behaves like a failed exchange: the
+     * cooldown is armed, so the next event defers instead of re-paying the
+     * doomed POST.
+     */
+    public function testOverlongAccessTokenInRefreshReplyKeepsOldPairAndLogs(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+        $api = new FakeTraktApi();
+        $poison = str_repeat('a', 4097);
+        $api->refreshResult = [
+            'access_token' => $poison,
+            'refresh_token' => 'poison-refresh',
+            'expires_in' => 7200,
+        ];
+
+        $settings = $this->expiredSettings();
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $settings,
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertSame(1, $api->refreshCalls, 'the exchange is attempted once');
+        $this->assertSame(0, $api->scrobbleStopCalls, 'the refused rotation leaves the credential expired: PG-132 skip');
+
+        $after = $this->rawSettings($plugin);
+        $this->assertSame('old-access', $after->accessToken, 'the poisoned reply must not displace the stored access token');
+        $this->assertSame('old-refresh', $after->refreshToken, 'the triplet moves as one unit: the whole reply is refused');
+        $this->assertSame($settings->expiresAt, $after->expiresAt, 'the borrowed expires_in must not re-stamp the kept pair');
+        $this->assertSame([], $repo->saved, 'nothing rotated, so nothing is persisted');
+
+        $this->assertSame(
+            1,
+            count(array_filter(
+                $logger->warnings,
+                static fn (string $m): bool => str_contains($m, 'unusable access_token')
+            )),
+            'the rejection is logged once, naming the field'
+        );
+        foreach ($logger->warnings as $message) {
+            $this->assertStringNotContainsString('aaaa', $message, 'the rejected credential is never echoed');
+        }
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+        $this->assertSame(1, $api->refreshCalls, 'the refusal arms the refresh cooldown');
+    }
+
+    /**
+     * trakt-019 (S-trakt-019): CR/LF in a token field — the request-splitting
+     * family the transport guard exists for — rejects the reply whole. A
+     * clean access_token in the same reply does NOT rescue it: half-adopting
+     * a poisoned rotation would custody a mismatched pair (PG-131).
+     */
+    public function testControlByteTokenInRefreshReplyKeepsOldPairAndLogs(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+        $api = new FakeTraktApi();
+        $api->refreshResult = [
+            'access_token' => 'clean-access',
+            'refresh_token' => "evil\r\nrefresh",
+            'expires_in' => 7200,
+        ];
+
+        $settings = $this->expiredSettings();
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $settings,
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $after = $this->rawSettings($plugin);
+        $this->assertSame('old-access', $after->accessToken, 'no part of a poisoned reply enters custody');
+        $this->assertSame('old-refresh', $after->refreshToken, 'the CR/LF token never reaches storage');
+        $this->assertSame($settings->expiresAt, $after->expiresAt);
+        $this->assertSame([], $repo->saved);
+
+        $this->assertSame(
+            1,
+            count(array_filter(
+                $logger->warnings,
+                static fn (string $m): bool => str_contains($m, 'unusable refresh_token')
+            )),
+            'the rejection names the offending field'
+        );
+        foreach ($logger->warnings as $message) {
+            $this->assertStringNotContainsString('evil', $message, 'the rejected credential is never echoed');
+        }
+    }
+
+    /**
+     * trakt-019 (S-trakt-019) boundary honesty: exactly 4096 clean bytes is
+     * ACCEPTED. With the "Bearer " framing that rides 4103 bytes — far
+     * inside HttpClient::MAX_HEADER_VALUE_LENGTH (8192) — so a legal long
+     * token can never trip assertSafeRequestHeaders() on a later call; that
+     * is the permanent-wedge half of the acceptance, proven by the bound
+     * sitting strictly below the transport ceiling.
+     */
+    public function testFourThousandNinetySixByteTokenIsAcceptedAtIngest(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+        $api = new FakeTraktApi();
+        $long = str_repeat('a', 4096);
+        $api->refreshResult = [
+            'access_token' => $long,
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 7200,
+        ];
+
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $this->expiredSettings(),
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $after = $this->rawSettings($plugin);
+        $this->assertSame($long, $after->accessToken, 'the 4096-byte boundary passes ingest');
+        $this->assertSame('rotated-refresh', $after->refreshToken);
+        $this->assertNotEmpty($repo->saved, 'the rotation persists normally');
+        foreach ($logger->warnings as $message) {
+            $this->assertStringNotContainsString('unusable', $message, 'a legal reply logs no rejection');
+        }
+    }
+
+    /**
+     * trakt-019 (S-trakt-019): the reactive half — a poisoned reply to the
+     * 401-driven refresh keeps the old pair and skips the retry (no doomed
+     * second request rides a dead token). The credential at rest stays
+     * header-legal, which is the whole point: assertSafeRequestHeaders()
+     * can never fire as a permanent wedge because the poison was refused
+     * at ingest, before custody.
+     */
+    public function testPoisonedReactiveRefreshKeepsOldPairAndSkipsRetry(): void
+    {
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+        $api = new FakeTraktApi();
+        $api->throwAuthOnFirstScrobble = true;
+        $api->refreshResult = [
+            'access_token' => "bad\taccess",
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 3600,
+        ];
+
+        $plugin = $this->makeWiredPlugin(
+            api: $api,
+            repo: $repo,
+            settings: $this->freshSettings(),
+            logger: $logger,
+        );
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertSame(1, $api->refreshCalls, 'one exchange after the 401');
+        $this->assertSame(1, $api->scrobbleStopCalls, 'the refused rotation skips the retry');
+
+        $after = $this->rawSettings($plugin);
+        $this->assertSame('fresh-access', $after->accessToken, 'the old pair stands');
+        $this->assertSame('fresh-refresh', $after->refreshToken);
+        $this->assertSame([], $repo->saved);
+
+        $this->assertSame(
+            1,
+            count(array_filter(
+                $logger->warnings,
+                static fn (string $m): bool => str_contains($m, 'unusable access_token')
+            )),
+            'the reactive rejection is logged too'
+        );
+    }
+
+    /**
      * (d) PG-139 flipped the old law this test used to pin: without a
      * persistence writer the refresh is now REFUSED before the exchange —
      * Trakt one-time-rotates the refresh token, so rotating into memory
@@ -1882,14 +2069,20 @@ final class TraktPluginTest extends TestCase
         ?RecordingSettingsRepository $repo,
         TraktSettings $settings,
         ?TokenCipher $cipher = null,
+        ?\Psr\Log\LoggerInterface $logger = null,
     ): TraktPlugin {
-        $plugin = new TraktPlugin($settings, new NullLogger(), $api, $repo, $cipher);
+        $plugin = new TraktPlugin($settings, $logger ?? new NullLogger(), $api, $repo, $cipher);
 
         // Wire enabled + a resolvable media item via a stub container, without
         // overwriting the injected API/repository or the supplied settings.
+        // LoggerInterface is registered too: wireServices() re-resolves the
+        // logger whenever the injected one is a NullLogger subclass (and
+        // CapturingLogger is one), so an unregistered id would clobber the
+        // capture with a fresh NullLogger.
         $container = new StubContainer([
             \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
             \Phlix\Auth\WatchHistory::class => null,
+            \Psr\Log\LoggerInterface::class => $logger,
         ]);
         $plugin->onEnable($container);
 

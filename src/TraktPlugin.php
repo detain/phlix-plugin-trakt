@@ -157,6 +157,21 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_SYNC_INTERVAL_MINUTES = 10080;
 
     /**
+     * trakt-019 (S-trakt-019): byte ceiling for an upstream token string at
+     * ingest ({@see self::upstreamTokenIsUnsafe()}).
+     *
+     * A refresh reply is remote input, and its tokens ride the Authorization
+     * header of every later call. HttpClient's outbound guard
+     * (assertSafeRequestHeaders, phlix-trakt-037) rejects a value above
+     * MAX_HEADER_VALUE_LENGTH (8192) or carrying control bytes — with a
+     * TraktApiException that is NOT a 401, so the 401-driven recovery never
+     * fires and a stored poisoned token wedges the account permanently.
+     * 4096 keeps the "Bearer " framing far inside the outbound ceiling:
+     * what passes here can never trip there.
+     */
+    private const MAX_UPSTREAM_TOKEN_BYTES = 4096;
+
+    /**
      * Shared wire-contract key for the last COMPLETED scheduled pull (unix
      * timestamp, persisted in the host's server_settings by both the host
      * sweep and this plugin).
@@ -1913,7 +1928,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return false;
         }
 
-        $this->applyRefreshedTokens($tokens);
+        if (!$this->applyRefreshedTokens($tokens)) {
+            // trakt-019 (S-trakt-019): no usable rotation — treat the reply
+            // like a failed exchange so playback dispatch stops re-paying a
+            // fresh exchange per event against a poison-speaking upstream.
+            $this->armRefreshCooldown();
+
+            return false;
+        }
         $this->clearRefreshCooldown();
 
         $this->logger->info('Trakt plugin: access token refreshed');
@@ -2331,7 +2353,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 return false;
             }
 
-            $this->applyRefreshedTokens($tokens);
+            if (!$this->applyRefreshedTokens($tokens)) {
+                // trakt-019 (S-trakt-019): the 401's exchange answered with an
+                // unusable token field — the old pair stands, the cooldown is
+                // armed and the caller skips its retry (no doomed second
+                // request rides a dead token).
+                $this->armRefreshCooldown();
+
+                return false;
+            }
             $this->clearRefreshCooldown();
             $this->logger->info('Trakt plugin: token refreshed after auth failure');
 
@@ -2348,10 +2378,39 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @param array<string, mixed> $tokens Token response with access_token,
      *                                     refresh_token, expires_in
      *
-     * @return void
+     * @return bool True when the rotation was applied; false when the reply
+     *              carried an unusable token field and the previous pair was
+     *              kept (trakt-019 / S-trakt-019).
      */
-    private function applyRefreshedTokens(array $tokens): void
+    private function applyRefreshedTokens(array $tokens): bool
     {
+        // trakt-019 (S-trakt-019): the triplet moves as ONE unit (PG-131), so
+        // a reply carrying an UNSAFE token field — longer than
+        // MAX_UPSTREAM_TOKEN_BYTES or carrying control bytes — is rejected
+        // whole: the previous pair is kept and the rejection is logged.
+        // Storing the poison would put it in the Authorization header of
+        // every later call, where HttpClient::assertSafeRequestHeaders()
+        // (phlix-trakt-037) rejects it with a TraktApiException that is NOT a
+        // 401 — the 401-driven recovery never fires and the account is
+        // permanently wedged. Rejecting at ingest is what makes that guard
+        // never fire as a wedge: no stored token can be unsafe.
+        $offenders = [];
+        if (self::upstreamTokenIsUnsafe($tokens['access_token'] ?? null)) {
+            $offenders[] = 'access_token';
+        }
+        if (self::upstreamTokenIsUnsafe($tokens['refresh_token'] ?? null)) {
+            $offenders[] = 'refresh_token';
+        }
+        if ($offenders !== []) {
+            // Field names only: the rejected material is the credential.
+            $this->logger->warning(
+                'Trakt plugin: token refresh response carried an unusable ' . implode('/', $offenders)
+                . ' (overlong or control bytes); keeping the previous token pair'
+            );
+
+            return false;
+        }
+
         $accessToken = is_string($tokens['access_token'] ?? null) && $tokens['access_token'] !== ''
             ? $tokens['access_token']
             : $this->settings->accessToken;
@@ -2375,6 +2434,32 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $this->settings = $this->settings->withTokenPair($accessToken, $refreshToken, $expiresAt);
 
         $this->persistSettings();
+
+        return true;
+    }
+
+    /**
+     * trakt-019 (S-trakt-019): is this token field present but unable to be
+     * a legal outbound header value?
+     *
+     * The law mirrors {@see HttpClient::assertSafeRequestHeaders()}
+     * (phlix-trakt-037) one layer earlier: a value above
+     * {@see self::MAX_UPSTREAM_TOKEN_BYTES} bytes, or carrying any byte in
+     * the [\x00-\x1F\x7F] family RemoteText defines, is not a token — it is
+     * request-splitting or memory pressure arriving from a hostile or
+     * proxy-swollen answer. Absent, empty and non-string candidates are NOT
+     * unsafe here: the M-TRAKT-16 empty-check arms already keep the previous
+     * value for those, silently, and Trakt may legitimately omit a rotating
+     * refresh_token.
+     */
+    private static function upstreamTokenIsUnsafe(mixed $candidate): bool
+    {
+        if (!is_string($candidate) || $candidate === '') {
+            return false;
+        }
+
+        return strlen($candidate) > self::MAX_UPSTREAM_TOKEN_BYTES
+            || preg_match('/[\x00-\x1F\x7F]/', $candidate) === 1;
     }
 
     /**
