@@ -860,6 +860,172 @@ final class CrossProcessRefreshRaceTest extends TestCase
         );
     }
 
+    // --- settings read-modify-write under the rotation lock (S-trakt-020) ----
+
+    /**
+     * trakt-020 (S-trakt-020): the merge-base read and the whole-column save
+     * are ONE critical section with the token exchange — the same flock.
+     * While a sibling process holds it, a host-side save must DEFER rather
+     * than write over a base the rotation is advancing; the deferred
+     * credential rides the park, and when the sibling's generation lands the
+     * flush DISCARDS it (never writes it). A consumed token generation can
+     * therefore never be resurrected by an interleaved save.
+     */
+    public function testHostSideSaveDefersWhileASiblingHoldsTheExchangeLock(): void
+    {
+        $lockPath = self::scratchLockPath('rmw');
+        $holder = self::holdLock($lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $logger = new RaceCapturingLogger();
+
+            $held = new TraktSettings(
+                accessToken: 'held-access',
+                refreshToken: 'held-refresh',
+                expiresAt: time() + 3600,
+                username: 'rita',
+            );
+            $repo->stored = array_merge($held->toArray(), ['enabled' => true, 'client_id' => 'cid-rmw']);
+
+            $plugin = new TraktPlugin($held, $logger, $api, $repo, null, $lockPath);
+            $plugin->configure(array_merge($held->toArray(), ['enabled' => true, 'client_id' => 'cid-rmw']));
+
+            // A host-side credential save while the sibling is mid-exchange.
+            $plugin->setAccessToken('late-access');
+
+            $this->assertSame([], $repo->saved, 'an interleaved save writes nothing while the lock is held');
+            $park = (new \ReflectionClass(TraktPlugin::class))->getProperty('pendingPersist');
+            $this->assertIsArray($park->getValue($plugin), 'the deferred credential is parked, never dropped');
+            $this->assertSame(
+                'late-access',
+                $this->rawSettings($plugin)->accessToken,
+                'in-memory custody is kept for the flush'
+            );
+            $this->assertTrue(
+                $logger->hasErrorContaining('refusing to write settings over a base a rotation may be'),
+                'the deferral is ERROR-loud: custody is at risk until the flush'
+            );
+
+            // The sibling's rotation lands in storage while our write queues.
+            $repo->stored = array_merge($held->toArray(), [
+                'enabled' => true,
+                'client_id' => 'cid-rmw',
+                'access_token' => 'sibling-access',
+                'refresh_token' => 'sibling-refresh',
+                'expires_at' => time() + 7200,
+            ]);
+
+            self::releaseLock($holder);
+            $holder = null;
+
+            $this->assertTrue($plugin->ensureFreshToken(), 'the sibling generation serves the caller');
+            $this->assertSame(0, $api->refreshCalls, 'the adopted pair is fresh: no second exchange');
+            $this->assertSame(
+                [],
+                $repo->saved,
+                'the parked save must never bury the newer stored generation'
+            );
+            $this->assertTrue(
+                $logger->hasErrorContaining('deferred credential write discarded'),
+                'the discard of our own unlanded write is named'
+            );
+            $this->assertSame('sibling-access', $this->rawSettings($plugin)->accessToken);
+        } finally {
+            if ($holder !== null) {
+                self::releaseLock($holder);
+            }
+            @unlink($lockPath);
+        }
+    }
+
+    /**
+     * Re-entrancy pin (trakt-020): the rotation owner section already holds
+     * the flock when its persist runs, so persistSettings() must neither
+     * self-refuse nor release the sibling's boundary — the owner's finally
+     * stays the single release. After a completed rotation the lock must be
+     * free again (no leaked fd), and a standalone save that took the lock
+     * itself releases it the same way.
+     */
+    public function testRotationPersistsUnderItsOwnLockAndLeavesItFreeAfterwards(): void
+    {
+        $lockPath = self::scratchLockPath('reentrant');
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $api = new RaceRotateApi();
+            $logger = new RaceCapturingLogger();
+
+            $settings = new TraktSettings(
+                accessToken: 'pre-access',
+                refreshToken: 'pre-refresh',
+                expiresAt: time() - 60,
+                username: 'sue',
+            );
+
+            $plugin = new TraktPlugin($settings, $logger, $api, $repo, null, $lockPath);
+            $plugin->configure(array_merge($settings->toArray(), ['enabled' => true, 'client_id' => 'cid-ren']));
+
+            $this->assertTrue($plugin->ensureFreshToken());
+            $this->assertSame(1, $api->refreshCalls, 'the owner section is not blocked by its own lock');
+            $this->assertCount(1, $repo->saved, 'the rotation persists exactly once, under the held lock');
+            $this->assertSame('rotated-access', $repo->saved[0]['access_token']);
+            $this->assertSame(
+                [],
+                array_filter($logger->errors, static fn (string $m): bool => str_contains($m, 'lock busy')),
+                'no deferral fired on the owner path'
+            );
+
+            // A standalone save (no owner section) takes and releases the lock.
+            $plugin->setAccessToken('standalone-access');
+            $this->assertCount(2, $repo->saved, 'the standalone persist lands');
+
+            $probe = fopen($lockPath, 'c');
+            $this->assertNotFalse($probe);
+            $this->assertTrue(
+                flock($probe, LOCK_EX | LOCK_NB),
+                'a completed persist must release the lock it took (no leaked handle)'
+            );
+            flock($probe, LOCK_UN);
+            fclose($probe);
+        } finally {
+            @unlink($lockPath);
+        }
+    }
+
+    /**
+     * Tokenless deferral arm (trakt-020): a save carrying no credential has
+     * nothing in custody to park — it is named once at warning level and
+     * nothing is written, so a later persist simply retries it.
+     */
+    public function testTokenlessSaveWhileLockIsBusyDefersQuietlyWithoutParkedBytes(): void
+    {
+        $lockPath = self::scratchLockPath('tokenless');
+        $holder = self::holdLock($lockPath);
+
+        try {
+            $repo = new RaceRecordingRepository();
+            $logger = new RaceCapturingLogger();
+
+            $plugin = new TraktPlugin(new TraktSettings(username: 'ana'), $logger, null, $repo, null, $lockPath);
+            $plugin->configure(['enabled' => true, 'client_id' => 'cid-tls']);
+
+            (new ReflectionMethod(TraktPlugin::class, 'persistSettings'))->invoke($plugin);
+
+            $this->assertSame([], $repo->saved, 'the tokenless write is deferred, not performed');
+            $this->assertNull(
+                (new \ReflectionClass(TraktPlugin::class))->getProperty('pendingPersist')->getValue($plugin),
+                'nothing is parked: a tokenless document is not a custody event'
+            );
+            $this->assertTrue($logger->hasWarningContaining('settings write deferred to the next persist'));
+            $this->assertSame([], $logger->errors, 'the tokenless deferral never cries credential-custody wolf');
+        } finally {
+            self::releaseLock($holder);
+            @unlink($lockPath);
+        }
+    }
+
     private static function scratchLockPath(string $key): string
     {
         return sys_get_temp_dir() . '/phlix-trakt-race-' . $key . '-' . getmypid() . '.lock';

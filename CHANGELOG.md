@@ -21,6 +21,24 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**S-trakt-020** — 2026-12-24 (finding trakt-020)
+
+- Settings persistence is now atomic against token rotation: the merge-base
+  read and the whole-column `settings_json` save in
+  `TraktPlugin::persistSettings()` run as ONE critical section under the
+  same advisory flock that serializes the OAuth exchange (S-trakt-005's
+  lock). Previously a host-side save could interleave between a rotation's
+  read and its write and bury the consumed generation the rotation had just
+  replaced. The rotation owner paths already hold the lock across
+  exchange + persist, so the acquisition is re-entrant there; a persist that
+  must take the lock itself and cannot (busy sibling or unusable file)
+  defers fail-closed exactly like a refused exchange — no lock, no
+  credential write — parking the newest known document for the
+  pre-rotation flush, whose adoption guard discards it loudly once storage
+  has advanced. A tokenless deferral is warning-named and simply retried.
+  `CrossProcessRefreshRaceTest` gains the interleaved-save, re-entrancy and
+  tokenless-deferral pins.
+
 **S-trakt-012** — 2026-12-24 (findings trakt-012, trakt-022)
 
 - Profile binding symmetry: on a BOUND install (`linked_user_id` set) both

@@ -3168,6 +3168,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * never allowed to block a credential write — PG-139 custody outranks it —
      * so that arm warns and the SPA carries the live verdict instead.
      *
+     * trakt-020 (S-trakt-020): the merge-base read and the whole-column
+     * write form ONE read-modify-write, and it now runs under the same
+     * cross-process flock that serializes token exchange — a host-side save
+     * can no longer interleave between a rotation's read and write and bury
+     * the consumed generation it just replaced. The rotation owner paths
+     * already hold that lock across exchange + persist, so the acquisition
+     * is re-entrant there; a persist that must take the lock itself and
+     * cannot defers exactly like a refused exchange (no lock, no credential
+     * write), parking the newest known document for the pre-rotation flush.
+     *
      * @return void
      */
     private function persistSettings(): void
@@ -3240,6 +3250,49 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->warning('Trakt plugin: no token cipher available; storing OAuth tokens unencrypted');
         }
 
+        // trakt-020 (S-trakt-020): the read-modify-write below is atomic
+        // against rotation only while the exchange flock is held — the
+        // shipped host rewrites the whole settings_json column, so a save
+        // that interleaves between a rotation's merge-base read and its
+        // write buries the newer generation with a consumed one. Take the
+        // same lock the owner sections use; it is re-entrant (the rotation
+        // paths hold it across exchange + persist, and the release stays
+        // with the owner's finally). A persist that cannot take the lock —
+        // busy sibling or unusable file — defers fail-closed, the exchange
+        // law mirrored: no lock, no credential write.
+        $lockHeldByCaller = $this->refreshProcessLock !== null;
+        if (!$lockHeldByCaller && !$this->acquireProcessRefreshLock()) {
+            $this->deferPersistWrite($carriesToken);
+
+            return;
+        }
+
+        try {
+            $this->runPersistLocked($this->settingsRepository, $carriesToken);
+        } finally {
+            if (!$lockHeldByCaller) {
+                $this->releaseProcessRefreshLock();
+            }
+        }
+    }
+
+    /**
+     * The settings read-modify-write, run with the rotation flock held.
+     *
+     * Split out of {@see self::persistSettings()} by trakt-020 (S-trakt-020)
+     * so the lock boundary is one try/finally; every guard that may refuse
+     * the write outright (no writer, TRK-4, the plaintext-downgrade gate) is
+     * upstream of the lock, and the owner-binding law runs inside it so its
+     * verdict cannot be stale by save time.
+     *
+     * @param TraktSettingsRepository $repository The writer the caller's null
+     *                                            guard already resolved
+     * @param bool $carriesToken Whether the payload holds credential bytes
+     *
+     * @return void
+     */
+    private function runPersistLocked(TraktSettingsRepository $repository, bool $carriesToken): void
+    {
         // phlix-trakt-016: merge over the last observed stored document so
         // the whole-column write below preserves `enabled`, host-added
         // keys, and any field this plugin does not model; the model's
@@ -3255,25 +3308,78 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $base = array_merge($base, $stored);
         }
 
-        // trakt-065 (S-trakt-054): validate the owner binding before it rides
-        // the whole-column write below. A typo'd or since-deleted user id
-        // turns the gate in playbackEventAllowedForLink() into a permanent
-        // silent refusal (no live user can ever match it), and until this
-        // check existed the SPA showed the raw dead id looking healthy.
-        // Two arms, because "don't persist a dead binding" must not strand a
-        // credential rotation:
-        //  - A binding NEWER than the last observed stored document is
-        //    REFUSED outright: the write would mint the dead binding at rest,
-        //    so it is reverted in memory to exactly what storage holds and
-        //    the ERROR names the fix. This is the seam S-trakt-022's ceremony
-        //    capture consults, so a mistyped authorizer id never lands.
-        //  - A binding that storage ALREADY holds (the user was deleted after
-        //    the link) must not block the credential write — PG-139 custody
-        //    law outranks it — so the write proceeds unchanged and the
-        //    situation is surfaced as a warning; the SPA projection reports
-        //    the live verdict on every read, so the id never reads healthy.
-        // UNKNOWN (no db seam / failed lookup) is deliberately NOT refused:
-        // a transient read failure must not silently unbind a working link.
+        // trakt-065 (S-trakt-054): the owner-binding law, inside the
+        // trakt-020 lock so the storage verdict it reads cannot go stale
+        // before the write lands.
+        $this->enforceOwnerBinding($base);
+
+        $payload = array_merge(
+            $base,
+            $this->settings->toStorageArray($this->tokenCipher),
+            ['enabled' => $this->enabled]
+        );
+
+        try {
+            // Encrypt tokens at rest (S1): the storage payload carries ciphertext
+            // for access/refresh tokens, never the raw long-lived credentials.
+            $repository->save($payload);
+            $this->storedLinked = $carriesToken;
+            $this->storedTokensEncrypted = $carriesToken
+                && TraktSettings::storageFormIsEncrypted($payload);
+            $this->pendingPersist = null;
+            // The document we just wrote becomes the merge baseline.
+            $this->configuredSettings = $payload;
+        } catch (\Throwable $e) {
+            if ($carriesToken) {
+                // phlix-trakt-004: a dropped credential write must not fade
+                // into a warning — park the payload and retry it before the
+                // next rotation reaches Trakt.
+                $this->logger->error(
+                    'Trakt plugin: failed to persist settings; the rotated credential is not durably stored'
+                    . ' (kept for retry; Trakt may already have consumed it)',
+                    ['error' => $e->getMessage()]
+                );
+                $this->pendingPersist = $payload;
+                return;
+            }
+            $this->logger->warning('Trakt plugin: failed to persist settings', [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * trakt-065 (S-trakt-054): validate the owner binding before it rides a
+     * whole-column settings write. A typo'd or since-deleted user id turns
+     * the gate in playbackEventAllowedForLink() into a permanent silent
+     * refusal (no live user can ever match it), and until this check existed
+     * the SPA showed the raw dead id looking healthy.
+     *
+     * Two arms, because "don't persist a dead binding" must not strand a
+     * credential rotation:
+     *  - A binding NEWER than the last observed stored document is REFUSED
+     *    outright: the write would mint the dead binding at rest, so it is
+     *    reverted in memory to exactly what the merge base holds and the
+     *    ERROR names the fix. This is the seam S-trakt-022's ceremony capture
+     *    consults, so a mistyped authorizer id never lands.
+     *  - A binding that storage ALREADY holds (the user was deleted after the
+     *    link) must not block the credential write — PG-139 custody law
+     *    outranks it — so the write proceeds unchanged and the situation is
+     *    surfaced as a warning; the SPA projection reports the live verdict
+     *    on every read, so the id never reads healthy.
+     * UNKNOWN (no db seam / failed lookup) is deliberately NOT refused: a
+     * transient read failure must not silently unbind a working link.
+     *
+     * Shared by the locked read-modify-write ({@see self::runPersistLocked()})
+     * and the trakt-020 deferral arm, so a parked document never mints a
+     * dead binding on its eventual flush either.
+     *
+     * @param array<string, mixed> $base The merge base the write rides over
+     *
+     * @return void
+     */
+    private function enforceOwnerBinding(array $base): void
+    {
         $binding = $this->settings->linkedUserId;
         if (
             $binding !== null
@@ -3299,40 +3405,52 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 $this->settings = $this->settings->withLinkedUserId($storedBinding);
             }
         }
+    }
 
-        $payload = array_merge(
+    /**
+     * trakt-020 (S-trakt-020): deferral arm of persistSettings() when the
+     * rotation lock is busy (a sibling process mid-exchange) or unusable —
+     * the exchange's own fail-closed law mirrored onto the settings write:
+     * no lock, no whole-column save. Proceeding now would merge over a base
+     * the rotation is about to advance and bury the newer generation, which
+     * is exactly the resurrection trakt-020 names.
+     *
+     * A credential-bearing document is parked over the last observed
+     * baseline for {@see self::flushPendingPersist()} — whose adoption guard
+     * discards it loudly once storage has advanced, so the deferred write
+     * can never resurrect the generation the sibling consumed. Host keys
+     * added after that baseline are the parked document's known cost,
+     * identical to the existing failed-write park. A tokenless deferral has
+     * nothing in custody: it is named once at warning level and the caller's
+     * next persist retries it.
+     *
+     * @param bool $carriesToken Whether the refused write held credential bytes
+     *
+     * @return void
+     */
+    private function deferPersistWrite(bool $carriesToken): void
+    {
+        if (!$carriesToken) {
+            $this->logger->warning(
+                'Trakt plugin: token exchange lock busy; settings write deferred to the next persist'
+            );
+
+            return;
+        }
+
+        $base = is_array($this->configuredSettings) ? $this->configuredSettings : [];
+        $this->enforceOwnerBinding($base);
+
+        $this->logger->error(
+            'Trakt plugin: token exchange lock busy; refusing to write settings over a base a rotation may be'
+            . ' advancing (credential parked; retried before the next exchange)'
+        );
+
+        $this->pendingPersist = array_merge(
             $base,
             $this->settings->toStorageArray($this->tokenCipher),
             ['enabled' => $this->enabled]
         );
-
-        try {
-            // Encrypt tokens at rest (S1): the storage payload carries ciphertext
-            // for access/refresh tokens, never the raw long-lived credentials.
-            $this->settingsRepository->save($payload);
-            $this->storedLinked = $carriesToken;
-            $this->storedTokensEncrypted = $carriesToken
-                && TraktSettings::storageFormIsEncrypted($payload);
-            $this->pendingPersist = null;
-            // The document we just wrote becomes the merge baseline.
-            $this->configuredSettings = $payload;
-        } catch (\Throwable $e) {
-            if ($carriesToken) {
-                // phlix-trakt-004: a dropped credential write must not fade
-                // into a warning — park the payload and retry it before the
-                // next rotation reaches Trakt.
-                $this->logger->error(
-                    'Trakt plugin: failed to persist settings; the rotated credential is not durably stored'
-                    . ' (kept for retry; Trakt may already have consumed it)',
-                    ['error' => $e->getMessage()]
-                );
-                $this->pendingPersist = $payload;
-                return;
-            }
-            $this->logger->warning('Trakt plugin: failed to persist settings', [
-                'error' => $e->getMessage(),
-            ]);
-        }
     }
 
     /**

@@ -64,6 +64,14 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * plugin does not model, disarming the sync gate on the next boot
  * (phlix-trakt-016). Implementations must persist the map as given.
  *
+ * Atomicity (trakt-020, S-trakt-020): because the column is rewritten
+ * whole, the plugin's merge-read and this save form ONE critical section —
+ * every call is made while the plugin holds the same advisory flock that
+ * serializes the OAuth token exchange (see
+ * {@see TraktPlugin::persistSettings()}). A save can therefore never
+ * interleave with a rotation and bury a consumed credential generation.
+ * Implementations hold no lock of their own; the flock is the plugin's.
+ *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
  */
