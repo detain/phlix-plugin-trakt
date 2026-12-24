@@ -37,6 +37,13 @@ final class TraktSettings
     private const TOKEN_REFRESH_BUFFER_SECONDS = 300;
 
     /**
+     * Value substituted for a PRESENT raw OAuth token in the
+     * {@see TraktSettings::redact()} projection (trakt-041): the log or
+     * display surface can see a token exists without seeing the credential.
+     */
+    private const REDACTION_MARKER = '[redacted]';
+
+    /**
      * The token properties are public readonly for in-process use only. The
      * raw accessor {@see TraktPlugin::getSettings()} is protected
      * (phlix-trakt-025: no public plugin surface hands out this object), and
@@ -129,6 +136,16 @@ final class TraktSettings
      * accessor is protected and the TraktPluginTest reflection walk pins
      * that every public plugin surface stays off the raw token state.
      *
+     * Call-site law (trakt-041, S-trakt-039): the ONLY sanctioned callers of
+     * this raw serializer inside src/ are its own class internals —
+     * {@see TraktSettings::toStorageArray()} and
+     * {@see TraktSettings::redact()} — and the census test
+     * (TraktSettingsToArrayCensusTest) fails the suite the moment any other
+     * src/ file reaches for it. Anything destined for a log line, an error
+     * message or a display surface must use {@see TraktSettings::redact()}
+     * instead; the admin SPA keeps its own projection,
+     * {@see TraktSettings::toSpaArray()}.
+     *
      * @return array<string, mixed>
      *
      * @since 1.1.0
@@ -145,6 +162,37 @@ final class TraktSettings
             'username' => $this->username,
             'linked_user_id' => $this->linkedUserId,
         ];
+    }
+
+    /**
+     * Project the settings for LOG/DISPLAY with the OAuth tokens redacted.
+     *
+     * trakt-041 (S-trakt-039): {@see TraktSettings::toArray()} emits the raw
+     * access/refresh tokens — safe only for the allow-listed round-trip
+     * consumers its call-site law pins, never for a log line. This is the
+     * projection to reach for when the settings map must be written to a
+     * logger, an exception context or any other display surface: the same
+     * keys and shape as toArray(), with each PRESENT token replaced by the
+     * {@see REDACTION_MARKER} and an absent token left null, so "no token"
+     * and "token present but hidden" stay distinguishable without ever
+     * carrying the credential itself.
+     *
+     * @return array<string, mixed>
+     *
+     * @since 1.6.0
+     */
+    public function redact(): array
+    {
+        $data = $this->toArray();
+
+        if ($data['access_token'] !== null) {
+            $data['access_token'] = self::REDACTION_MARKER;
+        }
+        if ($data['refresh_token'] !== null) {
+            $data['refresh_token'] = self::REDACTION_MARKER;
+        }
+
+        return $data;
     }
 
     /**

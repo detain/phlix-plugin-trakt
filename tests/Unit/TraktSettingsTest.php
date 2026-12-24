@@ -323,6 +323,68 @@ final class TraktSettingsTest extends TestCase
     }
 
     /**
+     * trakt-041 (S-trakt-039): redact() is the log/display projection — same
+     * keys as toArray(), but a PRESENT token becomes the marker and an
+     * absent token stays null, so the raw credential never leaves the object.
+     */
+    public function testRedactReplacesPresentTokensWithMarker(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'redact-access-leak',
+            refreshToken: 'redact-refresh-leak',
+            expiresAt: 1700000000,
+            syncEnabled: false,
+            syncIntervalMinutes: 45,
+            scrobbleEnabled: true,
+            username: 'bob',
+            linkedUserId: 'owner-9',
+        );
+
+        $redacted = $settings->redact();
+
+        $serialized = json_encode($redacted);
+        $this->assertIsString($serialized);
+        $this->assertStringNotContainsString('redact-access-leak', $serialized);
+        $this->assertStringNotContainsString('redact-refresh-leak', $serialized);
+
+        $this->assertSame('[redacted]', $redacted['access_token']);
+        $this->assertSame('[redacted]', $redacted['refresh_token']);
+
+        // Everything else passes through untouched, and the key set is
+        // identical to the raw shape (log consumers keep one schema).
+        $this->assertSame(array_keys($settings->toArray()), array_keys($redacted));
+        $this->assertSame(1700000000, $redacted['expires_at']);
+        $this->assertFalse($redacted['sync_enabled']);
+        $this->assertSame(45, $redacted['sync_interval_minutes']);
+        $this->assertTrue($redacted['scrobble_enabled']);
+        $this->assertSame('bob', $redacted['username']);
+        $this->assertSame('owner-9', $redacted['linked_user_id']);
+    }
+
+    /**
+     * "No token" and "token present but hidden" stay distinguishable:
+     * absent tokens redact to null, not to the marker.
+     */
+    public function testRedactKeepsAbsentTokensNull(): void
+    {
+        $redacted = (new TraktSettings(accessToken: 'only-access'))->redact();
+
+        $this->assertSame('[redacted]', $redacted['access_token']);
+        $this->assertNull($redacted['refresh_token']);
+    }
+
+    /**
+     * The redacted projection is stable across the fromArray round-trip of
+     * its own non-token fields (it must not invent or drop keys).
+     */
+    public function testRedactEmitsFullRawKeySetForDefaultSettings(): void
+    {
+        $redacted = (new TraktSettings())->redact();
+
+        $this->assertSame((new TraktSettings())->toArray(), $redacted);
+    }
+
+    /**
      * PG-143: the SPA projection advertises whether tokens are held
      * encrypted at rest. Default is the conservative false — the settings
      * object alone cannot know the deployment's cipher posture.
