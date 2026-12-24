@@ -3694,7 +3694,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             if ($outcome === true) {
-                TraktPushJournal::forget($this->settings->username, $mediaItemId);
+                // trakt-061: guard by the watched_at this send carried — a
+                // fresher completion re-queued mid-flight is newer work and
+                // must survive the stale send's cleanup.
+                TraktPushJournal::forget($this->settings->username, $mediaItemId, $watchedAt);
 
                 return;
             }
@@ -3735,7 +3738,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 }
 
                 if ($outcome === true) {
-                    TraktPushJournal::forget($this->settings->username, $mediaItemId);
+                    // trakt-061: same guard as the first success arm.
+                    TraktPushJournal::forget($this->settings->username, $mediaItemId, $watchedAt);
                 } else {
                     $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
                 }
@@ -3846,9 +3850,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * original push actually landed is a no-op rather than a double count.
      * Entries that keep failing are dropped at
      * {@see TraktPushJournal::MAX_ATTEMPTS} with an error log. Dead
-     * credentials are NOT a drop reason: the next tick's
-     * {@see self::ensureFreshToken()} recovery runs before the drain, so
-     * those entries simply stay queued with their attempts recorded.
+     * credentials are NOT a drop reason AND cost no attempt
+     * (trakt-045/S-trakt-042): an auth-class failure on replay is a pure
+     * defer — the next tick's {@see self::ensureFreshToken()} recovery
+     * runs before the drain, so those entries stay queued with their
+     * budget intact through an outage of any length. Before the cure every
+     * 401 burned one MAX_ATTEMPTS charge and a linked-outage window
+     * dropped queued completions outright.
      * PLATE2-TRAKT adds a second terminal arm with no attempt cost: an
      * entry that reports the locally-doomed null class on replay (its
      * external IDs vanished after it was legitimately queued) is dropped
@@ -3857,7 +3865,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * an entry whose queued identity is not the currently linked account
      * (unlink→relink inside one worker lifetime) is dropped LOUD without
      * a push — a completion of the old account must never land on the
-     * new one. Never throws out into the scheduled tick.
+     * new one. trakt-061 (S-trakt-042) guards the success/cap drops by
+     * watched_at: the loop acts on a snapshot, so a stale send's forget
+     * must not delete a completion that was re-queued fresher mid-flight.
+     * Never throws out into the scheduled tick.
      */
     private function replayPushJournal(): void
     {
@@ -3875,6 +3886,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // was queued. Replaying it would push the old account's
                 // completion into the new one — the static store outlives
                 // the link, the authorization does not. Drop it LOUD.
+                // Payload-independent by design: no watched_at guard.
                 TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
 
                 $this->logger->warning(
@@ -3893,7 +3905,18 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                     $entry['durationTicks']
                 );
             } catch (TraktAuthenticationException $e) {
-                $pushed = false;
+                // trakt-045: dead credentials defer, they are not an
+                // attempt. The next tick's ensureFreshToken() recovery
+                // runs before this drain, so the entry waits out the
+                // outage with its budget intact — no registerAttempt,
+                // no cap drop.
+                $this->logger->warning('Trakt plugin: queued history push deferred — credentials are dead;'
+                    . ' the next tick recovers them first and the completion replays behind it', [
+                    'media_item_id' => $entry['mediaItemId'],
+                    'error' => $e->getMessage(),
+                ]);
+
+                continue;
             } catch (\Throwable $e) {
                 $this->logger->warning('Trakt plugin: push replay attempt failed unexpectedly', [
                     'exception' => get_class($e),
@@ -3908,36 +3931,52 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // (transient class at enqueue time) can turn locally-doomed
                 // on a later replay if the item's external IDs are gone.
                 // It can never land on any future tick either, so forget it
-                // LOUD right here — no slot, no attempt burn.
-                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
-
-                $this->logger->warning(
-                    'Trakt plugin: queued history completion dropped — the item no longer has an external ID;'
-                    . ' replay can never succeed',
-                    ['media_item_id' => $entry['mediaItemId']]
-                );
+                // LOUD right here — no slot, no attempt burn. trakt-061:
+                // guarded by the snapshot's watched_at — a fresher
+                // completion re-queued during this send is different work
+                // and survives; it is retried next tick.
+                if (TraktPushJournal::forget($entry['identity'], $entry['mediaItemId'], $entry['watchedAt'])) {
+                    $this->logger->warning(
+                        'Trakt plugin: queued history completion dropped — the item no longer has an external ID;'
+                        . ' replay can never succeed',
+                        ['media_item_id' => $entry['mediaItemId']]
+                    );
+                }
 
                 continue;
             }
 
             if ($pushed) {
-                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
-
-                $this->logger->info('Trakt plugin: queued history completion replayed', [
-                    'media_item_id' => $entry['mediaItemId'],
-                ]);
+                // trakt-061: the send that landed carried the snapshot's
+                // watched_at; if a fresher completion re-queued the same
+                // item mid-flight, this forget is stale by construction and
+                // the newer entry stays for the next tick (the endpoint is
+                // idempotent, so replaying a landed completion is a no-op).
+                if (TraktPushJournal::forget($entry['identity'], $entry['mediaItemId'], $entry['watchedAt'])) {
+                    $this->logger->info('Trakt plugin: queued history completion replayed', [
+                        'media_item_id' => $entry['mediaItemId'],
+                    ]);
+                }
 
                 continue;
             }
 
             $attempts = TraktPushJournal::registerAttempt($entry['identity'], $entry['mediaItemId']);
             if ($attempts >= TraktPushJournal::MAX_ATTEMPTS) {
-                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
-
-                $this->logger->error('Trakt plugin: queued history completion dropped after repeated push failures', [
-                    'media_item_id' => $entry['mediaItemId'],
-                    'attempts' => $attempts,
-                ]);
+                // The cap counts failures of the CURRENT payload — a
+                // fresher re-queue mid-flight reset the counter (trakt-046)
+                // and this arm cannot fire against it; the watched_at guard
+                // pins that belt-and-braces so the drop log can never
+                // describe an entry that is not actually deleted.
+                if (TraktPushJournal::forget($entry['identity'], $entry['mediaItemId'], $entry['watchedAt'])) {
+                    $this->logger->error(
+                        'Trakt plugin: queued history completion dropped after repeated push failures',
+                        [
+                            'media_item_id' => $entry['mediaItemId'],
+                            'attempts' => $attempts,
+                        ]
+                    );
+                }
             } else {
                 $this->logger->warning('Trakt plugin: queued history push failed again; it stays journaled', [
                     'media_item_id' => $entry['mediaItemId'],

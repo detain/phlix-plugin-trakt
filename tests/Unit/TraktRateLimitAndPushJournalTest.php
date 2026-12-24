@@ -536,10 +536,12 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
     }
 
     /**
-     * phlix-trakt-014: the journal dedupes per (identity, media item),
-     * preserves attempt counters across re-enqueues, and evicts the oldest
-     * entry at capacity. trakt-024 (S-trakt-023): the same item queued
-     * under two identities is two independent entries.
+     * phlix-trakt-014: the journal dedupes per (identity, media item) and
+     * evicts the oldest entry at capacity. trakt-024 (S-trakt-023): the
+     * same item queued under two identities is two independent entries.
+     * trakt-046 (S-trakt-042): re-queueing with a FRESHER watched_at
+     * resets the attempt counter — see
+     * {@see self::testRequeueWithFresherWatchedAtResetsAttempts()}.
      */
     public function testJournalDedupesAndEvictsOldestAtCapacity(): void
     {
@@ -548,15 +550,15 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertSame(2, TraktPushJournal::count());
 
         $this->assertSame(1, TraktPushJournal::registerAttempt('acct', 'mi-a'));
-        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-a', 'later', 7));
+        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-a', 'now', 7));
         $this->assertSame(2, TraktPushJournal::count());
 
         $byId = [];
         foreach (TraktPushJournal::entries() as $entry) {
             $byId[$entry['mediaItemId']] = $entry;
         }
-        $this->assertSame(1, $byId['mi-a']['attempts']);
-        $this->assertSame('later', $byId['mi-a']['watchedAt']);
+        $this->assertSame(1, $byId['mi-a']['attempts'], 'the same watched_at re-queued keeps its failure count');
+        $this->assertSame('now', $byId['mi-a']['watchedAt']);
         $this->assertSame(7, $byId['mi-a']['durationTicks']);
 
         // trakt-024: identity is part of the key — the same item under a
@@ -582,6 +584,132 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertNotNull($evicted);
         $this->assertSame('k0', $evicted['mediaItemId']);
         $this->assertSame(TraktPushJournal::MAX_ENTRIES, TraktPushJournal::count());
+    }
+
+    /**
+     * trakt-046 (S-trakt-042): a brand-new completion event for an
+     * already-journaled item is fresh work and earns a fresh attempt budget.
+     * Before the cure the re-queue refreshed the payload but kept the stale
+     * attempts counter, so the first transient failure after re-remembering
+     * could drop the newer completion outright. Re-queueing the SAME
+     * watched_at is the same event and keeps its counter (pinned in
+     * {@see self::testJournalDedupesAndEvictsOldestAtCapacity()}).
+     */
+    public function testFresherRequeueResetsAttemptCounter(): void
+    {
+        TraktPushJournal::enqueue('acct', 'mi-r', '2026-11-30T09:00:00', 10);
+        for ($n = 0; $n < TraktPushJournal::MAX_ATTEMPTS - 1; $n++) {
+            TraktPushJournal::registerAttempt('acct', 'mi-r');
+        }
+        $this->assertSame(
+            TraktPushJournal::MAX_ATTEMPTS - 1,
+            TraktPushJournal::entries()[0]['attempts'],
+            'precondition: the stale entry sits one failure from the cap'
+        );
+
+        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-r', '2026-12-01T12:00:00', 11));
+
+        $this->assertSame(1, TraktPushJournal::count(), 'a fresher re-queue is a payload refresh, not a second entry');
+        $entry = TraktPushJournal::entries()[0];
+        $this->assertSame(0, $entry['attempts'], 'a newer completion event earns a fresh attempt budget');
+        $this->assertSame('2026-12-01T12:00:00', $entry['watchedAt']);
+        $this->assertSame(11, $entry['durationTicks']);
+    }
+
+    /**
+     * trakt-061 (S-trakt-042): forget() is guarded by the watched_at it
+     * believes it is deleting. A send that started before a fresher
+     * completion re-queued the same item must not delete the newer
+     * payload; the matching watched_at still forgets normally.
+     */
+    public function testForgetComparesWatchedAtIdentity(): void
+    {
+        TraktPushJournal::enqueue('acct', 'mi-f', '2026-11-30T09:00:00', 10);
+
+        $this->assertFalse(
+            TraktPushJournal::forget('acct', 'mi-f', '2026-12-01T12:00:00'),
+            'a stale watched_at must not delete the current entry'
+        );
+        $this->assertSame(1, TraktPushJournal::count());
+
+        $this->assertTrue(TraktPushJournal::forget('acct', 'mi-f', '2026-11-30T09:00:00'));
+        $this->assertSame(0, TraktPushJournal::count(), 'the matching watched_at forgets as before');
+    }
+
+    /**
+     * trakt-061 (S-trakt-042), end to end: the drain snapshots entries,
+     * then forgets after each send. If a fresher completion re-queued the
+     * same item while the stale send was in flight, the success-forget
+     * must spare the newer entry — and the re-queue's reset attempts
+     * (trakt-046) must survive it, so the newer completion replays with a
+     * full budget on the next tick.
+     */
+    public function testStaleReplaySendCannotDeleteNewerRequeuedEntry(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [
+            static function (string $id, string $watchedAt, ?int $duration): bool {
+                // The dev path the finding names: while this send is in
+                // flight, a fresher completion re-queues the same item.
+                TraktPushJournal::enqueue('testuser', $id, '2026-12-02T00:00:00', 99);
+
+                return true;
+            },
+        ]);
+
+        TraktPushJournal::enqueue('testuser', 'mi-race', '2026-11-30T09:00:00', 55);
+
+        $this->invokeRunScheduledSync($plugin);
+
+        $this->assertSame(1, $pushes);
+        $this->assertSame(1, TraktPushJournal::count(), 'the stale send must not delete the newer re-queued entry');
+        $entry = TraktPushJournal::entries()[0];
+        $this->assertSame('2026-12-02T00:00:00', $entry['watchedAt']);
+        $this->assertSame(99, $entry['durationTicks']);
+        $this->assertSame(0, $entry['attempts']);
+    }
+
+    /**
+     * trakt-045 (S-trakt-042): an auth-class failure on replay is a DEFER,
+     * not an attempt. The drain's docblock promises dead credentials are
+     * not a drop reason — the next tick's ensureFreshToken() recovery runs
+     * before the drain — so a queued completion must survive an outage
+     * window of any length with its budget intact. Before the cure every
+     * 401 burned one MAX_ATTEMPTS charge and a linked-outage window
+     * dropped queued completions outright.
+     */
+    public function testAuthFailureOnReplayDefersWithoutAttemptCharge(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $authError = new TraktAuthenticationException('Expired token', 401);
+        $plugin = $this->makeJournalPlugin(
+            $logs,
+            $pulls,
+            $pushes,
+            array_fill(0, TraktPushJournal::MAX_ATTEMPTS + 2, $authError)
+        );
+
+        TraktPushJournal::enqueue('testuser', 'mi-auth', '2026-11-30T09:00:00', 55);
+
+        for ($tick = 0; $tick < TraktPushJournal::MAX_ATTEMPTS + 1; $tick++) {
+            $this->invokeRunScheduledSync($plugin);
+        }
+
+        $this->assertSame(1, TraktPushJournal::count(), 'dead credentials defer; they never drop the entry');
+        $this->assertSame(
+            0,
+            TraktPushJournal::entries()[0]['attempts'],
+            'an auth-class failure must not consume replay attempts'
+        );
+        $this->assertNull($this->logContext(
+            $logs,
+            'error',
+            'Trakt plugin: queued history completion dropped after repeated push failures'
+        ), 'the attempt-cap drop arm must never fire on auth defers');
     }
 
     /**
@@ -1099,9 +1227,15 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
 
     /**
      * @param array<string, mixed> $logs
-     * @param array<int, bool|null> $pushResults three-state outcomes
+     * @param array<int, bool|null|\Closure|\Throwable> $pushResults per-push
+     *                                          outcomes: three-state result
      *                                          (true pushed / false transient
-     *                                          / null locally-doomed)
+     *                                          / null locally-doomed), a
+     *                                          Closure invoked for its
+     *                                          result (side effects allowed —
+     *                                          S-trakt-042 race pins), or a
+     *                                          Throwable thrown (S-trakt-042
+     *                                          auth-defer pin).
      */
     private function makeJournalPlugin(array &$logs, int &$pulls, int &$pushes, array $pushResults): TraktPlugin
     {
@@ -1152,9 +1286,22 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
                     // PLATE2-TRAKT: array_key_exists, not ?? — the null
                     // (locally-doomed) class must survive the lookup
                     // instead of coalescing into a transient false.
-                    return array_key_exists($pushes - 1, $pushResults)
+                    $result = array_key_exists($pushes - 1, $pushResults)
                         ? $pushResults[$pushes - 1]
                         : false;
+                    if ($result instanceof \Closure) {
+                        // S-trakt-042: the race pins run side effects
+                        // inside the send window (a fresher re-queue
+                        // landing while this push is in flight).
+                        $result = $result($id, $watchedAt, $duration);
+                    }
+                    if ($result instanceof \Throwable) {
+                        // S-trakt-042: the auth-defer pin — the send dies
+                        // with dead credentials, not with an outcome.
+                        throw $result;
+                    }
+
+                    return $result;
                 }
             );
         $plugin->syncSeam = $seam;

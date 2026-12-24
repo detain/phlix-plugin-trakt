@@ -30,6 +30,14 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * foreign-identity entries instead of replaying them (see
  * TraktPlugin::replayPushJournal()).
  *
+ * trakt-046/061 (S-trakt-042): the attempt counter belongs to the
+ * PAYLOAD, not the slot. A re-queue carrying a different watched_at is a
+ * brand-new completion event and its counter resets to 0; re-queueing the
+ * same watched_at is the same event seen again and keeps its failures.
+ * And forget() optionally takes the watched_at the caller believes it is
+ * deleting: on a mismatch the entry is spared, so a stale send acting on
+ * a queue snapshot can never erase a newer re-queued completion.
+ *
  * Static-store law — identical to {@see TraktHistorySync::$historyWatermarks}:
  * resident workers construct fresh plugin/history-sync instances every
  * tick, so instance state cannot survive the re-attempts this queue
@@ -83,8 +91,14 @@ final class TraktPushJournal
      * username as at enqueue time). Re-queueing a known (identity, item)
      * pair refreshes its payload (the newest watched_at is the fresher
      * completion truth, and the endpoint is idempotent either way) while
-     * keeping its queue position and failure count. The same item queued
-     * under two identities is two entries (trakt-024).
+     * keeping its queue position. The same item queued under two identities
+     * is two entries (trakt-024).
+     *
+     * trakt-046 (S-trakt-042): a re-queue that CARRIES A DIFFERENT
+     * watched_at is a brand-new completion event, so its attempt counter
+     * resets to 0 — the fresh event earns a fresh replay budget instead of
+     * inheriting the stale entry's failures. Re-queueing the same
+     * watched_at is the same event seen again and keeps its counter.
      *
      * @return array{identity: string, mediaItemId: string, watchedAt: string, durationTicks: int|null, attempts: int,
      *               queuedAt: int}|null the entry evicted to make room, or null when nothing was evicted
@@ -97,6 +111,11 @@ final class TraktPushJournal
     ): ?array {
         $key = self::key($identity, $mediaItemId);
         if (isset(self::$entries[$key])) {
+            if (self::$entries[$key]['watchedAt'] !== $watchedAt) {
+                // trakt-046: a different watched_at means a newer
+                // completion — fresh work, fresh attempt budget.
+                self::$entries[$key]['attempts'] = 0;
+            }
             self::$entries[$key]['watchedAt'] = $watchedAt;
             self::$entries[$key]['durationTicks'] = $durationTicks;
 
@@ -145,9 +164,33 @@ final class TraktPushJournal
         return ++self::$entries[$key]['attempts'];
     }
 
-    public static function forget(string $identity, string $mediaItemId): void
+    /**
+     * Drop the (identity, item) entry.
+     *
+     * trakt-061 (S-trakt-042): a caller acting on a snapshot of the queue
+     * (the replay loop) passes the watched_at it believes it is deleting;
+     * a mismatch means a fresher completion re-queued the item after the
+     * snapshot and the entry is SPARED — a stale send must not erase
+     * newer work. Callers dropping for payload-independent reasons (the
+     * identity-change drop, the attempt cap) pass no watched_at and
+     * delete unconditionally.
+     *
+     * @return bool whether an entry was actually deleted
+     */
+    public static function forget(string $identity, string $mediaItemId, ?string $watchedAt = null): bool
     {
-        unset(self::$entries[self::key($identity, $mediaItemId)]);
+        $key = self::key($identity, $mediaItemId);
+        if (!isset(self::$entries[$key])) {
+            return false;
+        }
+
+        if ($watchedAt !== null && self::$entries[$key]['watchedAt'] !== $watchedAt) {
+            return false;
+        }
+
+        unset(self::$entries[$key]);
+
+        return true;
     }
 
     /**
