@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Phlix media server component: Trakt.
+ * DurationSizing.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -30,6 +30,7 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * rather than as a duration.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
+ * @since 1.6.0
  */
 final class DurationSizing
 {

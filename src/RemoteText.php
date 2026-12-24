@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Phlix media server component: Trakt.
+ * RemoteText.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -42,6 +42,7 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * as replacement characters that obscure the next grep.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
+ * @since 1.6.0
  */
 final class RemoteText
 {

@@ -1,5 +1,12 @@
 <?php
 
+/**
+ * TraktPushJournal.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
 declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
@@ -24,6 +31,9 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * Entries carry only the media-item reference and push payload — never
  * access or refresh tokens; the custody rules that govern the plugin's
  * redaction paths apply here unchanged.
+ *
+ * @package Phlix\Plugins\Scrobbler\Trakt
+ * @since 1.6.0
  */
 final class TraktPushJournal
 {

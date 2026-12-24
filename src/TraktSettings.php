@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Phlix media server component: Trakt.
+ * TraktSettings.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT

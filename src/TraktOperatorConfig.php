@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Phlix media server component: Trakt operator credentials.
+ * TraktOperatorConfig.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -73,6 +73,7 @@ use Phlix\Admin\SettingsRepository;
  * field in the admin UI falls back to the environment rather than blanking the
  * credential.
  *
+ * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.5.0
  */
 final class TraktOperatorConfig

@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Phlix media server component: Trakt.
+ * TraktHistorySync.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -1693,11 +1693,11 @@ class TraktHistorySync
      * Credential law (PG-135): a 401 rethrows for caller-side recovery;
      * transient API failures degrade to a logged false.
      *
-     * @param string $mediaItemId Media item that was rated
      * UNWIRED seam status (PG-141): no production caller triggers this
      * push yet — it is exercised only by its tests until a wiring wave
      * gives the ratings surfaces a trigger (see class docblock).
      *
+     * @param string $mediaItemId Media item that was rated
      * @param int $rating Rating value (1-10)
      *
      * @return bool True when successfully pushed to Trakt
