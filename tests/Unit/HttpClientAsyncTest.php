@@ -164,7 +164,11 @@ final class HttpClientAsyncTest extends TestCase
 
     /**
      * TRK-2: the effective async TLS context is strict and redirects are
-     * killed explicitly (client config and per-request option).
+     * killed explicitly. trakt-013 (S-trakt-013): the kill is the
+     * vendor-parsed per-request 'allow_redirects' => ['max' => 0] option —
+     * the client-level 'max_redirect' key it replaces was never read by
+     * workerman/http-client, so its presence here would be a dead second
+     * pin pretending to guard the bearer law.
      */
     public function testAsyncTransportPinsStrictTlsContextAndKillsRedirects(): void
     {
@@ -182,8 +186,104 @@ final class HttpClientAsyncTest extends TestCase
         $this->assertTrue($ssl['verify_peer_name']);
         $this->assertFalse($ssl['allow_self_signed']);
         $this->assertSame('api.trakt.tv', $ssl['peer_name']);
-        $this->assertSame(0, Client::$lastConfig['max_redirect'] ?? null);
-        $this->assertSame(0, Client::$lastRequest['options']['max_redirect'] ?? null);
+        $this->assertArrayNotHasKey(
+            'max_redirect',
+            Client::$lastConfig,
+            'the dead client-level key must not come back (trakt-013)'
+        );
+        $this->assertArrayNotHasKey(
+            'max_redirect',
+            Client::$lastRequest['options'],
+            'the dead per-request key must not come back (trakt-013)'
+        );
+        $this->assertSame(
+            ['max' => 0],
+            Client::$lastRequest['options'][HttpClient::ASYNC_ALLOW_REDIRECTS_OPTION] ?? null,
+            'every async request must carry the vendor-parsed redirect kill'
+        );
+    }
+
+    /**
+     * trakt-013 (S-trakt-013): vendor-constant bump guard. The bearer law
+     * ("the access token must never ride a redirect") is enforced by ONE
+     * option name, and the original enforcement died exactly that way: the
+     * key we passed ('max_redirect') existed nowhere in the vendored
+     * workerman/http-client, so the option was silently dead and the vendor
+     * default (follow up to 5 redirects) stayed in force. This test extracts
+     * the redirect-budget key from the vendored Request.php and pins our
+     * constant to it — a vendor rename or a key that stops being consumed in
+     * getMaxRedirects() reddens this guard BEFORE the option can become dead
+     * code a second time. Located like WorkermanStubSignatureGuardTest:
+     * PHLIX_UPSTREAM_VENDOR or the sibling phlix-server checkout; the CI
+     * coroutine leg runs it with --fail-on-skipped.
+     */
+    public function testRedirectKillOptionNameIsPinnedToVendorSource(): void
+    {
+        $requestPhp = $this->upstreamHttpVendorRequestFile();
+
+        $vendorSource = (string) file_get_contents($requestPhp);
+
+        // Shape 1: the vendor's own default option array declares the
+        // redirect budget as topKey => [ subKey => <int> ].
+        $this->assertSame(
+            1,
+            preg_match(
+                '/protected\s+array\s+\$options\s*=\s*\[\s*\'([a-zA-Z_]+)\'\s*=>\s*\[\s*\'([a-zA-Z_]+)\'\s*=>\s*[0-9]+/s',
+                $vendorSource,
+                $declared
+            ),
+            'workerman/http-client Request.php no longer declares a parseable redirect-budget default —'
+            . ' the option name our bearer law rides on has drifted; re-read the vendor before trusting it'
+        );
+
+        // Shape 2: that key is actually CONSUMED by the redirect budget check.
+        $this->assertMatchesRegularExpression(
+            '/function\s+getMaxRedirects\b.*?\$options\[\'' . preg_quote($declared[1], '/') . '\'\]\[\'' . preg_quote($declared[2], '/') . '\'\]/s',
+            $vendorSource,
+            "the vendor declares '{$declared[1]}' but getMaxRedirects() no longer reads it — the key is"
+            . ' decoration, not enforcement, and passing it would repeat the trakt-013 dead-option defect'
+        );
+
+        // Our constant IS the vendor key, and our sub-key IS the vendor sub-key.
+        $this->assertSame($declared[1], HttpClient::ASYNC_ALLOW_REDIRECTS_OPTION);
+        $this->assertSame('max', $declared[2]);
+
+        // And the dead name must not reappear in production code: strip the
+        // comments (the docblocks legitimately cite the retired key as the
+        // lesson) and scan the code itself, same technique as
+        // testAsyncDeadlineIsMonotonic() uses against 'microtime'.
+        $srcCode = (string) file_get_contents(\dirname(__DIR__, 2) . '/src/HttpClient.php');
+        $srcCodeOnly = (string) preg_replace('#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s', '', $srcCode);
+        $this->assertStringNotContainsString(
+            'max_redirect',
+            $srcCodeOnly,
+            "'max_redirect' is a key the vendor never reads — it must live only in the docblock lesson,"
+            . ' never in code (trakt-013)'
+        );
+    }
+
+    private function upstreamHttpVendorRequestFile(): string
+    {
+        $candidates = [];
+
+        $env = getenv('PHLIX_UPSTREAM_VENDOR');
+        if (is_string($env) && $env !== '') {
+            $candidates[] = $env;
+        }
+        // Sibling checkout of the host, as it sits in the estate workspace.
+        $candidates[] = \dirname(__DIR__, 3) . '/phlix-server/vendor';
+
+        foreach ($candidates as $dir) {
+            $file = realpath($dir . '/workerman/http-client/src/Request.php');
+            if ($file !== false && is_file($file)) {
+                return $file;
+            }
+        }
+
+        $this->markTestSkipped(
+            'no upstream workerman/http-client vendor tree reachable (set PHLIX_UPSTREAM_VENDOR or check'
+            . ' out phlix-server beside this plugin); the CI coroutine leg of S-trakt-028 provides one.'
+        );
     }
 
     /**

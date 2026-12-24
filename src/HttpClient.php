@@ -61,6 +61,19 @@ class HttpClient implements HttpClientInterface
     public const MAX_RETRY_AFTER_SEC = 3600;
 
     /**
+     * trakt-013 (S-trakt-013): the per-request option workerman/http-client
+     * actually reads to bound redirect following — its Request declares the
+     * 'allow_redirects' default and getMaxRedirects() consumes the ['max']
+     * sub-key. The retired 'max_redirect' key was never vendor-read, so it
+     * silently left the vendor default (follow up to 5 redirects) in force
+     * and let a 3xx carry the bearer token off-pinned. The name is pinned
+     * against the vendored source by testRedirectKillOptionNameIsPinnedToVendorSource();
+     * a vendor bump that renames the key reddens that guard before this
+     * string can go dead again.
+     */
+    public const ASYNC_ALLOW_REDIRECTS_OPTION = 'allow_redirects';
+
+    /**
      * Pooled async HTTP clients, keyed by TLS peer host.
      *
      * PG-125: the client used to be constructed per request (paying the pool
@@ -227,9 +240,12 @@ class HttpClient implements HttpClientInterface
         if (!isset($this->asyncClients[$host])) {
             $this->asyncClients[$host] = new \Workerman\Http\Client([
                 'timeout' => $this->timeout,
-                // TRK-S2: redirects are refused at the client level too (the
-                // per-request option below is the primary kill).
-                'max_redirect' => 0,
+                // trakt-013 (S-trakt-013): the retired client-level
+                // 'max_redirect' key is removed — workerman/http-client never
+                // read it, so it only LOOKED like a redirect kill. The real
+                // kill is the per-request 'allow_redirects' option below;
+                // redirects are refused at the request level, where the
+                // vendor actually parses them.
                 'context' => [
                     'ssl' => [
                         'verify_peer' => true,
@@ -293,11 +309,19 @@ class HttpClient implements HttpClientInterface
         // Contract split (TRK-S2): CODE-ENFORCED here — the HTTPS-only scheme
         // guard, the strict ssl context (verify_peer, verify_peer_name,
         // allow_self_signed=false, peer_name) handed to the client, and the
-        // explicit max_redirect=0 option so a 3xx is never followed (the
-        // bearer token must not ride a redirect). VENDOR-DELEGATED — the
+        // explicit allow_redirects max-0 option (ASYNC_ALLOW_REDIRECTS_OPTION)
+        // so a 3xx is never followed (the bearer token must not ride a
+        // redirect). trakt-013 (S-trakt-013): this leg once shipped the
+        // client-level and per-request key 'max_redirect' — a name the
+        // vendor never reads (Request.php defaults 'allow_redirects' and
+        // getMaxRedirects() consumes its ['max'] sub-key), so the option was
+        // dead and the vendor default of following up to 5 redirects stayed
+        // in force. The corrected key is pinned against the vendored source
+        // by HttpClientAsyncTest::testRedirectKillOptionNameIsPinnedToVendorSource.
+        // VENDOR-DELEGATED — the
         // host-provided workerman/http-client actually honouring that context
-        // and max_redirect; the stub-based assertions pin what we pass, and
-        // the phlix-server lane attests the pinned vendor behaviour.
+        // and allow_redirects max-0; the stub-based assertions pin what we
+        // pass, and the phlix-server lane attests the pinned vendor behaviour.
         $scheme = parse_url($url, PHP_URL_SCHEME);
         $host = parse_url($url, PHP_URL_HOST);
         if ($scheme !== 'https' || !is_string($host) || $host === '') {
@@ -315,7 +339,11 @@ class HttpClient implements HttpClientInterface
         $options = [
             'method' => $method,
             'headers' => $headers,
-            'max_redirect' => 0,
+            // trakt-013 (S-trakt-013): the vendor-parsed redirect kill. max 0
+            // means the FIRST 3xx answer is already over the budget:
+            // getMaxRedirects() counts 1 > 0 and redirect() refuses to build
+            // a follow-up request, so the bearer never rides a redirect.
+            self::ASYNC_ALLOW_REDIRECTS_OPTION => ['max' => 0],
             'success' => function (mixed $response) use (&$state): void {
                 $state['response'] = $response;
                 $state['done'] = true;
