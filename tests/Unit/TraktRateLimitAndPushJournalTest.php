@@ -536,17 +536,19 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
     }
 
     /**
-     * phlix-trakt-014: the journal dedupes per media item, preserves attempt
-     * counters across re-enqueues, and evicts the oldest entry at capacity.
+     * phlix-trakt-014: the journal dedupes per (identity, media item),
+     * preserves attempt counters across re-enqueues, and evicts the oldest
+     * entry at capacity. trakt-024 (S-trakt-023): the same item queued
+     * under two identities is two independent entries.
      */
     public function testJournalDedupesAndEvictsOldestAtCapacity(): void
     {
-        $this->assertNull(TraktPushJournal::enqueue('mi-a', 'now', null));
-        $this->assertNull(TraktPushJournal::enqueue('mi-b', 'now', 5));
+        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-a', 'now', null));
+        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-b', 'now', 5));
         $this->assertSame(2, TraktPushJournal::count());
 
-        $this->assertSame(1, TraktPushJournal::registerAttempt('mi-a'));
-        $this->assertNull(TraktPushJournal::enqueue('mi-a', 'later', 7));
+        $this->assertSame(1, TraktPushJournal::registerAttempt('acct', 'mi-a'));
+        $this->assertNull(TraktPushJournal::enqueue('acct', 'mi-a', 'later', 7));
         $this->assertSame(2, TraktPushJournal::count());
 
         $byId = [];
@@ -557,13 +559,26 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertSame('later', $byId['mi-a']['watchedAt']);
         $this->assertSame(7, $byId['mi-a']['durationTicks']);
 
+        // trakt-024: identity is part of the key — the same item under a
+        // different account earns its own slot rather than refreshing the
+        // old account's payload.
+        $this->assertNull(TraktPushJournal::enqueue('acctB', 'mi-a', 'other', 9));
+        $this->assertSame(3, TraktPushJournal::count());
+        $this->assertNull(TraktPushJournal::enqueue('acctB', 'mi-a', 'other2', 10));
+        $this->assertSame(3, TraktPushJournal::count());
+        $this->assertSame(
+            TraktPushJournal::MAX_ATTEMPTS,
+            TraktPushJournal::registerAttempt('nope', 'mi-a'),
+            'unknown identity is terminal'
+        );
+
         TraktPushJournal::resetForTests();
         for ($n = 0; $n < TraktPushJournal::MAX_ENTRIES; $n++) {
-            TraktPushJournal::enqueue('k' . $n, 'now', null);
+            TraktPushJournal::enqueue('acct', 'k' . $n, 'now', null);
         }
         $this->assertSame(TraktPushJournal::MAX_ENTRIES, TraktPushJournal::count());
 
-        $evicted = TraktPushJournal::enqueue('overflow', 'now', null);
+        $evicted = TraktPushJournal::enqueue('acct', 'overflow', 'now', null);
         $this->assertNotNull($evicted);
         $this->assertSame('k0', $evicted['mediaItemId']);
         $this->assertSame(TraktPushJournal::MAX_ENTRIES, TraktPushJournal::count());
@@ -807,7 +822,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $pushes = 0;
         $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, []);
 
-        TraktPushJournal::enqueue('mi-q', 'earlier', 11);
+        TraktPushJournal::enqueue('testuser', 'mi-q', 'earlier', 11);
         TraktPlugin::noteRateLimit(600);
 
         $this->invokeSyncToTrakt($plugin, 'mi-q');
@@ -941,6 +956,73 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         // And it stays gone: a further tick replays nothing.
         $this->invokeRunScheduledSync($plugin);
         $this->assertSame(2, $pushes);
+    }
+
+    /**
+     * trakt-024 (S-trakt-023): the replay journal is identity-aware. An
+     * entry queued while account A was linked must NEVER be pushed after
+     * an unlink→relink to account B within the same worker lifetime — the
+     * static store outlives the link, the authorization does not. The
+     * drain checks each entry's stamped identity against the currently
+     * linked account before attempting it, and drops a foreign entry LOUD
+     * with zero push attempts.
+     */
+    public function testReplayDropsEntryQueuedUnderPreviousAccount(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        // The plugin now stands for account B ('testuser' in the fixture
+        // settings); the queued entry carries account A's identity stamp,
+        // exactly the residue a stop event left behind under the old link.
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [true]);
+
+        TraktPushJournal::enqueue('account-A', 'mi-old', '2026-11-30T09:00:00', 55);
+        $this->assertSame(1, TraktPushJournal::count());
+
+        $this->invokeRunScheduledSync($plugin);
+
+        $this->assertSame(0, $pushes, 'A\'s entry must never be pushed to account B');
+        $this->assertSame(0, TraktPushJournal::count(), 'the identity-drop is terminal');
+
+        $drop = $this->logContext(
+            $logs,
+            'warning',
+            'Trakt plugin: queued history completion dropped — the linked Trakt account changed'
+            . ' since it was queued; it will never be pushed to a different account'
+        );
+        $this->assertNotNull($drop, 'the identity-drop must be LOUD');
+        $this->assertSame('mi-old', $drop['media_item_id']);
+        $this->assertNull($this->logContext($logs, 'info', 'Trakt plugin: queued history completion replayed'));
+    }
+
+    /**
+     * trakt-024: the identity check is per entry, not per drain — a same-
+     * identity entry on the same tick still replays normally while the
+     * foreign entry is dropped.
+     */
+    public function testReplayKeepsSameIdentityEntryAlongsideForeignOne(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [true]);
+
+        TraktPushJournal::enqueue('account-A', 'mi-old', '2026-11-30T09:00:00', 55);
+        TraktPushJournal::enqueue('testuser', 'mi-mine', '2026-12-01T12:00:00', 123);
+        $this->assertSame(2, TraktPushJournal::count());
+
+        $this->invokeRunScheduledSync($plugin);
+
+        $this->assertSame(1, $pushes, 'only the current-account entry is attempted');
+        $this->assertSame(0, TraktPushJournal::count());
+        $this->assertNotNull($this->logContext($logs, 'info', 'Trakt plugin: queued history completion replayed'));
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'warning',
+            'Trakt plugin: queued history completion dropped — the linked Trakt account changed'
+            . ' since it was queued; it will never be pushed to a different account'
+        ));
     }
 
     /**

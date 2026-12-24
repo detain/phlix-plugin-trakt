@@ -3694,7 +3694,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             if ($outcome === true) {
-                TraktPushJournal::forget($mediaItemId);
+                TraktPushJournal::forget($this->settings->username, $mediaItemId);
 
                 return;
             }
@@ -3735,7 +3735,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 }
 
                 if ($outcome === true) {
-                    TraktPushJournal::forget($mediaItemId);
+                    TraktPushJournal::forget($this->settings->username, $mediaItemId);
                 } else {
                     $this->queuePushForReplay($mediaItemId, $watchedAt, $duration);
                 }
@@ -3810,6 +3810,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * overflow eviction is logged LOUD — dropping a queued completion is
      * always worth hearing about.
      *
+     * trakt-024 (S-trakt-023): the entry is stamped with the CURRENT
+     * linked-account identity (the settings username as at enqueue), so
+     * the drain can tell an entry queued for this account from one a
+     * previous link left behind in the process-lifetime static store.
+     *
      * PLATE2-TRAKT (r1 INFO-1 cure): callers classify before reaching this
      * door, so only transiently-failed pushes (the false class) are ever
      * queued. A locally-doomed completion (null class) is counted by
@@ -3823,7 +3828,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $evicted = TraktPushJournal::enqueue($mediaItemId, $watchedAt, $durationTicks);
+        $evicted = TraktPushJournal::enqueue($this->settings->username, $mediaItemId, $watchedAt, $durationTicks);
         if ($evicted !== null) {
             $this->logger->warning('Trakt plugin: push journal full; dropped oldest queued completion', [
                 'dropped_media_item_id' => $evicted['mediaItemId'],
@@ -3848,7 +3853,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * entry that reports the locally-doomed null class on replay (its
      * external IDs vanished after it was legitimately queued) is dropped
      * LOUD — the journal only ever holds work that can still land.
-     * Never throws out into the scheduled tick.
+     * trakt-024 (S-trakt-023) adds a third, checked before any attempt:
+     * an entry whose queued identity is not the currently linked account
+     * (unlink→relink inside one worker lifetime) is dropped LOUD without
+     * a push — a completion of the old account must never land on the
+     * new one. Never throws out into the scheduled tick.
      */
     private function replayPushJournal(): void
     {
@@ -3859,6 +3868,22 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         foreach (TraktPushJournal::entries() as $entry) {
             if (self::rateLimitActive()) {
                 return;
+            }
+
+            if ($entry['identity'] !== $this->settings->username) {
+                // trakt-024: the linked account changed since this entry
+                // was queued. Replaying it would push the old account's
+                // completion into the new one — the static store outlives
+                // the link, the authorization does not. Drop it LOUD.
+                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
+
+                $this->logger->warning(
+                    'Trakt plugin: queued history completion dropped — the linked Trakt account changed'
+                    . ' since it was queued; it will never be pushed to a different account',
+                    ['media_item_id' => $entry['mediaItemId']]
+                );
+
+                continue;
             }
 
             try {
@@ -3884,7 +3909,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 // on a later replay if the item's external IDs are gone.
                 // It can never land on any future tick either, so forget it
                 // LOUD right here — no slot, no attempt burn.
-                TraktPushJournal::forget($entry['mediaItemId']);
+                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
 
                 $this->logger->warning(
                     'Trakt plugin: queued history completion dropped — the item no longer has an external ID;'
@@ -3896,7 +3921,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             if ($pushed) {
-                TraktPushJournal::forget($entry['mediaItemId']);
+                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
 
                 $this->logger->info('Trakt plugin: queued history completion replayed', [
                     'media_item_id' => $entry['mediaItemId'],
@@ -3905,9 +3930,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 continue;
             }
 
-            $attempts = TraktPushJournal::registerAttempt($entry['mediaItemId']);
+            $attempts = TraktPushJournal::registerAttempt($entry['identity'], $entry['mediaItemId']);
             if ($attempts >= TraktPushJournal::MAX_ATTEMPTS) {
-                TraktPushJournal::forget($entry['mediaItemId']);
+                TraktPushJournal::forget($entry['identity'], $entry['mediaItemId']);
 
                 $this->logger->error('Trakt plugin: queued history completion dropped after repeated push failures', [
                     'media_item_id' => $entry['mediaItemId'],

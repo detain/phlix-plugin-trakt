@@ -21,6 +21,15 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * such completions here and drains them once per scheduled tick
  * (see TraktPlugin::replayPushJournal()), one attempt per entry per tick.
  *
+ * trakt-024 (S-trakt-023): entries are keyed by (account identity, media
+ * item) — the linked Trakt username as at enqueue time, stamped into the
+ * entry. Before this the key was the bare media item, so completions
+ * queued under account A replayed verbatim when the operator unlinked
+ * and re-linked account B within one worker lifetime — pushing the old
+ * account's history into the new one. The stamp lets the drain drop
+ * foreign-identity entries instead of replaying them (see
+ * TraktPlugin::replayPushJournal()).
+ *
  * Static-store law — identical to {@see TraktHistorySync::$historyWatermarks}:
  * resident workers construct fresh plugin/history-sync instances every
  * tick, so instance state cannot survive the re-attempts this queue
@@ -51,7 +60,7 @@ final class TraktPushJournal
     public const MAX_ATTEMPTS = 10;
 
     /**
-     * @var array<string, array{mediaItemId: string, watchedAt: string, durationTicks: int|null,
+     * @var array<string, array{identity: string, mediaItemId: string, watchedAt: string, durationTicks: int|null,
      *                          attempts: int, queuedAt: int}>
      */
     private static array $entries = [];
@@ -61,19 +70,35 @@ final class TraktPushJournal
     }
 
     /**
-     * Queue a completion for replay. Re-queueing a known item refreshes its
-     * payload (the newest watched_at is the fresher completion truth, and
-     * the endpoint is idempotent either way) while keeping its queue
-     * position and failure count.
-     *
-     * @return array{mediaItemId: string, watchedAt: string, durationTicks: int|null, attempts: int, queuedAt: int}|null
-     *               the entry evicted to make room, or null when nothing was evicted
+     * Map key for an (identity, item) pair — the same coalesce idiom as
+     * {@see TraktPlugin::scrobbleCoalesceKey()} (trakt-024).
      */
-    public static function enqueue(string $mediaItemId, string $watchedAt, ?int $durationTicks): ?array
+    private static function key(string $identity, string $mediaItemId): string
     {
-        if (isset(self::$entries[$mediaItemId])) {
-            self::$entries[$mediaItemId]['watchedAt'] = $watchedAt;
-            self::$entries[$mediaItemId]['durationTicks'] = $durationTicks;
+        return $identity . '|' . $mediaItemId;
+    }
+
+    /**
+     * Queue a completion for replay under $identity (the linked Trakt
+     * username as at enqueue time). Re-queueing a known (identity, item)
+     * pair refreshes its payload (the newest watched_at is the fresher
+     * completion truth, and the endpoint is idempotent either way) while
+     * keeping its queue position and failure count. The same item queued
+     * under two identities is two entries (trakt-024).
+     *
+     * @return array{identity: string, mediaItemId: string, watchedAt: string, durationTicks: int|null, attempts: int,
+     *               queuedAt: int}|null the entry evicted to make room, or null when nothing was evicted
+     */
+    public static function enqueue(
+        string $identity,
+        string $mediaItemId,
+        string $watchedAt,
+        ?int $durationTicks
+    ): ?array {
+        $key = self::key($identity, $mediaItemId);
+        if (isset(self::$entries[$key])) {
+            self::$entries[$key]['watchedAt'] = $watchedAt;
+            self::$entries[$key]['durationTicks'] = $durationTicks;
 
             return null;
         }
@@ -93,7 +118,8 @@ final class TraktPushJournal
             unset(self::$entries[$oldestId]);
         }
 
-        self::$entries[$mediaItemId] = [
+        self::$entries[$key] = [
+            'identity' => $identity,
             'mediaItemId' => $mediaItemId,
             'watchedAt' => $watchedAt,
             'durationTicks' => $durationTicks,
@@ -106,25 +132,26 @@ final class TraktPushJournal
 
     /**
      * Record a failed replay attempt; returns the entry's total attempts.
-     * Unknown ids return MAX_ATTEMPTS so callers treat them as terminal
-     * rather than resurrecting forgotten entries.
+     * Unknown (identity, item) pairs return MAX_ATTEMPTS so callers treat
+     * them as terminal rather than resurrecting forgotten entries.
      */
-    public static function registerAttempt(string $mediaItemId): int
+    public static function registerAttempt(string $identity, string $mediaItemId): int
     {
-        if (!isset(self::$entries[$mediaItemId])) {
+        $key = self::key($identity, $mediaItemId);
+        if (!isset(self::$entries[$key])) {
             return self::MAX_ATTEMPTS;
         }
 
-        return ++self::$entries[$mediaItemId]['attempts'];
+        return ++self::$entries[$key]['attempts'];
     }
 
-    public static function forget(string $mediaItemId): void
+    public static function forget(string $identity, string $mediaItemId): void
     {
-        unset(self::$entries[$mediaItemId]);
+        unset(self::$entries[self::key($identity, $mediaItemId)]);
     }
 
     /**
-     * @return list<array{mediaItemId: string, watchedAt: string, durationTicks: int|null,
+     * @return list<array{identity: string, mediaItemId: string, watchedAt: string, durationTicks: int|null,
      *                    attempts: int, queuedAt: int}>
      *               the queued entries, oldest-queued first
      */
