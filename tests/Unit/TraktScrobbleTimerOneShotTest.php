@@ -131,6 +131,97 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
     }
 
     /**
+     * phlix-trakt-011 (S-trakt-011): the stop dispatch must perform NO HTTP
+     * in the handler body — credential leg, stop scrobble and reachedEnd
+     * completion push all ride ONE one-shot arm.
+     *
+     * The loop-back stub fires one-shots synchronously, so "dispatch-time
+     * zero requests" cannot be measured by call counts; it is pinned by the
+     * call STACK instead: every leg must be observed from inside the
+     * `Timer::add()` invocation (the deferred world), never from the handler
+     * body (the shipped ~32s worker stall: synchronous refresh up front plus
+     * the inline push). Mutation-verified: restoring the pre-fix shape —
+     * `playbackCredentialUsable()` at the top of onPlaybackStopped() and
+     * `syncToTrakt()` after the scrobble arm — drops the refresh and push
+     * probes to false and reddens this test; only the scrobble leg rode the
+     * arm before the fix, which is why it is asserted alongside them.
+     *
+     * The ordering pin (refresh → scrobble → push, one arm) is the shape
+     * S-trakt-016 chains on; S-trakt-051 upgrades the discriminator to
+     * explicit tick-driving once the stub queues instead of firing.
+     */
+    public function testStopDispatchRunsEveryHttpLegInsideTheTimerArm(): void
+    {
+        Timer::reset();
+
+        // The 429 defer window is a static shared across the suite; a stale
+        // window would route the push leg into the replay journal instead of
+        // the wire and the probe would never see it.
+        TraktPlugin::resetRateLimit();
+
+        $api = new StopLegStackProbeApi();
+        $settings = new TraktSettings(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            expiresAt: time() - 3600,
+            username: 'testuser',
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api, new RecordingSettingsRepository());
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->onEnable(new StubContainer([
+            \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
+            \Phlix\Auth\WatchHistory::class => null,
+        ]));
+
+        // The reachedEnd push leg needs the history collaborators the stub
+        // container leaves null (same reflection idiom as the push-recovery
+        // harness in TraktPluginTest).
+        $watchHistory = $this->createStub(\Phlix\Auth\WatchHistory::class);
+        $watchHistory->method('getForMediaItem')->willReturn([
+            'media_name' => 'Test Movie',
+            'media_type' => 'movie',
+            'metadata' => ['tmdb_id' => 42],
+            'progress_percent' => 95.0,
+            'last_watched_at' => '2024-06-15T12:00:00Z',
+            'duration_ticks' => 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+        ]);
+        $watchProp = new \ReflectionProperty(TraktPlugin::class, 'watchHistory');
+        $watchProp->setAccessible(true);
+        $watchProp->setValue($plugin, $watchHistory);
+
+        $dbProp = new \ReflectionProperty(TraktPlugin::class, 'db');
+        $dbProp->setAccessible(true);
+        $dbProp->setValue($plugin, new \Workerman\MySQL\TestableConnection());
+
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            'sess-1',
+            'user-1',
+            'mi-1',
+            'dev-1',
+            1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            true,
+        ));
+
+        $oneShots = array_values(array_filter(Timer::$arms, static fn (array $arm): bool => !$arm['persistent']));
+        $this->assertCount(1, $oneShots, 'a stop event must arm exactly one one-shot covering all three legs');
+
+        $this->assertSame(
+            ['refresh', 'scrobble', 'push'],
+            $api->callOrder,
+            'the deferred ceremony is refresh first, then the scrobble, then the completion push'
+        );
+
+        foreach ($api->legStack as $leg => $fromTimerArm) {
+            $this->assertTrue(
+                $fromTimerArm,
+                "the stop {$leg} leg ran from the handler body — trakt-011: no HTTP may execute "
+                    . 'inline in onPlaybackStopped(); every leg rides the one-shot arm.'
+            );
+        }
+    }
+
+    /**
      * SCOPE GUARD: the genuine recurring schedule must STAY recurring.
      *
      * `schedulePeriodicSync()` arms the Trakt→Phlix pull every
@@ -722,5 +813,70 @@ final class GateHoldingRefreshApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktAp
         }
 
         return $this->refreshResult;
+    }
+}
+
+/**
+ * phlix-trakt-011 (S-trakt-011) probe: records every stop-path HTTP leg and
+ * WHERE it ran. Each leg notes whether a `Workerman\Timer::add()` frame sits
+ * on the call stack at execution time — inside the arm means the leg rode the
+ * one-shot deferral (the fix); in the handler body means it blocked the
+ * dispatch (the shipped defect). The loop-back stub fires one-shots inline,
+ * so call COUNTS cannot tell the two worlds apart; the stack can.
+ */
+final class StopLegStackProbeApi extends \Phlix\Plugins\Scrobbler\Trakt\TraktApi
+{
+    /** @var list<string> legs in execution order */
+    public array $callOrder = [];
+
+    /** @var array<string, bool> leg => ran inside a Timer::add() arm */
+    public array $legStack = [];
+
+    public function __construct()
+    {
+        parent::__construct(new NullHttpClient(), 'client-id', 'client-secret', new NullLogger());
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->record('refresh');
+
+        return [
+            'access_token' => 'rotated-access',
+            'refresh_token' => 'rotated-refresh',
+            'expires_in' => 3600,
+        ];
+    }
+
+    public function scrobbleStop(\Phlix\Media\Library\MediaItem $item, float $progress, string $accessToken): array
+    {
+        $this->record('scrobble');
+
+        return ['action' => 'stop', 'watched_at' => '2026-06-28T00:00:00Z'];
+    }
+
+    public function addToHistory(
+        \Phlix\Media\Library\MediaItem $item,
+        \DateTimeImmutable $watchedAt,
+        string $accessToken
+    ): array {
+        $this->record('push');
+
+        return ['added' => ['movies' => 1]];
+    }
+
+    private function record(string $leg): void
+    {
+        $this->callOrder[] = $leg;
+
+        $inArm = false;
+        foreach (\debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if (($frame['class'] ?? null) === Timer::class && ($frame['function'] ?? null) === 'add') {
+                $inArm = true;
+                break;
+            }
+        }
+
+        $this->legStack[$leg] = $inArm;
     }
 }

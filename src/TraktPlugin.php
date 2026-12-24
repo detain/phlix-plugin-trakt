@@ -1059,6 +1059,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * {@see self::onPlaybackStarted()}) covers both legs: a refused event
      * neither scrobbles nor pushes a completion.
      *
+     * phlix-trakt-011 (S-trakt-011): dispatch itself performs NO HTTP. The
+     * credential leg, the stop scrobble and the ≥90% completion push all ride
+     * ONE one-shot timer arm (the house scrobble deferral, see
+     * {@see self::scheduleScrobbleTask()}), so the worker returns to its event
+     * loop on the local work alone. Before this, a refresh due at the worst
+     * moment stalled the request worker ~16s inside the handler, and a
+     * reachedEnd push stacked another ~15s on top of it.
+     *
      * @param PlaybackStopped $event The playback stopped event
      *
      * @return void
@@ -1089,12 +1097,81 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $progressPercent = $this->computeProgressPercent($mediaItem, $event->finalPositionTicks);
 
-        // B5: Ensure token is fresh BEFORE scheduling async call.
-        // PG-132: a credential just PROVED dead must not be grinded — the
-        // scrobble is skipped loudly when the refresh cannot recover it.
-        // The early return also foregoes the reachedEnd history push below:
-        // that push would meet the very same 401 from Trakt, so the law
-        // covers both legs of a stopped playback.
+        /** @var TraktApi $api */
+        $api = $this->api;
+
+        // B5 + trakt-011: every network leg of a stop rides the one-shot arm.
+        $this->scheduleStopDispatch(
+            $mediaItem,
+            $event->mediaItemId,
+            $progressPercent,
+            $api,
+            $event->reachedEnd
+        );
+    }
+
+    /**
+     * Arm the stop legs — credential check, scrobble, completion push — ONCE.
+     *
+     * Same one-shot contract as {@see self::scheduleScrobble()} (see
+     * {@see self::scheduleScrobbleTask()}), but the stop path cannot reuse
+     * that helper: its credential leg must gate the scrobble AND the push
+     * from inside the timer, and the access token the scrobble POSTs must be
+     * read AFTER a deferred refresh rotated it rather than being captured at
+     * dispatch time.
+     *
+     * @param MediaItem $mediaItem Media item being played
+     * @param string $mediaItemId Media item ID carried by the event
+     * @param float $progressPercent Playback progress as a percentage (0-100)
+     * @param TraktApi $api Trakt API client
+     * @param bool $reachedEnd Whether playback ran to the end of the item
+     *
+     * @return void
+     */
+    private function scheduleStopDispatch(
+        MediaItem $mediaItem,
+        string $mediaItemId,
+        float $progressPercent,
+        TraktApi $api,
+        bool $reachedEnd
+    ): void {
+        $this->scheduleScrobbleTask(
+            function () use ($mediaItem, $mediaItemId, $progressPercent, $api, $reachedEnd): void {
+                $this->executeStopDispatch($mediaItem, $mediaItemId, $progressPercent, $api, $reachedEnd);
+            }
+        );
+    }
+
+    /**
+     * trakt-011: Execute the stop legs (called inside the timer callback).
+     *
+     * B5: Ensure token is fresh BEFORE the scrobble leg. PG-132: a credential
+     * just PROVED dead must not be grinded — the legs are skipped loudly when
+     * the refresh cannot recover it. The early return foregoes the reachedEnd
+     * history push as well: that push would meet the very same 401 from
+     * Trakt, so the law covers both legs of a stopped playback. The phlix-
+     * trakt-012 refresh cooldown still answers a fast false here, so a dead-
+     * credential storm cannot multiply blocked exchanges on the loop.
+     *
+     * The push rides the SAME arm and runs after the scrobble, so the two
+     * legs of one stop can never interleave (trakt-016 chains on that
+     * ordering).
+     *
+     * @param MediaItem $mediaItem Media item being played
+     * @param string $mediaItemId Media item ID carried by the event
+     * @param float $progressPercent Playback progress as a percentage (0-100)
+     * @param TraktApi $api Trakt API client
+     * @param bool $reachedEnd Whether playback ran to the end of the item
+     *
+     * @return void
+     */
+    private function executeStopDispatch(
+        MediaItem $mediaItem,
+        string $mediaItemId,
+        float $progressPercent,
+        TraktApi $api,
+        bool $reachedEnd
+    ): void {
         if (!$this->playbackCredentialUsable()) {
             $this->logger->warning(
                 'Trakt plugin: scrobble stop skipped; expired access token and refresh failed'
@@ -1106,18 +1183,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $accessToken = $this->settings->accessToken ?? '';
 
-        /** @var TraktApi $api */
-        $api = $this->api;
+        $this->executeScrobble('stop', $mediaItem, $progressPercent, $accessToken, $api);
 
-        // B5: Non-blocking async scrobble via a ONE-SHOT Workerman timer arm
-        // (see scheduleScrobbleTask()).
-        $this->scheduleScrobble('stop', $mediaItem, $progressPercent, $accessToken, $api);
-
-        // syncToTrakt is synchronous (DB writes + potential API call) but only
-        // runs when reachedEnd=true, which is already a terminal event for
-        // this playback session, so blocking is acceptable there.
-        if ($event->reachedEnd && $this->watchHistory !== null) {
-            $this->syncToTrakt($event->mediaItemId);
+        if ($reachedEnd && $this->watchHistory !== null) {
+            $this->syncToTrakt($mediaItemId);
         }
     }
 
