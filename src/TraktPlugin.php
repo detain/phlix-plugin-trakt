@@ -60,6 +60,17 @@ use Workerman\MySQL\Connection;
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
+ *
+ * @phpstan-type PendingScrobble array{
+ *     kind: 'scrobble'|'stop',
+ *     action: 'start'|'pause'|'stop',
+ *     mediaItem: MediaItem,
+ *     mediaItemId: string,
+ *     progressPercent: float,
+ *     accessToken: string,
+ *     api: TraktApi,
+ *     reachedEnd: bool
+ * }
  */
 class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 {
@@ -468,6 +479,26 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @var array<int, int>
      */
     private array $scrobbleTimerArmedAtMs = [];
+
+    /**
+     * trakt-063 (S-trakt-052): pending scrobble payloads coalesced per
+     * (user, item) key.
+     *
+     * Every playback event used to arm its OWN one-shot, so a burst inside
+     * one loop tick — a pause queued, then a stop — POSTed every captured
+     * state in registration order: a scrobble whose position had already
+     * been superseded still reached Trakt next to the newer state, and each
+     * stale leg burned rate-limit budget for nothing. The queue now holds
+     * ONE entry per {@see self::scrobbleCoalesceKey()} pair: a fresh event
+     * REPLACES the pending payload (last-write-wins) and rides the
+     * already-armed one-shot, which reads the CURRENT entry when it fires.
+     * Presence of a key means an arm is pending for it — the fire consumes
+     * the entry, and the inline (no-loop) fallback consumes it on the spot.
+     * Distinct (user, item) keys never coalesce against each other.
+     *
+     * @var array<string, PendingScrobble>
+     */
+    private array $pendingScrobbles = [];
 
     /** Disables all scrobbling and sync when false. */
     private bool $enabled = false;
@@ -1356,7 +1387,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // (see scheduleScrobbleTask()). Scheduled on the next event-loop tick so
         // the worker returns to its loop immediately; runs synchronously when no
         // Workerman timer environment is available (e.g. CLI, unit tests).
-        $this->scheduleScrobble('start', $mediaItem, $progressPercent, $accessToken, $api);
+        $this->scheduleScrobble(
+            'start',
+            $mediaItem,
+            $progressPercent,
+            $accessToken,
+            $api,
+            $event->userId,
+            $event->mediaItemId
+        );
     }
 
     /**
@@ -1414,7 +1453,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $event->mediaItemId,
             $progressPercent,
             $api,
-            $event->reachedEnd
+            $event->reachedEnd,
+            $event->userId
         );
     }
 
@@ -1423,16 +1463,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Same one-shot contract as {@see self::scheduleScrobble()} (see
      * {@see self::scheduleScrobbleTask()}), but the stop path cannot reuse
-     * that helper: its credential leg must gate the scrobble AND the push
-     * from inside the timer, and the access token the scrobble POSTs must be
-     * read AFTER a deferred refresh rotated it rather than being captured at
-     * dispatch time.
+     * that helper's executor: its credential leg must gate the scrobble AND
+     * the push from inside the timer, and the access token the scrobble
+     * POSTs must be read AFTER a deferred refresh rotated it rather than
+     * being captured at dispatch time. trakt-063 (S-trakt-052): the stop
+     * rides the same per-(user, item) coalescing queue — a stop replacing a
+     * pending pause takes over the armed one-shot, and at fire time the
+     * stop kind runs the full stop ceremony, not the bare scrobble.
      *
      * @param MediaItem $mediaItem Media item being played
      * @param string $mediaItemId Media item ID carried by the event
      * @param float $progressPercent Playback progress as a percentage (0-100)
      * @param TraktApi $api Trakt API client
      * @param bool $reachedEnd Whether playback ran to the end of the item
+     * @param string $userId Phlix user id the event carries (queue key)
      *
      * @return void
      */
@@ -1441,13 +1485,21 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         string $mediaItemId,
         float $progressPercent,
         TraktApi $api,
-        bool $reachedEnd
+        bool $reachedEnd,
+        string $userId
     ): void {
-        $this->scheduleScrobbleTask(
-            function () use ($mediaItem, $mediaItemId, $progressPercent, $api, $reachedEnd): void {
-                $this->executeStopDispatch($mediaItem, $mediaItemId, $progressPercent, $api, $reachedEnd);
-            }
-        );
+        $this->enqueueScrobble([
+            'kind' => 'stop',
+            'action' => 'stop',
+            'mediaItem' => $mediaItem,
+            'mediaItemId' => $mediaItemId,
+            'progressPercent' => $progressPercent,
+            // Deliberately unused by the stop executor: the token is read
+            // from the live settings inside the arm (see the docblock).
+            'accessToken' => '',
+            'api' => $api,
+            'reachedEnd' => $reachedEnd,
+        ], self::scrobbleCoalesceKey($userId, $mediaItemId));
     }
 
     /**
@@ -1545,7 +1597,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         /** @var TraktApi $api */
         $api = $this->api;
 
-        $this->scheduleScrobble('pause', $mediaItem, $progressPercent, $accessToken, $api);
+        $this->scheduleScrobble(
+            'pause',
+            $mediaItem,
+            $progressPercent,
+            $accessToken,
+            $api,
+            $event->userId,
+            $event->mediaItemId
+        );
     }
 
     /**
@@ -1597,7 +1657,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         /** @var TraktApi $api */
         $api = $this->api;
 
-        $this->scheduleScrobble('start', $mediaItem, $progressPercent, $accessToken, $api);
+        $this->scheduleScrobble(
+            'start',
+            $mediaItem,
+            $progressPercent,
+            $accessToken,
+            $api,
+            $event->userId,
+            $event->mediaItemId
+        );
     }
 
     /**
@@ -1719,6 +1787,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $this->scrobbleTimerMarkers = [];
         $this->scrobbleTimerArmedAtMs = [];
+        // trakt-063 (S-trakt-052): the coalescing queue dies with the timers
+        // that carry it — a retained entry would tell the next arm (after a
+        // re-enable on this instance) a one-shot is still pending when its
+        // id was just cancelled, and that state would never fire.
+        $this->pendingScrobbles = [];
     }
 
     /**
@@ -1754,7 +1827,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * B5: Schedule a scrobble for the next event-loop tick (PG-130).
+     * B5: Queue a scrobble for the next event-loop tick (PG-130).
      *
      * The start/pause/stop schedulers were three byte-identical wrappers
      * around the same arm call, differing only in which executor they
@@ -1763,11 +1836,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * {@see self::scheduleScrobbleTask()}) so the Workerman worker returns
      * to its loop immediately, running inline when no timer loop is available.
      *
+     * trakt-063 (S-trakt-052): the payload is COALESCED per (user, item) —
+     * see {@see self::enqueueScrobble()}.
+     *
      * @param 'start'|'pause'|'stop' $action Scrobble action
      * @param MediaItem $mediaItem Media item being played
      * @param float $progressPercent Playback progress as a percentage (0-100)
      * @param string $accessToken OAuth access token
      * @param TraktApi $api Trakt API client
+     * @param string $userId Phlix user id the playback event carries (queue key)
+     * @param string $mediaItemId Media item id the event carries (queue key)
      *
      * @return void
      */
@@ -1776,12 +1854,115 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         MediaItem $mediaItem,
         float $progressPercent,
         string $accessToken,
-        TraktApi $api
+        TraktApi $api,
+        string $userId,
+        string $mediaItemId
     ): void {
-        $this->scheduleScrobbleTask(
-            function () use ($action, $mediaItem, $progressPercent, $accessToken, $api): void {
-                $this->executeScrobble($action, $mediaItem, $progressPercent, $accessToken, $api);
+        $this->enqueueScrobble([
+            'kind' => 'scrobble',
+            'action' => $action,
+            'mediaItem' => $mediaItem,
+            'mediaItemId' => $mediaItemId,
+            'progressPercent' => $progressPercent,
+            'accessToken' => $accessToken,
+            'api' => $api,
+            'reachedEnd' => false,
+        ], self::scrobbleCoalesceKey($userId, $mediaItemId));
+    }
+
+    /**
+     * trakt-063 (S-trakt-052): coalesce key — one pending scrobble per
+     * (user, item) pair.
+     *
+     * The playback event is the only trustworthy source of both halves (the
+     * owner gate already keys on userId, and the item lookup keys on
+     * mediaItemId), so the handlers pass them through rather than the queue
+     * guessing from the resolved MediaItem.
+     *
+     * @param string $userId Phlix user id the event carries
+     * @param string $mediaItemId Media item id the event carries
+     *
+     * @return string
+     */
+    private static function scrobbleCoalesceKey(string $userId, string $mediaItemId): string
+    {
+        return $userId . '|' . $mediaItemId;
+    }
+
+    /**
+     * trakt-063 (S-trakt-052): last-write-wins queue plus one one-shot arm.
+     *
+     * Every playback event used to arm its OWN one-shot, so a burst landing
+     * inside one loop tick — a pause queued, then a stop — POSTed every
+     * captured state in registration order: the superseded pause reached
+     * Trakt next to the stop, and each stale leg burned rate-limit budget
+     * for nothing. Now a fresh event for a key that already has a pending
+     * entry REPLACES the payload in place and rides the already-armed
+     * one-shot: presence of the key in {@see self::$pendingScrobbles} means
+     * the arm has not been reached yet, so exactly one submission per key
+     * per tick fires — with the newest state. The callback consumes the
+     * CURRENT entry (unset before executing, so a re-entrant event during
+     * the leg re-arms cleanly instead of stacking on a consumed key).
+     * Distinct (user, item) keys never coalesce against each other.
+     *
+     * @param PendingScrobble $entry The state this event contributes
+     * @param string $key Coalesce key from {@see self::scrobbleCoalesceKey()}
+     *
+     * @return void
+     */
+    private function enqueueScrobble(array $entry, string $key): void
+    {
+        $armPending = isset($this->pendingScrobbles[$key]);
+        $this->pendingScrobbles[$key] = $entry;
+
+        if ($armPending) {
+            return;
+        }
+
+        $this->scheduleScrobbleTask(function () use ($key): void {
+            $pending = $this->pendingScrobbles[$key] ?? null;
+            unset($this->pendingScrobbles[$key]);
+
+            if ($pending === null) {
+                return;
             }
+
+            $this->runPendingScrobble($pending);
+        });
+    }
+
+    /**
+     * trakt-063 (S-trakt-052): run the entry that survived coalescing.
+     *
+     * The stop kind keeps its own executor (the credential leg must gate
+     * scrobble AND push from inside the arm, and the token is read AFTER a
+     * deferred refresh rotated it — hence the entry's empty accessToken is
+     * deliberately unused there); the plain kind rides the shared funnel.
+     *
+     * @param PendingScrobble $entry
+     *
+     * @return void
+     */
+    private function runPendingScrobble(array $entry): void
+    {
+        if ($entry['kind'] === 'stop') {
+            $this->executeStopDispatch(
+                $entry['mediaItem'],
+                $entry['mediaItemId'],
+                $entry['progressPercent'],
+                $entry['api'],
+                $entry['reachedEnd']
+            );
+
+            return;
+        }
+
+        $this->executeScrobble(
+            $entry['action'],
+            $entry['mediaItem'],
+            $entry['progressPercent'],
+            $entry['accessToken'],
+            $entry['api']
         );
     }
 

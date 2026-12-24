@@ -154,7 +154,8 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $method = new \ReflectionMethod(TraktPlugin::class, 'scheduleScrobble');
         $method->setAccessible(true);
 
-        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+        // S-trakt-052: scheduleScrobble() gained the (user, item) queue key.
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api, 'user-1', 'mi-1');
 
         // S-trakt-051: scheduleScrobble() now only arms — the throwing leg
         // runs when the test drives the loop. The \Error must be swallowed

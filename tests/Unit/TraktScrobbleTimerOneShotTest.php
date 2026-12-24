@@ -114,15 +114,17 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
     }
 
     /**
-     * CONSEQUENCE: a burst of playback events must not multiply submissions.
+     * CONSEQUENCE (trakt-063, S-trakt-052): a burst of playback events for the
+     * SAME (user, item) coalesces to ONE submission carrying the newest state.
      *
-     * Three starts arm three one-shots and produce exactly three scrobbles.
-     * Under the shipped defect the arms were persistent, so the real worker
-     * replayed every captured closure forever; the stub cannot model infinite
-     * firing, which is precisely why the registration flag (not the invocation
-     * count alone) is the contract pinned here.
+     * Before coalescing each event armed its own one-shot, so three starts
+     * POSTed three scrobbles for one item in one tick. Now a fresh event for a
+     * key with a pending entry REPLACES the payload and rides the already-armed
+     * one-shot: three same-key starts arm exactly one one-shot (still a
+     * ONE-SHOT — persistent === false, the C3 immortal-loop shape stays dead)
+     * and submit exactly once.
      */
-    public function testRepeatedPlaybackEventsArmOneShotEachAndRunOnceEach(): void
+    public function testRepeatedSameKeyEventsCoalesceToOneArmAndOneSubmission(): void
     {
         $api = new FakeTraktApi();
         $plugin = $this->wiredPlugin($api);
@@ -133,13 +135,99 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
         $plugin->onPlaybackStarted($event);
         $plugin->onPlaybackStarted($event);
 
-        $this->assertCount(3, Timer::$arms);
-        $this->assertSame([false, false, false], array_column(Timer::$arms, 'persistent'));
-        // S-trakt-051: all three arms are queued, none fired inline. One tick
-        // drives the loop and runs each one-shot exactly once.
+        $this->assertCount(1, Timer::$arms, 'three same-(user,item) starts must arm one one-shot');
+        $this->assertFalse(Timer::$arms[0]['persistent'], 'the coalesced arm is still a one-shot (C3 shape)');
         $this->assertSame(0, $api->scrobbleStartCalls, 'nothing runs before the loop is driven');
-        $this->assertSame(3, Timer::tick(), 'one tick fires all three queued one-shots');
-        $this->assertSame(3, $api->scrobbleStartCalls);
+        $this->assertSame(1, Timer::tick(), 'the single coalesced one-shot runs once');
+        $this->assertSame(1, $api->scrobbleStartCalls, 'the burst submits exactly one scrobble');
+    }
+
+    /**
+     * trakt-063 SCOPE GUARD: coalescing is keyed by (user, item) — distinct
+     * pairs must NOT collapse into one submission. Three items (and a second
+     * user on the same item) arm and submit independently.
+     */
+    public function testDistinctUserItemKeysNeverCoalesce(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = $this->wiredPlugin($api);
+        Timer::reset();
+
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-1', 'dev-1', 0));
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-1', 'mi-2', 'dev-1', 0));
+        $plugin->onPlaybackStarted(new PlaybackStarted('sess-1', 'user-2', 'mi-1', 'dev-1', 0));
+
+        $this->assertCount(3, Timer::$arms, 'three distinct (user,item) keys arm three one-shots');
+        $this->assertSame([false, false, false], array_column(Timer::$arms, 'persistent'));
+        $this->assertSame(0, $api->scrobbleStartCalls, 'all three arms are queued, none fired inline');
+        $this->assertSame(3, Timer::tick(), 'one tick runs all three queued one-shots');
+        $this->assertSame(3, $api->scrobbleStartCalls, 'each key submits exactly once');
+    }
+
+    /**
+     * SEAT ACCEPTANCE (trakt-063, S-trakt-052): last-write-wins within a tick.
+     *
+     * A pause queued, then a stop for the same (user, item), must send ONLY the
+     * stop scrobble — the superseded pause never reaches the wire, so no
+     * backwards position is ever POSTed after a newer state. The stop kind
+     * takes over the pending arm and runs the full stop ceremony at fire time.
+     */
+    public function testPauseQueuedThenStopSendsOnlyTheStopScrobble(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = $this->wiredPlugin($api);
+        Timer::reset();
+
+        // Pause at 50s into a 100s movie (50%), then stop at 90s (90%) — same
+        // (user, item). The stop is the newer state and must win.
+        $plugin->onPlaybackPaused(new PlaybackPaused('sess-1', 'user-1', 'mi-1', 'dev-1', 50 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND));
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            'sess-1',
+            'user-1',
+            'mi-1',
+            'dev-1',
+            90 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            false,
+        ));
+
+        $this->assertCount(1, Timer::$arms, 'pause then stop on one key must arm a single one-shot');
+        $this->assertSame(0, $api->scrobblePauseCalls + $api->scrobbleStopCalls, 'nothing runs before the loop is driven');
+
+        $this->assertSame(1, Timer::tick(), 'the coalesced one-shot runs once');
+
+        $this->assertSame(0, $api->scrobblePauseCalls, 'the superseded pause must never reach the wire');
+        $this->assertSame(1, $api->scrobbleStopCalls, 'only the stop scrobble fires');
+    }
+
+    /**
+     * trakt-063 companion: the newest payload wins, so the stop that replaced
+     * a pending pause carries the stop's OWN progress, not the pause's.
+     */
+    public function testCoalescedStopCarriesTheNewestProgressNotTheSupersededPause(): void
+    {
+        $api = new FakeTraktApi();
+        $plugin = $this->wiredPluginWithDuration($api, 100);
+        Timer::reset();
+
+        // Pause at 50% then stop at 90% for the same item.
+        $plugin->onPlaybackPaused(new PlaybackPaused('sess-1', 'user-1', 'mi-1', 'dev-1', 50 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND));
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            'sess-1',
+            'user-1',
+            'mi-1',
+            'dev-1',
+            90 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            false,
+        ));
+
+        $this->assertSame(1, Timer::tick());
+        $this->assertSame(0, $api->scrobblePauseCalls);
+        $this->assertSame(1, $api->scrobbleStopCalls);
+        $this->assertSame(
+            90.0,
+            $api->lastProgress,
+            'the coalesced submission reports the newest position (90%), never the superseded pause (50%)'
+        );
     }
 
     /**
@@ -332,7 +420,10 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
 
         $recurringAfter = array_values(array_filter(Timer::$arms, static fn(array $arm): bool => $arm['persistent']));
         $this->assertCount(1, $recurringAfter, 'playback events must not install persistent timers');
-        $this->assertCount(3, Timer::$arms, 'one recurring sync arm + two one-shot scrobble arms');
+        // trakt-063 (S-trakt-052): start then stop on the SAME (user, item)
+        // coalesce onto one one-shot — the stop replaces the start's payload
+        // in the queue instead of stacking a second arm.
+        $this->assertCount(2, Timer::$arms, 'one recurring sync arm + one coalesced one-shot scrobble arm');
     }
 
     /**
@@ -494,6 +585,32 @@ final class TraktScrobbleTimerOneShotTest extends TestCase
             \Phlix\Media\Library\ItemRepository::class => new FakeItemRepository(),
             \Phlix\Auth\WatchHistory::class => null,
         ]);
+    }
+
+    /**
+     * Same wiring as {@see self::wiredPlugin()} but the media row carries a
+     * real duration, so progress percentages are meaningful (needed by the
+     * trakt-063 last-write-wins pins, which compare superseded vs surviving
+     * positions).
+     */
+    private function wiredPluginWithDuration(FakeTraktApi $api, int $durationSeconds): TraktPlugin
+    {
+        $settings = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser',
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger(), $api);
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+
+        $plugin->onEnable(new StubContainer([
+            \Phlix\Media\Library\ItemRepository::class => new DurationItemRepository($durationSeconds),
+            \Phlix\Auth\WatchHistory::class => null,
+        ]));
+
+        return $plugin;
     }
 
     /**
