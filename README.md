@@ -632,14 +632,51 @@ ids from the estate review campaigns. Where each family resolves:
   `fixlog/M-TRAKT-NN__fix.md` (verdict, landing SHA, and rationale).
 - `phlix-trakt-NNN` — an audit finding id from the plugin review ledger;
   the landing commit cites it in its subject or body
-  (`git log --grep 'phlix-trakt-NNN'`).
+  (`git log --grep 'phlix-trakt-NNN'`). Disclose-only rows that landed as
+  CHANGELOG prose carry no commit citation and resolve in `CHANGELOG.md`
+  instead (e.g. phlix-trakt-010, -031, -042): an id counts as resolved by
+  `git log` **or** the CHANGELOG.
 - `PG-NNN` — an estate plan-gap id; landings are recorded the same way,
   in this repo's git history (`git log --grep 'PG-NNN'`).
 - `TRK-N` / `TRK-SNN` — a Trakt law id from the 2026-11 security and
   documentation campaign; the commit that shipped the law carries the id,
   and docblocks reference the law by name (`git log --grep 'TRK-'`).
 - `S-trakt-NN` — an execution-queue step id; commits landing a step carry
-  the `[S-trakt-NN]` subject prefix (`git log --grep 'S-trakt-NN'`).
+  the id in their subject (`git log --grep 'S-trakt-NN'`) — as the
+  `[S-trakt-NN]` prefix in the earlier generations, as the trailing
+  `(phlix-plugin-trakt::S-trakt-NN)` in the current lane protocol.
+- `S1`, `B1`..`B8` — step letters of the 2026-06 original build plan,
+  cited in `src/` and test docblocks and comments (e.g. "step S1",
+  "B5:") and in the fixlog; the table below defines each letter and names
+  its introducing commit on `master`.
+
+### Build-plan step letters (S1, B1–B8)
+
+| Letter | Shipped | Introducing commit |
+| --- | --- | --- |
+| S1 | Encrypt Trakt OAuth tokens at rest + redact them from the SPA | `4c0bf3e` |
+| B1 | Send mandatory Trakt headers on every API call | `89ced28` |
+| B2 | Wire token-refresh into the scrobble path + persist rotated tokens | `df3d2ee` |
+| B3 | `findMediaItemId` id-mapping using TMDB/TVDB/IMDB | `c9482ce` |
+| B4 | Single-flight lock around Trakt OAuth token refresh | `d8d494f` |
+| B5 | Non-blocking async scrobble via a one-shot Workerman timer | `30c8b8b` |
+| B6 | Pause/resume scrobble handlers (3-state scrobble model) | `13a1899` |
+| B7 | Skip scrobble when the media item has no external ID | `5ae7c99` |
+| B8 | Periodic Trakt→Phlix history sync timer | `13a1899` |
+
+`B6` and `B8` shipped together in `13a1899`.
+
+### Review-citation form
+
+One canonical form for review provenance: the board lane id
+`trakt__<campaign>` with the finding number, cited as
+`[review trakt__secaudit Major-1]` in commit subjects and current prose;
+run-scoped review rounds cite as `review <run-label> r<round>` (e.g.
+`review d23oh r1`). The same campaigns appear under older aliases — bare
+`secaudit`, `srphp` and `docmaint` in fixlog headers, `srphp review` in
+fixlog prose, `reviews/...` path references — which stay as written: the
+fixlog and CHANGELOG are verbatim history, corrected by forward entries,
+never rewritten (S-trakt-059, findings trakt-080/081/084).
 
 ## License
 

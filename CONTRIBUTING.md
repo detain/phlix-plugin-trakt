@@ -83,12 +83,15 @@ evidence-backed number, not a preference.
 
 ## CHANGELOG entry style
 
-Keep a Changelog headings (`### Added` / `### Changed` / `### Fixed` /
-`### Removed`) under the release section, one bullet per change, citing the
-finding or step id (e.g. `TRK-S6`, `PG-136..141`, `S-trakt-14`) and the
-introducing commit SHA. Entries describe observable behavior for the
-operator, not diff mechanics; past entries are history and are corrected by
-forward entries, never rewritten.
+New entries land under `## [Unreleased]` in a landing batch: a bold header
+naming the execution step or campaign fold and its introducing SHAs, one
+bullet per change, citing the finding or step id (e.g. `TRK-S6`,
+`PG-136..141`, `S-trakt-14`) and the introducing commit SHA. When a
+release is cut, the batches fold into the version's Keep a Changelog type
+subsections (`### Added` / `### Changed` / `### Fixed` / `### Removed`).
+Entries describe observable behavior for the operator, not diff mechanics;
+past entries are history and are corrected by forward entries, never
+rewritten.
 
 ## Pull requests
 

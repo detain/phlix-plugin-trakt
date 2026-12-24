@@ -1,9 +1,15 @@
 # Changelog — phlix-plugin-trakt
 
-All notable changes to this plugin are documented here. The format follows
-Keep a Changelog; versions follow SemVer. Catalog release entries are built
-from git tags, reading `plugin.json` at the tag; dates below are commit
-dates and SHAs point at the introducing commits on `master`.
+All notable changes to this plugin are documented here. Versions follow
+SemVer. Released sections follow Keep a Changelog — `## [x.y.z]` headings
+with `### Added` / `### Changed` / `### Fixed` / `### Removed` type
+subsections — while `## [Unreleased]` is organized by landing batch: one
+bold header per execution step or campaign fold, naming its introducing
+SHAs and cited finding ids. A prose `##` section between versioned
+sections carries a cross-cutting disclosure (see `## Semver-era
+disclosure (1.6.0)`). Catalog release entries are built from git tags,
+reading `plugin.json` at the tag; dates below are commit dates and SHAs
+point at the introducing commits on `master`.
 
 ## [Unreleased]
 
