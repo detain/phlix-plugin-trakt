@@ -1213,7 +1213,12 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // process' own stop events would never replay until the next enable.
         $this->replayPushJournal();
 
-        return $synced;
+        // S-trakt-015 (finding trakt-015): null is the skip signal (limiter
+        // window, dead credential, failed or insufficient refresh). The
+        // public int contract of this entry reports "nothing synced" for a
+        // skip, so the null folds back to 0 here — only the scheduled tick
+        // distinguishes skip from a zero-row completion (for the ledger).
+        return $synced ?? 0;
     }
 
     /**
@@ -4016,6 +4021,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * normally returned pull stamps the ledger via
      * {@see self::recordScheduledPullCompletion()} — the host
      * TraktSyncBoot::runIfDue() law: record completion, never failure.
+     * S-trakt-015 (finding trakt-015) sharpens it: a pull that SKIPPED
+     * (auth-dead credential, failed refresh, still-401 after refresh —
+     * the null arms of {@see self::pullHistoryWithAuthRecovery()}) never
+     * stamps either, so the next tick retries on cadence instead of
+     * waiting out a full interval behind a false completion.
      *
      * @return void
      */
@@ -4077,8 +4087,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // Finding phlix-trakt-010: every user's scheduled pulls write into
             // this one profile because the installation connects a single
             // Trakt account; README.md discloses the consequence.
-            $this->pullHistoryWithAuthRecovery(self::DEFAULT_PROFILE_ID);
-            $this->recordScheduledPullCompletion();
+            // S-trakt-015 (finding trakt-015): the shared ledger is stamped
+            // only on a real completion. A null return means the pull never
+            // reached Trakt (rate-limit window, credential-dead, refresh
+            // failed, still-401 after refresh) — stamping it would claim this
+            // interval as done and silence every sibling process' retry until
+            // the next full cadence. An int, including 0, means the pull ran
+            // and finished: zero rows written is still a completion.
+            if ($this->pullHistoryWithAuthRecovery(self::DEFAULT_PROFILE_ID) !== null) {
+                $this->recordScheduledPullCompletion();
+            }
         } catch (\Throwable $e) {
             $this->logger->warning('Trakt plugin: periodic sync failed', [
                 'error' => $e->getMessage(),
@@ -4110,20 +4128,29 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *  2. Reactive: a 401 raised INSIDE the pull (server-side revocation the
      *     local clock cannot know) triggers exactly one gated
      *     {@see self::refreshAfterAuthFailure()} followed by exactly one
-     *     re-pull — never a retry loop; a still-dead credential returns 0 and
+     *     re-pull — never a retry loop; a still-dead credential skips and
      *     the next tick re-tries on cadence.
+     *
+     * S-trakt-015 (finding trakt-015): the arms above never reached Trakt, so
+     * they are NOT completions. The return is nullable so the scheduled tick
+     * can tell "skipped" (null — do NOT stamp the shared completion ledger)
+     * from "the pull ran and wrote zero rows" (int 0 — a genuine completion
+     * that stamps and silences sibling ticks). The on-demand entry folds null
+     * back to 0 for its int contract.
      *
      * @param string $profileId Profile to reconcile history into.
      *
-     * @return int Number of local history entries written.
+     * @return int|null Number of local history entries written, or null when
+     *                  the pull was skipped (rate-limit window, dead or
+     *                  unrefreshable credential).
      */
-    private function pullHistoryWithAuthRecovery(string $profileId): int
+    private function pullHistoryWithAuthRecovery(string $profileId): ?int
     {
         // phlix-trakt-011: the defer window is process-wide, so this gate
         // covers BOTH pull entries — the scheduled tick and the on-demand
-        // syncHistoryFromTrakt(). Returning 0 here means "no items synced",
-        // the same contract the token-expiry skip already uses; the journal
-        // is drained by both entries after the pull attempt
+        // syncHistoryFromTrakt(). Returning null here means "skipped, nothing
+        // synced", the same contract the token-expiry skip already uses; the
+        // journal is drained by both entries after the pull attempt
         // (phlix-trakt-006), and by a ledger-suppressed tick too.
         if (self::rateLimitActive()) {
             $this->logger->debug(
@@ -4131,7 +4158,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 ['until' => self::rateLimitedUntil()]
             );
 
-            return 0;
+            return null;
         }
 
         if (!$this->ensureFreshToken()) {
@@ -4140,7 +4167,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 . ' (manual re-authorization required)'
             );
 
-            return 0;
+            return null;
         }
 
         try {
@@ -4148,7 +4175,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         } catch (TraktAuthenticationException $e) {
             // One gated refresh, then exactly one re-pull (see docblock).
             if (!$this->refreshAfterAuthFailure($e, 'history pull')) {
-                return 0;
+                return null;
             }
 
             try {
@@ -4159,7 +4186,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                     ['error' => $retryAuth->getMessage()],
                 );
 
-                return 0;
+                return null;
             }
         }
     }

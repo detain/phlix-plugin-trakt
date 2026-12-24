@@ -679,7 +679,10 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
 
     /**
      * phlix-trakt-011: the process-wide window also shields the on-demand
-     * pull entry; it reports "nothing synced" rather than hitting the limiter.
+     * pull entry; it reports "nothing synced" rather than hitting the
+     * limiter. S-trakt-015 (finding trakt-015): the pull body's skip signal
+     * is now null — the on-demand entry folds it to 0 for its int contract,
+     * and the scheduled tick refuses to stamp the ledger on it.
      */
     public function testHistoryPullReturnsZeroWhileWindowIsOpen(): void
     {
@@ -693,7 +696,7 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $method = new \ReflectionMethod(TraktPlugin::class, 'pullHistoryWithAuthRecovery');
         $method->setAccessible(true);
 
-        $this->assertSame(0, $method->invoke($plugin, 'default'));
+        $this->assertNull($method->invoke($plugin, 'default'));
         $this->assertSame(0, $pulls);
         $this->assertNotNull($this->logContext(
             $logs,

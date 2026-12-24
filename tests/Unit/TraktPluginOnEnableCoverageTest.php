@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
+use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
@@ -634,13 +636,149 @@ final class TraktPluginOnEnableCoverageTest extends TestCase
     }
 
     /**
+     * S-trakt-015 (finding trakt-015) arm 1 — credential dead: a due tick
+     * whose token is expired and whose refresh fails skips the pull, and the
+     * SKIP must never stamp the shared completion ledger. Stamping a pull
+     * that never reached Trakt would claim the interval as done and silence
+     * every sibling process' retry until the next full cadence.
+     */
+    public function testScheduledTickDoesNotStampWhenCredentialIsDead(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            expiresAt: time() - 10,
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $api = new TickDeadRefreshApi();
+        // PG-139: performTokenRefresh refuses to POST without a settings
+        // writer (the rotated pair could not be persisted). Bind the
+        // file-local writer double so the arm under test is the DEAD
+        // EXCHANGE, not the missing writer.
+        $plugin = $this->buildGatedTickPlugin($settings, $seam, $api, new BootPinWriterOnlyRepository());
+
+        $store = new FakeSyncStateStore(time() - 200_000);
+        $ref = new \ReflectionClass($plugin);
+        $storeProp = $ref->getParentClass()->getProperty('syncStateStore');
+        $storeProp->setAccessible(true);
+        $storeProp->setValue($plugin, $store);
+
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(1, $api->refreshCalls, 'the tick attempts the rotation once');
+        $this->assertSame(0, $seam->pullCalls, 'a dead credential must skip the pull');
+        $this->assertSame([], $store->writes, 'a skipped pull must not stamp the shared ledger');
+    }
+
+    /**
+     * S-trakt-015 arm 2 — refresh-failed: a 401 raised INSIDE the pull whose
+     * gated recovery fails skips the re-pull and must not stamp. The pull
+     * attempted one real call (pullCalls 1) and still ended as a skip.
+     */
+    public function testScheduledTickDoesNotStampWhenRefreshAfter401Fails(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $seam->throwAuthOnCalls = 1;
+        $api = new TickDeadRefreshApi();
+        $plugin = $this->buildGatedTickPlugin($settings, $seam, $api);
+
+        $store = new FakeSyncStateStore(time() - 200_000);
+        $ref = new \ReflectionClass($plugin);
+        $storeProp = $ref->getParentClass()->getProperty('syncStateStore');
+        $storeProp->setAccessible(true);
+        $storeProp->setValue($plugin, $store);
+
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(1, $seam->pullCalls, 'the pull ran once and raised the 401');
+        $this->assertSame(1, $api->refreshCalls, 'exactly one gated recovery attempt');
+        $this->assertSame([], $store->writes, 'a failed recovery must not stamp the shared ledger');
+    }
+
+    /**
+     * S-trakt-015 arm 3 — still-401 after refresh: the recovery rotates the
+     * pair, the single re-pull is rejected again, and the tick ends as a
+     * skip. Two real pull attempts, zero stamps — the next tick retries on
+     * cadence instead of waiting out a full interval behind a false
+     * completion. (The positive control — a normally returned pull, even one
+     * writing 0 rows, DOES stamp — is
+     * testScheduledTickPullsAndStampsLedgerWhenDue above.)
+     */
+    public function testScheduledTickDoesNotStampWhenStillUnauthorizedAfterRefresh(): void
+    {
+        $settings = new TraktSettings(
+            accessToken: 'test-access',
+            refreshToken: 'test-refresh',
+            username: 'testuser',
+            syncEnabled: true,
+        );
+
+        $seam = new GatedRecordingSync(
+            new TickProbeApi(),
+            new \Phlix\Auth\WatchHistory(),
+            $settings,
+            new \Workerman\MySQL\TestableConnection(),
+            new NullLogger(),
+        );
+        $seam->throwAuthOnCalls = 2;
+        $api = new TickRotatingApi();
+        $plugin = $this->buildGatedTickPlugin($settings, $seam, $api);
+
+        $store = new FakeSyncStateStore(time() - 200_000);
+        $ref = new \ReflectionClass($plugin);
+        $storeProp = $ref->getParentClass()->getProperty('syncStateStore');
+        $storeProp->setAccessible(true);
+        $storeProp->setValue($plugin, $store);
+
+        $tick = $ref->getMethod('runScheduledSync');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertSame(2, $seam->pullCalls, 'attempt + exactly one re-pull, never a loop');
+        $this->assertSame(1, $api->refreshCalls, 'exactly one gated rotation');
+        $this->assertSame([], $store->writes, 'a still-dead credential must not stamp the shared ledger');
+    }
+
+    /**
      * Tick-capable seam plugin with runScheduledSync's preconditions met
      * (master ON, configured, collaborators set); the shared-ledger property
-     * is left unset for each test to install its own store.
+     * is left unset for each test to install its own store. The API defaults
+     * to the zero-I/O probe; the S-trakt-015 stamp pins pass a refresh
+     * double instead.
      */
-    private function buildGatedTickPlugin(TraktSettings $settings, GatedRecordingSync $seam): GatedSeamPlugin
-    {
-        $plugin = new GatedSeamPlugin($settings, new NullLogger(), new TickProbeApi());
+    private function buildGatedTickPlugin(
+        TraktSettings $settings,
+        GatedRecordingSync $seam,
+        ?TraktApi $api = null,
+        ?TraktSettingsRepository $repo = null,
+    ): GatedSeamPlugin {
+        $plugin = new GatedSeamPlugin($settings, new NullLogger(), $api ?? new TickProbeApi(), $repo);
         $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
         $plugin->historySyncSeam = $seam;
 
@@ -845,11 +983,69 @@ final class GatedRecordingSync extends TraktHistorySync
     public int $returnValue = 0;
     public int $pullCalls = 0;
 
+    /**
+     * S-trakt-015: when > 0, the first N calls raise a 401 instead of
+     * returning — drives the reactive recovery arms of the stamp pins.
+     * Default 0 keeps every existing pin's behavior verbatim.
+     */
+    public int $throwAuthOnCalls = 0;
+
     public function syncTraktToPhlix(string $profileId): int
     {
         $this->lastProfileId = $profileId;
         $this->pullCalls++;
 
+        if ($this->pullCalls <= $this->throwAuthOnCalls) {
+            throw new TraktAuthenticationException('history pull unauthorized (unit test)');
+        }
+
         return $this->returnValue;
+    }
+}
+
+/**
+ * Zero-I/O TraktApi double whose token exchange always fails: the refresh
+ * CALLER (ensureFreshToken / refreshAfterAuthFailure) arms the cooldown and
+ * reports false, so the pull's skip arms become reachable without network.
+ */
+final class TickDeadRefreshApi extends TraktApi
+{
+    public int $refreshCalls = 0;
+
+    public function __construct()
+    {
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->refreshCalls++;
+
+        throw new TraktApiException('refresh refused (unit test)');
+    }
+}
+
+/**
+ * Zero-I/O TraktApi double whose token exchange always succeeds with a
+ * rotated pair: the reactive recovery lands a fresh credential so the
+ * single re-pull runs — the still-401-after-refresh arm needs the recovery
+ * to ANSWER while the API keeps rejecting.
+ */
+final class TickRotatingApi extends TraktApi
+{
+    public int $refreshCalls = 0;
+
+    public function __construct()
+    {
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->refreshCalls++;
+
+        return [
+            'access_token' => 'rotated-access-' . $this->refreshCalls,
+            'refresh_token' => 'rotated-refresh-' . $this->refreshCalls,
+            'expires_in' => 7200,
+        ];
     }
 }
