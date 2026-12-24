@@ -105,6 +105,76 @@ jobs:
           done
           exit ${status}
 
+  # phlix-trakt-029 (S-trakt-028): the coroutine leg. Five Unit tests gate on
+  # `extension_loaded('swoole')` and no CI job used to install swoole, so the
+  # await-timeout, wake-arms and single-flight-under-coroutines laws — the
+  # riskiest async behaviour in the plugin — were permanent skips, green
+  # because never executed. This leg installs ext-swoole and runs exactly
+  # those five tests with --fail-on-skipped, which turns any skip (missing
+  # extension, a renamed test that no longer matches the filter, an empty
+  # selection) into a red build: a green here is evidence the coroutines
+  # actually ran. Deliberately no continue-on-error and no `if:`.
+  #
+  # The same step exports PHLIX_UPSTREAM_VENDOR at the throwaway workerman
+  # install below, so tests/Unit/WorkermanStubSignatureGuardTest.php can diff
+  # tests/stubs/Workerman/ against the real upstream signatures. Standalone
+  # runs find the sibling phlix-server checkout instead, and the guard's
+  # own file header explains the two comparison modes.
+  #
+  # phlix-trakt-001 law, restated because this job is the one that could
+  # break it: swoole coroutine HOOKS are never enabled here (no
+  # swoole.use_shortname toggle, no runtime hook flags, nothing that patches
+  # stream functions process-wide). The five tests create real coroutines
+  # explicitly via `Swoole\Coroutine\run()`; that pattern is safe under pcov,
+  # while the hooks are what killed the suite mid-run.
+  coroutine:
+    name: Coroutine leg (ext-swoole)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup PHP with ext-swoole
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60
+        with:
+          php-version: '8.3'
+          coverage: pcov
+          # workerman/coroutine (a dependency of workerman/workerman) suggests
+          # ext-redis; it is only needed by the redis pool, not by the four
+          # packages the signature guard reads, so the install below passes
+          # --no-suggest and this line stays as it is.
+          extensions: swoole
+          ini-values: swoole.use_shortname=Off
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Install the upstream workerman tree for the signature guard
+        run: |
+          # The plugin's own dependency closure deliberately excludes workerman
+          # (host-supplied at runtime), so the stubs can never be diffed
+          # against classes this repo installs. Materialise the host's exact
+          # constraints in a throwaway dir outside the checkout and hand the
+          # guard its path.
+          mkdir -p "$RUNNER_TEMP/upstream-workerman"
+          composer require --working-dir="$RUNNER_TEMP/upstream-workerman" \
+            workerman/workerman:~5.1 \
+            workerman/http-client:^3.1 \
+            workerman/mysql:^1.0 \
+            workerman/psr7:^2.0 \
+            --no-interaction --no-progress --no-suggest
+          echo "PHLIX_UPSTREAM_VENDOR=$RUNNER_TEMP/upstream-workerman/vendor" >> "$GITHUB_ENV"
+
+      - name: Run the coroutine-gated tests (skips fail the build)
+        run: >
+          vendor/bin/phpunit --no-coverage --fail-on-skipped --colors=always
+          --filter
+          'testAwaitTimesOutWhenOwnerHoldsGatePastBudget|testAwaitWakesOnCloseWithoutTimeoutWarningAtDefaultBudget|testAwaitDegradesOutsideCoroutineEvenWithLiveChannel|testCoroutineSingleFlightExchangesOnce|testCoroutineConcurrent401RecoveriesExchangeOnce'
+
+      - name: Run the stub-vs-vendor signature guard
+        run: vendor/bin/phpunit --no-coverage --fail-on-skipped --colors=always --filter WorkermanStubSignatureGuardTest
+
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)
   # landed against squizlabs/php_codesniffer and nothing here would ever have

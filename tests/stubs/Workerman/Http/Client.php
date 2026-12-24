@@ -80,35 +80,43 @@ class Client
      * @param string $url Request URL
      * @param array<string, mixed> $options Client options including the
      *        'success' and 'error' callbacks
+     *
+     * @return mixed mirrors upstream `Workerman\Http\Client::request()`
+     *         (workerman/http-client src/Client.php: `mixed` — the coroutine
+     *         response, or null in callback mode; S-trakt-028 signature guard
+     *         caught the stub declaring void here)
      */
-    public function request(string $url, array $options): void
+    public function request(string $url, array $options = []): mixed
     {
         self::$lastRequest = ['url' => $url, 'options' => $options];
 
         if (self::$neverRespond) {
-            return;
+            return null;
         }
 
         if (self::$realIo) {
             $this->requestRealIo($url, $options);
 
-            return;
+            return null;
         }
 
         if (self::$error !== null) {
             ($options['error'])(self::$error);
 
-            return;
+            return null;
         }
 
         if (!isset(self::$responses[$url])) {
             ($options['error'])(new \RuntimeException('No stub response registered for ' . $url));
 
-            return;
+            return null;
         }
 
         $entry = self::$responses[$url];
         ($options['success'])(new Response($entry['status'], $entry['headers'], $entry['body']));
+
+        // Callback mode: upstream answers null here too.
+        return null;
     }
 
     /**

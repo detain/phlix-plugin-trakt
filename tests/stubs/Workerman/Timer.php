@@ -63,7 +63,8 @@ class Timer
     }
 
     /**
-     * Cancel a timer — mirrors `Workerman\Timer::del()`.
+     * Cancel a timer — mirrors `Workerman\Timer::del()` (upstream src/Timer.php,
+     * which answers bool: false for an unknown id, true once cancelled).
      *
      * Recorded so tests can pin that the plugin relinquishes what it armed
      * (the periodic pull timer must die with onDisable(), review
@@ -71,11 +72,15 @@ class Timer
      *
      * @param int $timerId Id previously returned by add()
      *
-     * @return void
+     * @return bool the stub has no unknown-id world to fail, so every cancel
+     *              answers true; the return TYPE mirrors upstream (S-trakt-028
+     *              signature guard — the stub used to declare void here)
      */
-    public static function del(int $timerId): void
+    public static function del(int $timerId): bool
     {
         self::$cancels[] = $timerId;
+
+        return true;
     }
 
     /**
