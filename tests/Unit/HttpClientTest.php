@@ -313,10 +313,9 @@ final class HttpClientTest extends TestCase
     /**
      * S-trakt-010: adversarial Retry-After shapes. Values at or beyond
      * PHP_INT_MAX saturate the int cast, so the parse must clamp the hint to
-     * HttpClient::MAX_RETRY_AFTER_SEC; non-numeric shapes (HTTP-date, junk,
-     * empty) stay 0. On the parent the oversized rows returned the saturated
-     * PHP_INT_MAX, which overflowed the defer-window sum to float and
-     * TypeErrored the `?int` static.
+     * HttpClient::MAX_RETRY_AFTER_SEC; junk and empty stay 0, and so does an
+     * HTTP-date in the PAST (S-trakt-047 parses dates — a bygone instant is
+     * "retry now"). A future HTTP-date row lives in its own tests below.
      *
      * @return array<string, array{0: array<string, string|int|array{0: string|int}>, 1: int}>
      */
@@ -353,6 +352,126 @@ final class HttpClientTest extends TestCase
         $this->assertIsInt($hint, 'the ?int seam must never receive a float');
         $this->assertLessThanOrEqual(HttpClient::MAX_RETRY_AFTER_SEC, $hint);
         $this->assertSame($expected, $hint);
+    }
+
+    // --- duplicated headers: first-wins law (phlix-trakt-051, S-trakt-047) --
+
+    /**
+     * The cURL header sink must keep the FIRST occurrence of a duplicated
+     * header — the same law the async transport satisfies by reading element
+     * 0 of the array-valued header map. Before this pin the sink overwrote,
+     * so a proxy-injected `Retry-After` pair steered the two transports to
+     * different hints.
+     */
+    public function testCurlHeaderSinkKeepsFirstDuplicateOccurrence(): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $sink = new \ReflectionMethod($client, 'curlHeaderSink');
+        $sink->setAccessible(true);
+
+        $headers = [];
+        $seen = [];
+        $sink->invokeArgs($client, [&$headers, &$seen, 'Retry-After: 30']);
+        $sink->invokeArgs($client, [&$headers, &$seen, 'Retry-After: 9999']);
+        // Case-insensitive name match: HTTP header names are case-insensitive,
+        // so a lowercased replay of the same field is still a duplicate.
+        $sink->invokeArgs($client, [&$headers, &$seen, 'retry-after: 7777']);
+        $sink->invokeArgs($client, [&$headers, &$seen, 'X-Other: kept']);
+
+        $this->assertSame('30', $headers['Retry-After'], 'first occurrence wins on the curl leg');
+        $this->assertArrayNotHasKey('retry-after', $headers, 'the duplicate must not be recorded under a re-cased key');
+        $this->assertSame('kept', $headers['X-Other'], 'distinct headers are unaffected');
+    }
+
+    public function testExtractRetryAfterKeepsFirstElementOfAsyncDuplicate(): void
+    {
+        // The Workerman/PSR-7 shape for a duplicated header: name => [first, second].
+        // The first-wins law pins element 0.
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $this->assertSame(30, $method->invoke($client, ['retry-after' => ['30', '9999']]));
+    }
+
+    // --- HTTP-date Retry-After (phlix-trakt-054, S-trakt-047) ---------------
+
+    public function testExtractRetryAfterParsesFutureHttpDate(): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $value = gmdate(\DateTimeInterface::RFC7231, time() + 120);
+        $hint = $method->invoke($client, ['Retry-After' => $value]);
+
+        $this->assertGreaterThanOrEqual(115, $hint, 'a date 120s out must yield roughly that many seconds');
+        $this->assertLessThanOrEqual(120, $hint);
+    }
+
+    public function testExtractRetryAfterClampsFarFutureHttpDateToCap(): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $value = gmdate(\DateTimeInterface::RFC7231, time() + 7200);
+
+        $this->assertSame(3600, $method->invoke($client, ['Retry-After' => $value]));
+    }
+
+    public function testExtractRetryAfterParsesHttpDateOnAsyncArrayShape(): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $value = gmdate(\DateTimeInterface::RFC7231, time() + 60);
+        $hint = $method->invoke($client, ['retry-after' => [$value, 'ignored']]);
+
+        $this->assertGreaterThanOrEqual(55, $hint);
+        $this->assertLessThanOrEqual(60, $hint);
+    }
+
+    /**
+     * Malformed dates are junk, not hints: PHP's format parser rolls a day
+     * 32 over into next month and accepts a weekday name that contradicts
+     * the date, so the strict round-trip check must refuse both.
+     *
+     * @return array<string, array{0: string}>
+     */
+    public static function malformedHttpDateProvider(): array
+    {
+        return [
+            'rolled-over day' => ['Wed, 32 Oct 2026 07:28:00 GMT'],
+            'impossible day-of-month' => ['Mon, 99 Dec 2026 07:28:00 GMT'],
+            'weekday contradicts date' => ['Mon, 21 Oct 2015 07:28:00 GMT'],
+            'trailing junk' => ['Wed, 21 Oct 2015 07:28:00 GMT later'],
+            'missing weekday' => ['21 Oct 2015 07:28:00 GMT'],
+            'non-GMT zone' => ['Wed, 21 Oct 2015 07:28:00 UTC'],
+        ];
+    }
+
+    #[DataProvider('malformedHttpDateProvider')]
+    public function testExtractRetryAfterRejectsMalformedHttpDate(string $value): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $this->assertSame(0, $method->invoke($client, ['Retry-After' => $value]), 'malformed date: ' . $value);
+    }
+
+    public function test429WithFutureHttpDateRetryAfterThrowsWithHint(): void
+    {
+        $value = gmdate(\DateTimeInterface::RFC7231, time() + 90);
+        try {
+            $this->parseResponse(429, '{"error":"rate limited"}', ['Retry-After' => $value]);
+            $this->fail('Expected TraktRateLimitException');
+        } catch (TraktRateLimitException $e) {
+            $this->assertGreaterThanOrEqual(85, $e->retryAfter, 'HTTP-date Retry-After must reach the exception as seconds');
+            $this->assertLessThanOrEqual(90, $e->retryAfter);
+        }
     }
 
     // --- success path ------------------------------------------------------

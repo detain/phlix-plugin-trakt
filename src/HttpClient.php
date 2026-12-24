@@ -487,8 +487,13 @@ class HttpClient implements HttpClientInterface
         }
 
         // Captured by the CURLOPT_HEADERFUNCTION callback below: one entry per
-        // response header line, normalised to an associative name => value map.
+        // response header line, normalised to an associative name => value
+        // map. Duplicates keep the FIRST occurrence — the curlHeaderSink()
+        // law (phlix-trakt-051, S-trakt-047) matching the async transport's
+        // array-first read in extractRetryAfter().
         $responseHeaders = [];
+        /** @var array<string, true> $seenHeaderNames Lower-cased names already recorded. */
+        $seenHeaderNames = [];
 
         // PG-144: the body arrives through a size-gated sink instead of
         // RETURNTRANSFER buffering — an overflowing answer is aborted at the
@@ -507,14 +512,12 @@ class HttpClient implements HttpClientInterface
         $options[CURLOPT_WRITEFUNCTION] = static function (mixed $ch, string $chunk) use (&$bodyState): int {
             return self::curlBodySink($bodyState, $chunk);
         };
-        $options[CURLOPT_HEADERFUNCTION] = static function (mixed $ch, string $line) use (&$responseHeaders): int {
-            $header = self::parseHeaderLine($line);
-            if ($header !== null) {
-                $responseHeaders[$header[0]] = $header[1];
-            }
+        $options[CURLOPT_HEADERFUNCTION] =
+            static function (mixed $ch, string $line) use (&$responseHeaders, &$seenHeaderNames): int {
+                self::curlHeaderSink($responseHeaders, $seenHeaderNames, $line);
 
-            return strlen($line);
-        };
+                return strlen($line);
+            };
 
         curl_setopt_array($ch, $options);
 
@@ -685,7 +688,8 @@ class HttpClient implements HttpClientInterface
      * @param string $raw Raw response body
      * @param array<string, string|int|array{0: string|int}> $headers Response
      *        headers as an associative name => value map. The cURL transport
-     *        normalises to this shape via CURLOPT_HEADERFUNCTION; the async
+     *        normalises to this shape via CURLOPT_HEADERFUNCTION (curlHeaderSink
+     *        keeps the FIRST occurrence of a duplicated header); the async
      *        transport passes through what the client's getHeaders() returns
      *        (repeated headers may be arrays — the first element is used).
      *
@@ -825,6 +829,39 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
+     * cURL header-callback sink (phlix-trakt-051, S-trakt-047): record one
+     * entry per response header line, keeping the FIRST occurrence when a
+     * peer or proxy duplicates a header. Names are matched case-
+     * insensitively (HTTP header names are case-insensitive), so a second
+     * `retry-after` after a `Retry-After` line is dropped, not overwritten.
+     * This is the law the async transport already satisfies by taking
+     * element 0 of the array-valued header map — before this sink, cURL
+     * last-wins while async first-wins, and a proxy-injected duplicate
+     * Retry-After pair steered the two transports to different hints.
+     *
+     * @param array<string, string> $responseHeaders Accumulated name => value
+     *        map, by reference.
+     * @param array<string, true> $seenNames Lower-cased names already
+     *        recorded, by reference.
+     * @param string $line A single header line as cURL delivers it
+     */
+    private static function curlHeaderSink(array &$responseHeaders, array &$seenNames, string $line): void
+    {
+        $header = self::parseHeaderLine($line);
+        if ($header === null) {
+            return;
+        }
+
+        $key = strtolower($header[0]);
+        if (isset($seenNames[$key])) {
+            return;
+        }
+
+        $seenNames[$key] = true;
+        $responseHeaders[$header[0]] = $header[1];
+    }
+
+    /**
      * Extract the Retry-After header value as an integer number of seconds.
      *
      * Accepts the two shapes headers arrive in: an associative name => value
@@ -833,17 +870,21 @@ class HttpClient implements HttpClientInterface
      * may produce) — for those the first element is used. Lookup is
      * case-insensitive, per the HTTP header-name rules.
      *
-     * Only the delay-seconds form (RFC 9110) is understood: Trakt sends
-     * seconds, so an HTTP-date Retry-After value would be non-numeric and map
-     * to 0 (retry immediately). Negative values are clamped to 0 and values
-     * above {@see self::MAX_RETRY_AFTER_SEC} to that cap (S-trakt-010): the
-     * int cast saturates at PHP_INT_MAX on an oversized header, and the
-     * window arithmetic downstream must never see a hint that overflows it.
+     * Both RFC 9110 shapes are understood: the delay-seconds form, and the
+     * HTTP-date form (phlix-trakt-054, S-trakt-047) parsed strictly via
+     * {@see self::retryAfterFromHttpDate()} and turned into the seconds
+     * between now and that instant. Before this, an HTTP-date value was
+     * non-numeric and mapped to 0 (retry immediately) — the law silently
+     * mis-honored. Trakt itself sends seconds. Negative deltas and negative
+     * delays are clamped to 0 and values above {@see self::MAX_RETRY_AFTER_SEC}
+     * to that cap (S-trakt-010): the int cast saturates at PHP_INT_MAX on an
+     * oversized header, and the window arithmetic downstream must never see a
+     * hint that overflows it.
      *
      * @param array<string, string|int|array{0: string|int}> $headers Header map
      *
      * @return int Seconds to wait before retrying; 0 when the header is
-     *              missing, non-numeric, or negative, at most the cap.
+     *              missing, unparseable, or in the past, at most the cap.
      */
     private static function extractRetryAfter(array $headers): int
     {
@@ -860,9 +901,45 @@ class HttpClient implements HttpClientInterface
                 return 0;
             }
 
-            return min(max(0, (int) trim((string) $value)), self::MAX_RETRY_AFTER_SEC);
+            $value = trim((string) $value);
+
+            if (is_numeric($value)) {
+                return min(max(0, (int) $value), self::MAX_RETRY_AFTER_SEC);
+            }
+
+            return min(max(0, self::retryAfterFromHttpDate($value)), self::MAX_RETRY_AFTER_SEC);
         }
 
         return 0;
+    }
+
+    /**
+     * HTTP-date Retry-After (RFC 9110 / IMF-fixdate) as seconds from now.
+     *
+     * Parses strictly against {@see \DateTimeInterface::RFC7231}
+     * ('Wed, 21 Oct 2015 07:28:00 GMT') and accepts only a value that
+     * round-trips back to the same bytes: PHP's format parser tolerates
+     * rolled-over days (day 32 becomes next month) and weekday names that
+     * contradict the date, and both are malformed headers, not hints —
+     * they yield 0 like any other junk. A past date is "retry now": 0.
+     *
+     * @param string $value Trimmed, already-known-non-numeric header value
+     *
+     * @return int Seconds until the instant (>= 0; past instants and parse
+     *             failures give 0). Clamping to the cap is the caller's.
+     */
+    private static function retryAfterFromHttpDate(string $value): int
+    {
+        $date = \DateTimeImmutable::createFromFormat(
+            \DateTimeInterface::RFC7231,
+            $value,
+            new \DateTimeZone('GMT')
+        );
+
+        if ($date === false || $date->format(\DateTimeInterface::RFC7231) !== $value) {
+            return 0;
+        }
+
+        return $date->getTimestamp() - time();
     }
 }
