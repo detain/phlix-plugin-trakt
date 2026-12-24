@@ -405,7 +405,8 @@ final class SymmetryRecordingSync extends TraktHistorySync
         string $profileId,
         string $mediaItemId,
         string $lastWatchedAt,
-        ?int $durationTicks
+        ?int $durationTicks,
+        ?array $existingRow = null
     ): ?bool {
         $this->lastPushProfileId = $profileId;
         $this->lastPushMediaItemId = $mediaItemId;

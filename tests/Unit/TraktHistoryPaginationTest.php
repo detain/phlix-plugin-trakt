@@ -321,9 +321,17 @@ final class TraktHistoryPaginationTest extends TraktTestCase
      * @param list<int|null> $startAts
      * @param list<array{level: string, message: string, context: array<array-key, mixed>}>|null $logs
      *        Captures warnings when given (S-trakt-018); NullLogger otherwise.
+     * @param \Phlix\Admin\SettingsRepository|null $store
+     *        S-trakt-07: the settings ledger the watermark is persisted to.
+     *        Null keeps the memory-only (S-trakt-06) posture.
      */
-    private function watermarkSync(string $username, array $pool, array &$startAts, ?array &$logs = null): TraktHistorySync
-    {
+    private function watermarkSync(
+        string $username,
+        array $pool,
+        array &$startAts,
+        ?array &$logs = null,
+        ?\Phlix\Admin\SettingsRepository $store = null
+    ): TraktHistorySync {
         $api = $this->createStub(TraktApi::class);
         $api->method('getWatchedHistory')->willReturnCallback(
             static function (string $u, string $t, int $page, int $limit, ?int $startAt = null) use ($pool, &$startAts): array {
@@ -365,7 +373,8 @@ final class TraktHistoryPaginationTest extends TraktTestCase
                 syncEnabled: true,
             ),
             $this->createMock(Connection::class),
-            $logger
+            $logger,
+            $store
         );
     }
 
@@ -654,5 +663,180 @@ final class TraktHistoryPaginationTest extends TraktTestCase
             'the next tick runs inside the window the 429 opened and must fire no page request'
         );
         $this->assertSame([null, null], $startAts);
+    }
+
+    // --- persisted watermark across a simulated restart (S-trakt-07) ---------
+
+    /**
+     * CONSEQUENCE (phlix-trakt-007, cold-restart half): the watermark lived
+     * only in a process-lifetime static, so EVERY worker restart re-paid a
+     * full history walk against the same remote entries — the cold import
+     * the finding names. With the frontier persisted to the host settings
+     * ledger, the first walk after a restart (a brand-new sync instance
+     * with an EMPTY static map, exactly what a fresh process is) must dial
+     * `start_at` at the persisted frontier instead of the full pull.
+     */
+    public function test_watermark_survives_a_simulated_restart_via_the_settings_ledger(): void
+    {
+        $ledger = new WatermarkLedgerDouble();
+        $pool = $this->watchedPool();
+        $logs = null;
+
+        // Tick 1 in "process A": full walk, then the frontier lands in the ledger.
+        $startAts = [];
+        $this->watermarkSync('restart-user', $pool, $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+        $this->assertSame([null], $startAts, 'a never-walked ledger starts with the full pull');
+
+        // Simulated restart: the static cache is gone, the ledger is not.
+        $this->resetHistoryWatermarks();
+
+        $this->watermarkSync('restart-user', $pool, $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+
+        $frontier = (new \DateTimeImmutable('2024-01-02T10:00:00Z'))->getTimestamp();
+        $this->assertSame(
+            $frontier,
+            $startAts[1],
+            'the first walk of a cold process must resume from the persisted frontier'
+        );
+        $this->assertArrayHasKey('restart-user', $ledger->document(), 'the frontier must be ledger-backed');
+    }
+
+    /**
+     * LAW: the ledger is per-username — a second connected account must not
+     * resume from another account's frontier, and one account's advance
+     * must not clobber the other's entry in the same document.
+     */
+    public function test_persisted_watermarks_are_keyed_per_username(): void
+    {
+        $ledger = new WatermarkLedgerDouble();
+        $logs = null;
+
+        $startAts = [];
+        $this->watermarkSync('acct-a', $this->watchedPool(), $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+        $this->watermarkSync('acct-b', $this->watchedPool(), $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+
+        $doc = $ledger->document();
+        $this->assertArrayHasKey('acct-a', $doc);
+        $this->assertArrayHasKey('acct-b', $doc, "account b's advance must not evict account a's frontier");
+
+        // A cold acct-a walk still resumes from its own point.
+        $this->resetHistoryWatermarks();
+        $startAts = [];
+        $this->watermarkSync('acct-a', $this->watchedPool(), $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+        $this->assertSame(
+            (new \DateTimeImmutable('2024-01-02T10:00:00Z'))->getTimestamp(),
+            $startAts[0],
+            'acct-a resumes from its own persisted frontier'
+        );
+    }
+
+    /**
+     * LAW (S-trakt-06 carried forward): a truncated walk never advances the
+     * PERSISTED frontier either — the ledger must not receive a point the
+     * walk was not trusted to pass.
+     */
+    public function test_truncated_walk_leaves_the_ledger_frontier_untouched(): void
+    {
+        $ledger = new WatermarkLedgerDouble();
+        $entry = ['movie' => ['ids' => ['tmdb' => 88]], 'watched_at' => '2024-06-01T00:00:00Z'];
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit, ?int $startAt = null) use ($entry): array {
+                if ($page === 1) {
+                    return array_fill(0, $this->pageSize(), $entry);
+                }
+
+                throw new TraktRateLimitException('limited', 42);
+            }
+        );
+
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'cap-ledger-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger(),
+            $ledger
+        );
+        $sync->syncTraktToPhlix('default');
+
+        $this->assertSame(
+            [],
+            $ledger->document(),
+            'a 429-truncated walk must not lift the persisted frontier'
+        );
+    }
+
+    /**
+     * LAW: an unreadable ledger degrades to the memory-only posture — the
+     * walk still runs (a full pull), it never dials on an untrusted point
+     * and never dies on store trouble.
+     */
+    public function test_throwing_ledger_degrades_to_a_full_pull(): void
+    {
+        $ledger = new WatermarkLedgerDouble();
+        $ledger->throwOnRead = true;
+        $logs = null;
+
+        $startAts = [];
+        $this->watermarkSync('broken-ledger-user', $this->watchedPool(), $startAts, $logs, $ledger)
+            ->syncTraktToPhlix('default');
+
+        $this->assertSame([null], $startAts, 'a store whose read throws must not steer start_at');
+    }
+}
+
+/**
+ * In-memory double of the host settings ledger for the S-trakt-07 pins:
+ * one JSON document under TraktPlugin::HISTORY_WATERMARK_KEY, the same
+ * getOverride/set contract FakeSyncStateStore pins for the pull stamp.
+ */
+final class WatermarkLedgerDouble extends \Phlix\Admin\SettingsRepository
+{
+    public bool $throwOnRead = false;
+
+    /** @var array<string, int> */
+    private array $map = [];
+
+    public function __construct()
+    {
+        parent::__construct([]);
+    }
+
+    public function getOverride(string $key): ?array
+    {
+        if ($key !== TraktPlugin::HISTORY_WATERMARK_KEY) {
+            return null;
+        }
+
+        if ($this->throwOnRead) {
+            throw new \RuntimeException('ledger read refused (unit test)');
+        }
+
+        return ['value' => $this->map, 'value_type' => 'json'];
+    }
+
+    public function set(string $key, mixed $value, string $valueType): void
+    {
+        if ($key !== TraktPlugin::HISTORY_WATERMARK_KEY) {
+            return;
+        }
+
+        /** @var array<string, int> $value */
+        $this->map = $value;
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    public function document(): array
+    {
+        return $this->map;
     }
 }

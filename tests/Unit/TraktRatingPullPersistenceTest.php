@@ -238,12 +238,14 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],  // external-id lookup
+            // S-trakt-07 (phlix-trakt-007): the existing row arrives through
+            // ONE batched watch_history IN() read, not a per-entry SELECT.
+            [array_merge($this->playingHistoryRow(), ['media_item_id' => self::MEDIA_ITEM_ID])],
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-        $watchHistory->method('getForMediaItem')->willReturn($this->playingHistoryRow());
         $watchHistory->expects($this->once())->method('updateProgress')->with(
             self::PROFILE_ID,
             self::MEDIA_ITEM_ID,
@@ -256,8 +258,11 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
 
         $this->assertSame(1, $sync->syncTraktToPhlix(self::PROFILE_ID));
 
-        // Local row duration is trusted: no metadata query may follow.
-        $this->assertCount(1, $db->getCalls());
+        // Local row duration is trusted: no metadata query may follow —
+        // the only two reads are the id batch and the row batch.
+        $calls = $db->getCalls();
+        $this->assertCount(2, $calls);
+        $this->assertStringContainsString('FROM watch_history', $calls[1]['sql']);
     }
 
     public function testHistoryEntryWithRuntimeStillCompletesItem(): void
@@ -401,12 +406,14 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => self::MEDIA_ITEM_ID, 'ext_id' => '123']],  // external-id lookup
+            // S-trakt-07 (phlix-trakt-007): the trusted local row rides the
+            // batched watch_history IN() read.
+            [array_merge($this->playingHistoryRow(), ['media_item_id' => self::MEDIA_ITEM_ID])],
         ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-        $watchHistory->method('getForMediaItem')->willReturn($this->playingHistoryRow());
         // The trusted local duration (100 s in ticks), never 0 and never a
         // wrapped cast of the corrupt remote field.
         $watchHistory->expects($this->once())->method('updateProgress')->with(
@@ -422,6 +429,8 @@ final class TraktRatingPullPersistenceTest extends TraktTestCase
         $this->assertSame(1, $sync->syncTraktToPhlix(self::PROFILE_ID));
 
         // Local row duration was trusted: no metadata query may follow.
-        $this->assertCount(1, $db->getCalls());
+        $calls = $db->getCalls();
+        $this->assertCount(2, $calls);
+        $this->assertStringContainsString('FROM watch_history', $calls[1]['sql']);
     }
 }

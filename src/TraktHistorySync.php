@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Trakt;
 
+use Phlix\Admin\SettingsRepository;
 use Phlix\Auth\WatchHistory;
 use Phlix\Media\Library\MediaItem;
 use Psr\Log\LoggerInterface;
@@ -49,19 +50,26 @@ use Psr\Log\NullLogger;
  * The seam-unchanged guard test pins that no production caller appeared
  * while this hardening sat here.
  *
- * Pull efficiency (S-trakt-06 / findings phlix-trakt-007 + phlix-trakt-013):
- * history walks request Trakt's maximum page size, a process-lifetime
+ * Pull efficiency (S-trakt-06 + S-trakt-07 / findings phlix-trakt-007 +
+ * phlix-trakt-013): history walks request Trakt's maximum page size, a
  * per-username watermark turns a steady-state tick into a `start_at`
  * delta query instead of a full re-pull, unresolved entries are counted
  * and surfaced in the tick summary instead of dropped in silence, and
- * the local-duration fallback batches its metadata reads into one query.
+ * BOTH local reads of the walk are batched — the PG-127 metadata-duration
+ * fallback (S-trakt-06) and the existing-row read pass A runs for every
+ * entry (S-trakt-07, phlix-trakt-007) each ride one bound `IN (...)` query
+ * per page-sized chunk instead of one SELECT per remote entry.
  * External-id resolution runs through the batch path only — the former
  * single-row lookup is retired (S-trakt-025), and the batch compares in
  * the JSON_UNQUOTE'd string domain, so numeric-stored and string-stored
  * metadata ids resolve identically. The
  * watermark advances past entries that failed to resolve, so an entry for
- * media added to the library later is retried at the next full pull (a
- * process restart) — the documented trade of the delta walk.
+ * media added to the library later is retried only at the next full pull —
+ * the documented trade of the delta walk. S-trakt-07 moved the watermark
+ * itself from process memory to the host settings ledger
+ * ({@see TraktPlugin::HISTORY_WATERMARK_KEY}), so a full pull now happens
+ * when no ledger has ever been written (or the store is unbound), not on
+ * every worker restart; a truncated walk still re-walks next tick.
  *
  * @package Phlix\Plugins\Scrobbler\Trakt
  * @since 1.1.0
@@ -78,10 +86,18 @@ class TraktHistorySync
      *
      * Static on purpose: {@see TraktPlugin::makeHistorySync()} hands out a
      * NEW instance for every scheduled pull, so an instance property would
-     * reset each tick and the watermark would never apply. Memory-only is
-     * the honest scope — it is lost on restart and the first walk after a
-     * restart is a full pull again, which is exactly what every walk was
-     * before this law existed.
+     * reset each tick and the watermark would never apply.
+     *
+     * S-trakt-07 (phlix-trakt-007, cold-restart half): this map is no
+     * longer the whole store. When the host binds a usable settings ledger
+     * ({@see self::$watermarkStore}) the frontier ALSO rides
+     * {@see TraktPlugin::HISTORY_WATERMARK_KEY}, so a worker restart resumes
+     * from the last trusted point instead of re-paying the full walk; this
+     * map stays as the in-process cache and as the entire store for a
+     * standalone install with no ledger (the S-trakt-06 posture). Reads take
+     * the higher of the two, writes move both — the frontier is
+     * forward-only, so a lost write costs one re-walk and never skips
+     * history.
      *
      * Keyed by username only: the watermark tracks the ONE connected Trakt
      * account's history, whichever Phlix profile row the pull writes.
@@ -102,11 +118,26 @@ class TraktHistorySync
     private bool $rateLimitTruncatedWalk = false;
 
     /**
+     * S-trakt-07 (phlix-trakt-007): the host settings ledger the history
+     * watermark is persisted to, resolved by {@see TraktPlugin} from the
+     * same shared store that carries the pull-completion stamp. Null when
+     * no usable store is bound (a standalone install, or a direct test
+     * construction): the watermark then stays process-lifetime only — the
+     * S-trakt-06 shape — and a restart re-pays the full walk.
+     */
+    private ?SettingsRepository $watermarkStore;
+
+    /**
      * @param TraktApi $api Trakt API client
      * @param WatchHistory $watchHistory Local watch history repository
      * @param TraktSettings $settings User settings
      * @param \Workerman\MySQL\Connection $db Database connection for media item lookups
      * @param LoggerInterface|null $logger Optional PSR-3 logger
+     * @param SettingsRepository|null $watermarkStore Optional host settings
+     *        ledger used to persist the history watermark across restarts
+     *        (S-trakt-07). Only the two legs the ledger contract needs —
+     *        getOverride (read) and set (write) — are ever called; a store
+     *        missing either degrades to the memory-only posture.
      */
     public function __construct(
         private readonly TraktApi $api,
@@ -114,8 +145,10 @@ class TraktHistorySync
         private readonly TraktSettings $settings,
         private readonly \Workerman\MySQL\Connection $db,
         ?LoggerInterface $logger = null,
+        ?SettingsRepository $watermarkStore = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
+        $this->watermarkStore = $watermarkStore;
     }
 
     /**
@@ -275,8 +308,14 @@ class TraktHistorySync
      *
      * S-trakt-06 (phlix-trakt-007): when this process already walked the
      * history for this username, the walk resumes from the stored watermark
-     * (`start_at`) and pulls only the delta; a cold process (or one whose
-     * last walk truncated) still performs the full pull.
+     * (`start_at`) and pulls only the delta.
+     *
+     * S-trakt-07 (phlix-trakt-007, cold-restart half): the frontier is now
+     * read from the persisted ledger first (falling back to the
+     * process-lifetime cache), so a cold process resumes where the last
+     * completed walk stopped. Only a first-ever walk — or a store that
+     * cannot be read, or a walk the last tick truncated — still performs
+     * the full pull.
      *
      * @return array<mixed> Every watched item across all pages.
      *
@@ -285,7 +324,7 @@ class TraktHistorySync
     private function fetchAllWatchedHistory(): array
     {
         $username = $this->settings->username;
-        $startAt = self::$historyWatermarks[$username] ?? null;
+        $startAt = $this->historyWatermarkFor($username);
 
         return $this->fetchAllPages(
             fn (int $page): array => $this->api->getWatchedHistory(
@@ -411,6 +450,27 @@ class TraktHistorySync
             }
         }
 
+        // S-trakt-07 (phlix-trakt-007): pass A used to ask the host
+        // repository for the local row of EVERY remote entry — up to 10,000
+        // serial `WHERE profile_id = ? AND media_item_id = ?` SELECTs
+        // before the first write, re-paid on each cold walk. All ids are
+        // known here, so the rows the read-side decisions need ride ONE
+        // bound IN (...) query per page-sized chunk, exactly like the
+        // metadata prefetch below. Items with no local row are simply
+        // absent from the map — the same null the per-entry read returned.
+        $wantedRowIds = [];
+        foreach ($resolved as $mediaItemId) {
+            if ($mediaItemId !== null) {
+                $wantedRowIds[$mediaItemId] = true;
+            }
+        }
+        $existingByItemId = [];
+        foreach (array_chunk(array_keys($wantedRowIds), self::HISTORY_PAGE_SIZE) as $chunk) {
+            foreach ($this->prefetchWatchHistoryRows($profileId, $chunk) as $id => $row) {
+                $existingByItemId[$id] = $row;
+            }
+        }
+
         // Pass A (S-trakt-06 / phlix-trakt-007): read-side decisions for every
         // entry, staging the writes. The PG-127 metadata-duration read that
         // used to run one SELECT per entry is queued here and served by ONE
@@ -456,7 +516,14 @@ class TraktHistorySync
                 }
             }
 
-            $existing = $this->watchHistory->getForMediaItem($profileId, $mediaItemId);
+            // S-trakt-07: served from the batched prefetch above — one
+            // IN (...) query per chunk replaced the per-entry SELECT. The
+            // row is the raw watch_history record; every read below goes
+            // through a typed boundary (parseProgressPercent,
+            // hasLiveWatchSession, existingRowDurationTicks) that already
+            // tolerates the driver's mixed column shapes, so the hydrated
+            // getForMediaItem() shape and this one decide identically.
+            $existing = $existingByItemId[$mediaItemId] ?? null;
 
             // PG-136: typed read boundary. The parent compared the raw mixed
             // value — under PHP 8's both-to-string rule a corrupt non-numeric
@@ -615,6 +682,13 @@ class TraktHistorySync
      * @param string $mediaItemId Media item that reached 90%+ completion
      * @param string $lastWatchedAt When the item was last watched
      * @param int|null $durationTicks Total duration
+     * @param array<mixed, mixed>|null $existingRow The caller's already-read
+     *        local row for this (profile, item), when it holds one.
+     *        S-trakt-07 (phlix-trakt-007): the stop path used to read this
+     *        row twice — once to gate the push and again here — for one
+     *        SELECT microseconds apart. A caller that just read it hands it
+     *        over; the replay path, which must see the CURRENT row on every
+     *        attempt (PLATE2 law above), passes null and keeps its own read.
      *
      * @return bool|null True when successfully pushed to Trakt; false when
      *                   the failure is transient (replay can help); null
@@ -630,7 +704,8 @@ class TraktHistorySync
         string $profileId,
         string $mediaItemId,
         string $lastWatchedAt,
-        ?int $durationTicks
+        ?int $durationTicks,
+        ?array $existingRow = null
     ): ?bool {
         if (!$this->settings->isConfigured()) {
             $this->logger->debug('Trakt history sync: plugin not configured, skipping Phlix→Trakt');
@@ -642,7 +717,12 @@ class TraktHistorySync
             return false;
         }
 
-        $existing = $this->watchHistory->getForMediaItem($profileId, $mediaItemId);
+        // S-trakt-07: one read per stop event. The caller that already
+        // loaded this row to gate the push hands it over instead of paying
+        // a second identical SELECT; the journal replay path passes null
+        // and re-reads, because its law is to judge each attempt against
+        // the CURRENT row.
+        $existing = $existingRow ?? $this->watchHistory->getForMediaItem($profileId, $mediaItemId);
         // PG-136: same typed read boundary as the pull arm (see there).
         // Non-numeric progress parses to null and the CONSERVATIVE arm
         // applies: an unknown row is not credited complete, no push.
@@ -1318,7 +1398,65 @@ class TraktHistorySync
     }
 
     /**
-     * Move the process-lifetime history watermark after a completed walk.
+     * Read the local watch-history rows for a set of media items in ONE query.
+     *
+     * S-trakt-07 (phlix-trakt-007): the pull's read-side decisions used to
+     * issue one `getForMediaItem()` SELECT per remote entry (up to 10,000
+     * serial round trips before the first write). Every id is resolved
+     * before any decision runs, so the whole set rides one bound IN (...)
+     * query per page-sized chunk — the same shape the external-id resolver
+     * and {@see self::prefetchMetadataJson()} already use.
+     *
+     * The statement mirrors the host repository's own read
+     * (`WatchHistory::getForMediaItem()`: `SELECT * FROM watch_history
+     * WHERE profile_id = ? AND media_item_id = ?`) with the id equality
+     * batched; the `idx_profile_media` unique index serves both. Rows
+     * returned here are the raw driver records rather than the host's
+     * hydrated DTO array — the pull consumes only the four columns the
+     * typed readers already coerce (progress_percent, playback_status,
+     * last_watched_at, duration_ticks), and each of those readers accepts
+     * the numeric-string shapes a driver hands back, so the two shapes
+     * decide identically. Items the profile never played stay absent, which
+     * is what a no-row query returned before.
+     *
+     * @param string $profileId Profile whose rows are read
+     * @param list<string> $mediaItemIds Unique local media item IDs
+     *
+     * @return array<string, array<mixed, mixed>> media item id => raw row
+     */
+    private function prefetchWatchHistoryRows(string $profileId, array $mediaItemIds): array
+    {
+        if ($mediaItemIds === []) {
+            return [];
+        }
+
+        $marks = implode(',', array_fill(0, count($mediaItemIds), '?'));
+        $rows = $this->db->query(
+            "SELECT * FROM watch_history WHERE profile_id = ? AND media_item_id IN ($marks)",
+            array_merge([$profileId], $mediaItemIds)
+        );
+
+        $byId = [];
+        if (!is_array($rows)) {
+            return $byId;
+        }
+
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $id = $row['media_item_id'] ?? null;
+            if (!is_string($id) || $id === '') {
+                continue;
+            }
+            $byId[$id] = $row;
+        }
+
+        return $byId;
+    }
+
+    /**
+     * Move the history watermark after a completed walk — cache and ledger.
      *
      * S-trakt-06 (phlix-trakt-007). Laws:
      * - A walk that hit (or exactly filled) the page cap did NOT see the
@@ -1333,6 +1471,13 @@ class TraktHistorySync
      *   is dropped with a warning and the newest genuine timestamp wins.
      * - The value only ever moves forward, and an empty/uncountable walk
      *   leaves the previous watermark untouched rather than clobbering it.
+     * - S-trakt-07 (phlix-trakt-007): the frontier is written to BOTH
+     *   stores — the process-lifetime cache and the host settings ledger —
+     *   and the comparison is against the higher of the two, so a sibling
+     *   worker that already advanced the ledger can never be walked
+     *   backwards by a laggard. A ledger write that fails warns and is
+     *   swallowed: the cache still holds the advance for this process, and
+     *   the worst a lost write costs is one re-walk after restart.
      *
      * @param string $username Trakt username whose walk completed
      * @param array<mixed> $history Every entry the walk returned
@@ -1348,9 +1493,106 @@ class TraktHistorySync
             return;
         }
 
-        $current = self::$historyWatermarks[$username] ?? 0;
+        $current = max(self::$historyWatermarks[$username] ?? 0, $this->readPersistedWatermarks()[$username] ?? 0);
         if ($newest > $current) {
             self::$historyWatermarks[$username] = $newest;
+            $this->persistHistoryWatermark($username, $newest);
+        }
+    }
+
+    /**
+     * The trusted frontier for one username: the persisted ledger and the
+     * process-lifetime cache, whichever is further along.
+     *
+     * S-trakt-07 (phlix-trakt-007). A cold process with a ledger resumes
+     * from the ledger; a standalone install with no ledger (or one whose
+     * read failed) falls back to the cache, which is the whole store it
+     * always had. Null when neither has ever advanced — the full pull.
+     *
+     * @param string $username Trakt username whose frontier is asked for
+     *
+     * @return int|null Unix epoch to send as `start_at`, null for a full walk.
+     */
+    private function historyWatermarkFor(string $username): ?int
+    {
+        $frontier = max(
+            self::$historyWatermarks[$username] ?? 0,
+            $this->readPersistedWatermarks()[$username] ?? 0
+        );
+
+        return $frontier > 0 ? $frontier : null;
+    }
+
+    /**
+     * Read the persisted per-username watermark map from the host ledger.
+     *
+     * Every unusable shape — no store, a store missing the read leg, no
+     * row, a non-array value, a throwing read — is the empty map, which
+     * reads as "never walked" and costs a full pull (the safe direction:
+     * a delta start point is a trust, and an untrusted one is not used).
+     * Values are filtered to positive ints; a corrupt entry cannot lift the
+     * frontier any more than a future-dated row can (S-trakt-018).
+     *
+     * @return array<string, int> username => watermark epoch
+     */
+    private function readPersistedWatermarks(): array
+    {
+        if ($this->watermarkStore === null || !method_exists($this->watermarkStore, 'getOverride')) {
+            return [];
+        }
+
+        try {
+            $row = $this->watermarkStore->getOverride(TraktPlugin::HISTORY_WATERMARK_KEY);
+        } catch (\Throwable) {
+            return [];
+        }
+
+        if (!is_array($row)) {
+            return [];
+        }
+
+        $value = $row['value'] ?? null;
+        if (!is_array($value)) {
+            return [];
+        }
+
+        $map = [];
+        foreach ($value as $username => $epoch) {
+            if (is_string($username) && $username !== '' && is_int($epoch) && $epoch > 0) {
+                $map[$username] = $epoch;
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * Write one username's frontier into the persisted watermark map.
+     *
+     * Read-modify-write over the whole map so a multi-username ledger is
+     * never clobbered down to the username that just walked. Failures warn
+     * and are swallowed — the pull already landed its rows, and losing the
+     * bookkeeping only lets a later cold walk re-read history it has
+     * already imported.
+     *
+     * @param string $username Trakt username whose frontier moved
+     * @param int $epoch The new watermark epoch
+     */
+    private function persistHistoryWatermark(string $username, int $epoch): void
+    {
+        if ($this->watermarkStore === null || !method_exists($this->watermarkStore, 'set')) {
+            return;
+        }
+
+        $map = $this->readPersistedWatermarks();
+        $map[$username] = $epoch;
+
+        try {
+            $this->watermarkStore->set(TraktPlugin::HISTORY_WATERMARK_KEY, $map, 'json');
+        } catch (\Throwable $e) {
+            $this->logger->warning('Trakt history sync: could not persist the history watermark', [
+                'error' => $e->getMessage(),
+            ]);
         }
     }
 

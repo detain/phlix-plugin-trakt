@@ -151,15 +151,17 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $api->method('getWatchedHistory')->willReturn($traktHistory);
 
         $db = new TestableConnection();
-        $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+        // S-trakt-07 (phlix-trakt-007): pass A's existing-row read is
+        // batched — the row rides the watch_history IN() prefetch, not a
+        // per-entry getForMediaItem() call.
+        $db->setResults([
+            [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+            [['media_item_id' => 'local-id-123', 'progress_percent' => 95.0]], // batched row read
+        ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-
-        // Item already at 95% (above COMPLETED_THRESHOLD of 90)
-        $watchHistory->method('getForMediaItem')
-            ->willReturn(['progress_percent' => 95.0]);
 
         // updateProgress should NOT be called since item is already complete
         $watchHistory->expects($this->never())->method('updateProgress');
@@ -194,20 +196,22 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
             $api->method('getWatchedHistory')->willReturn($traktHistory);
 
             $db = new TestableConnection();
-            $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
-
-            $watchHistory = $this->getMockBuilder(WatchHistory::class)
-                ->onlyMethods(['getForMediaItem', 'updateProgress'])
-                ->getMock();
-
-            // Sub-threshold (40%) but a live session: heartbeat 1 minute ago.
-            $watchHistory->method('getForMediaItem')
-                ->willReturn([
+            // S-trakt-07: the existing-row read is batched — the live
+            // session row rides the watch_history IN() prefetch.
+            $db->setResults([
+                [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+                [[
+                    'media_item_id' => 'local-id-123',
                     'progress_percent' => 40.0,
                     'duration_ticks' => 45000000,
                     'playback_status' => $status,
                     'last_watched_at' => (new \DateTimeImmutable('-1 minute'))->format('Y-m-d H:i:s'),
-                ]);
+                ]],
+            ]);
+
+            $watchHistory = $this->getMockBuilder(WatchHistory::class)
+                ->onlyMethods(['getForMediaItem', 'updateProgress'])
+                ->getMock();
 
             $watchHistory->expects($this->never())->method('updateProgress');
 
@@ -237,20 +241,22 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $api->method('getWatchedHistory')->willReturn($traktHistory);
 
         $db = new TestableConnection();
-        $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
-
-        $watchHistory = $this->getMockBuilder(WatchHistory::class)
-            ->onlyMethods(['getForMediaItem', 'updateProgress'])
-            ->getMock();
-
-        $watchHistory->method('getForMediaItem')
-            ->willReturn([
+        // S-trakt-07: stale in-progress row rides the batched prefetch.
+        $db->setResults([
+            [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+            [[
+                'media_item_id' => 'local-id-123',
                 'progress_percent' => 40.0,
                 'duration_ticks' => 45000000,
                 'playback_status' => WatchHistory::STATUS_PAUSED,
                 // Outside the 15-minute live window.
                 'last_watched_at' => (new \DateTimeImmutable('-2 hours'))->format('Y-m-d H:i:s'),
-            ]);
+            ]],
+        ]);
+
+        $watchHistory = $this->getMockBuilder(WatchHistory::class)
+            ->onlyMethods(['getForMediaItem', 'updateProgress'])
+            ->getMock();
 
         $watchHistory->expects($this->once())->method('updateProgress');
 
@@ -307,13 +313,18 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
             $api->method('getWatchedHistory')->willReturn($traktHistory);
 
             $db = new TestableConnection();
-            $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+            // S-trakt-07: the candidate row rides the batched watch_history
+            // prefetch — the live-guard arms must be steered through the
+            // read the pull actually performs now.
+            $db->setResults([
+                [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+                [array_merge(['media_item_id' => 'local-id-123'], $row)],
+            ]);
 
             $watchHistory = $this->getMockBuilder(WatchHistory::class)
                 ->onlyMethods(['getForMediaItem', 'updateProgress'])
                 ->getMock();
 
-            $watchHistory->method('getForMediaItem')->willReturn($row);
             $watchHistory->expects($this->once())->method('updateProgress');
 
             $sync = $this->createSync($api, $watchHistory, null, $db);
@@ -346,14 +357,15 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $api->method('getWatchedHistory')->willReturn($traktHistory);
 
         $db = new TestableConnection();
-        $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+        // S-trakt-07: the corrupt row rides the batched watch_history prefetch.
+        $db->setResults([
+            [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+            [['media_item_id' => 'local-id-123', 'progress_percent' => 'n/a', 'duration_ticks' => 0]],
+        ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-
-        $watchHistory->method('getForMediaItem')
-            ->willReturn(['progress_percent' => 'n/a', 'duration_ticks' => 0]);
 
         // The corrupt row must be repaired, not string-compared into immunity.
         $watchHistory->expects($this->once())->method('updateProgress');
@@ -655,6 +667,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => 'local-id-x', 'ext_id' => '123']], // external-id lookup
+            [], // S-trakt-07 batched existing-row read: no local rows
             // S-trakt-06: the PG-127 sizing read is a batched prefetch — one
             // `WHERE id IN (...)` query keyed by media item, not a per-entry
             // re-read (finding phlix-trakt-007's local-resolution leg).
@@ -679,13 +692,19 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $this->assertSame(1, $sync->syncTraktToPhlix('default'));
 
         $calls = $db->getCalls();
-        $this->assertCount(2, $calls);
+        $this->assertCount(3, $calls);
+        $this->assertStringContainsString(
+            'FROM watch_history WHERE profile_id = ? AND media_item_id IN (?)',
+            $calls[1]['sql'],
+            'S-trakt-07: the existing-row read must ride ONE batched IN() prefetch, not a per-entry SELECT'
+        );
+        $this->assertSame(['default', 'local-id-x'], $calls[1]['params']);
         $this->assertStringContainsString(
             'WHERE id IN (?)',
-            $calls[1]['sql'],
+            $calls[2]['sql'],
             'the metadata sizing read must ride the batched IN() prefetch, not a per-entry query'
         );
-        $this->assertSame(['local-id-x'], $calls[1]['params']);
+        $this->assertSame(['local-id-x'], $calls[2]['params']);
     }
 
     /**
@@ -707,13 +726,16 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $api->method('getWatchedHistory')->willReturn($traktHistory);
 
         $db = new TestableConnection();
-        $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]); // external-id lookup only
+        // S-trakt-07: the trusted local row arrives through the batched
+        // watch_history prefetch — one IN() query, no per-entry SELECT.
+        $db->setResults([
+            [['id' => 'local-id-123', 'ext_id' => '123']], // external-id lookup
+            [['media_item_id' => 'local-id-123', 'progress_percent' => 50.0, 'duration_ticks' => 45000000]],
+        ]);
 
         $watchHistory = $this->getMockBuilder(WatchHistory::class)
             ->onlyMethods(['getForMediaItem', 'updateProgress'])
             ->getMock();
-        $watchHistory->method('getForMediaItem')
-            ->willReturn(['progress_percent' => 50.0, 'duration_ticks' => 45000000]);
 
         $watchHistory->expects($this->once())->method('updateProgress')->with(
             'default',
@@ -726,7 +748,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $sync = $this->createSync($api, $watchHistory, null, $db);
 
         $this->assertSame(1, $sync->syncTraktToPhlix('default'));
-        $this->assertCount(1, $db->getCalls(), 'existing row duration must not trigger a metadata query');
+        $this->assertCount(2, $db->getCalls(), 'existing row duration must not trigger a metadata query');
     }
 
     /**
@@ -751,6 +773,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => 'local-id-123', 'ext_id' => '123']],
+            [], // S-trakt-07 batched existing-row read: no local rows
             [['id' => 'local-id-123', 'metadata_json' => null]], // batched prefetch row
         ]);
 
@@ -1018,6 +1041,7 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
         $db = new TestableConnection();
         $db->setResults([
             [['id' => 'dup-item', 'ext_id' => '555']], // batch pass 1 resolves both keys to one item
+            [], // S-trakt-07 batched existing-row read: no local rows
             [['id' => 'dup-item', 'metadata_json' => '{"duration_seconds":5400}']], // one prefetch
         ]);
 
@@ -1072,5 +1096,75 @@ final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
             $dedupSkips,
             'the second entry must take a logged intra-tick dedup skip arm'
         );
+    }
+
+    /**
+     * CONSEQUENCE (phlix-trakt-007, pass-A N+1): pass A used to call
+     * `getForMediaItem()` once per remote entry — up to 10,000 serial
+     * single-row SELECTs before the first write, re-paid on every cold
+     * walk. Every id is resolved before the read-side decisions run, so
+     * the existing-row read now rides ONE batched `IN (...)` query per
+     * page-sized chunk and the per-entry repository call is gone.
+     *
+     * Bound asserted on the DB double: for a full page of resolvable
+     * entries the pull issues exactly TWO media reads — the external-id
+     * batch and the watch_history batch — NOT one row-read per entry, and
+     * `getForMediaItem()` is never called at all.
+     */
+    public function testPassABatchestheExistingRowReadInsteadOfPerEntrySelects(): void
+    {
+        $size = (new \ReflectionClass(TraktHistorySync::class))->getConstant('HISTORY_PAGE_SIZE');
+        $this->assertIsInt($size);
+
+        // A SHORT page (below the page size) so the walker stops after
+        // page 1 — the read batching, not pagination, is what this pins.
+        $count = min(50, $size - 1);
+
+        // One history row per distinct entry, each resolving to its own id.
+        // `runtime` is present so no metadata prefetch is triggered — the
+        // only two media reads are id resolution and the row batch.
+        $traktHistory = [];
+        $idRows = [];
+        for ($i = 0; $i < $count; $i++) {
+            $traktHistory[] = [
+                'movie' => ['ids' => ['tmdb' => $i]],
+                'watched_at' => '2024-05-01T00:00:00Z',
+                'runtime' => 100,
+            ];
+            $idRows[] = ['id' => 'item-' . $i, 'ext_id' => (string) $i];
+        }
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+        $db = new TestableConnection();
+        $db->setResults([
+            $idRows, // external-id batch: one IN() query for the whole page
+            [],     // watch_history batch: no existing rows
+        ]);
+
+        $watchHistory = $this->getMockBuilder(WatchHistory::class)
+            ->onlyMethods(['getForMediaItem', 'updateProgress'])
+            ->getMock();
+        // The per-entry read is RETIRED on the pull path — it must not fire
+        // once, let alone $count times.
+        $watchHistory->expects($this->never())->method('getForMediaItem');
+        // Every entry has a runtime and no local row, so all get written.
+        $watchHistory->expects($this->exactly($count))->method('updateProgress');
+
+        $sync = $this->createSync($api, $watchHistory, null, $db);
+
+        $this->assertSame($count, $sync->syncTraktToPhlix('default'));
+
+        $calls = $db->getCalls();
+        $this->assertCount(
+            2,
+            $calls,
+            'a page of entries must cost TWO media reads (id batch + row batch), not one SELECT per entry'
+        );
+        $this->assertStringContainsString('FROM watch_history', $calls[1]['sql']);
+        $this->assertStringContainsString('media_item_id IN', $calls[1]['sql']);
+        // profile + every resolved id bound into the single IN() list.
+        $this->assertCount($count + 1, $calls[1]['params']);
     }
 }

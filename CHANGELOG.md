@@ -13,6 +13,34 @@ point at the introducing commits on `master`.
 
 ## [Unreleased]
 
+**S-trakt-007** — 2026-12-24 (finding trakt-007)
+
+- The cold history import stops re-paying its own N+1. Three legs of the
+  S-trakt-06 cure were left open by the finding's High rating: pass A of the
+  Trakt→Phlix pull still called `getForMediaItem()` once per remote entry —
+  up to 10,000 serial single-row SELECTs before the first write — the
+  watermark lived only in a process-lifetime static so every worker restart
+  re-pulled the entire history, and one playback stop read the same
+  watch-history row twice. Pass A's existing-row read now rides ONE batched
+  `SELECT * FROM watch_history WHERE profile_id = ? AND media_item_id IN
+  (...)` prefetch per page-sized chunk (the shape the external-id resolver
+  and the PG-127 metadata read already use), served through the same typed
+  read boundaries as before. The frontier is additionally persisted to the
+  host settings ledger under the new `trakt.history_watermarks` key (a JSON
+  map keyed by Trakt username, written only by a walk that completed
+  without truncating, read as the higher of ledger and cache so a laggard
+  worker can never walk the frontier backwards): a cold process resumes
+  from the last trusted point instead of a full re-pull, and an unreadable
+  or unbound ledger degrades to the old memory-only posture — a lost write
+  costs one re-walk, never a skipped history. The stop-path double-SELECT
+  is collapsed: the gate row in `TraktPlugin::syncToTrakt()` now rides down
+  through `pushCompletedHistory()` into `syncPhlixToTrakt()` as an optional
+  pre-read parameter, while the journal replay arm keeps its fresh read per
+  its CURRENT-row law. `TraktHistorySyncPublicMethodsTest` pins the
+  two-queries-per-page bound, `TraktHistoryPaginationTest` the restart
+  survival and per-username keying, and `TraktPluginTest` the one-read stop
+  path.
+
 Folded verbatim from the changelog bank
 (`reviews/exec/changelog-bank/phlix-plugin-trakt/`) in sorted filename order;
 sha tags name the introducing commits on `master`. S-trakt-09, S-trakt-11 and

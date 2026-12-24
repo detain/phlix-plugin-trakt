@@ -3467,6 +3467,52 @@ final class TraktPluginTest extends TraktTestCase
         $this->assertSame(1, $api->addToHistoryCalls, 'an unrecoverable credential must not be re-grinded');
     }
 
+    /**
+     * S-trakt-07 (phlix-trakt-007, stop-path half): one playback stop used
+     * to pay TWO identical watch-history SELECTs microseconds apart —
+     * `syncToTrakt()` read the row to gate the >= 90% completion, then
+     * `syncPhlixToTrakt()` re-read the SAME (profile, item) row to re-judge
+     * it. The gate read now rides down the call; one successful stop push
+     * costs exactly one read.
+     */
+    public function testStopPathCompletionPushReadsTheLocalRowOnce(): void
+    {
+        // The stop push defers inside an open 429 window; start closed so
+        // the ceremony takes the push arm, not the journal arm.
+        TraktPlugin::resetRateLimit();
+
+        $api = new PushRecoveryTraktApi();
+        $watchHistory = new CountingPushWatchHistory();
+        // A token the fake accepts on the FIRST attempt: no 401, no
+        // refresh, so the ceremony is one push and the gate read is the
+        // only row read that can happen.
+        $settings = new TraktSettings(
+            accessToken: 'rotated-access',
+            refreshToken: 'rotated-refresh',
+            expiresAt: time() + 3600,
+            username: 'testuser',
+        );
+        $plugin = $this->wirePushRecoveryPlugin($api, $settings, null, $watchHistory);
+
+        $plugin->onPlaybackStopped(new PlaybackStopped(
+            sessionId: 'sess-1',
+            userId: 'user-1',
+            mediaItemId: 'mi-1',
+            deviceId: 'dev-1',
+            finalPositionTicks: 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            reachedEnd: true,
+        ));
+        $this->assertSame(1, Timer::tick());
+
+        $this->assertSame(1, $api->addToHistoryCalls, 'the push landed on the first attempt');
+        $this->assertSame(0, $api->refreshCalls);
+        $this->assertSame(
+            1,
+            $watchHistory->reads,
+            'the stop gate and the sync layer must share ONE row read, not re-SELECT the same row twice'
+        );
+    }
+
     // ------------------------------------------------------------------
     // phlix-trakt-003 — vendored-install resolution: credentials, cipher
     // and the persistence writer must resolve WITHOUT the host config
@@ -3629,6 +3675,7 @@ final class TraktPluginTest extends TraktTestCase
         PushRecoveryTraktApi $api,
         ?TraktSettings $settings = null,
         ?CapturingLogger $logger = null,
+        ?\Phlix\Auth\WatchHistory $watchHistory = null,
     ): TraktPlugin {
         $settings ??= $this->freshSettings();
         $logger ??= new NullLogger();
@@ -3646,15 +3693,20 @@ final class TraktPluginTest extends TraktTestCase
         $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
 
         $ref = new \ReflectionClass($plugin);
-        $watchHistory = $this->createStub(\Phlix\Auth\WatchHistory::class);
-        $watchHistory->method('getForMediaItem')->willReturn([
-            'media_name' => 'Test Movie',
-            'media_type' => 'movie',
-            'metadata' => ['tmdb_id' => 42],
-            'progress_percent' => 95.0,
-            'last_watched_at' => '2024-06-15T12:00:00Z',
-            'duration_ticks' => 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
-        ]);
+        if ($watchHistory === null) {
+            // Harness default: a complete row for the pushed item. An
+            // injected stub (e.g. the S-trakt-07 read-count pin) keeps its
+            // own behavior.
+            $watchHistory = $this->createStub(\Phlix\Auth\WatchHistory::class);
+            $watchHistory->method('getForMediaItem')->willReturn([
+                'media_name' => 'Test Movie',
+                'media_type' => 'movie',
+                'metadata' => ['tmdb_id' => 42],
+                'progress_percent' => 95.0,
+                'last_watched_at' => '2024-06-15T12:00:00Z',
+                'duration_ticks' => 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+            ]);
+        }
         $watchProp = $ref->getProperty('watchHistory');
         $watchProp->setAccessible(true);
         $watchProp->setValue($plugin, $watchHistory);
@@ -4013,6 +4065,35 @@ final class PushRecoveryTraktApi extends TraktApi
         }
 
         return ['added' => ['movies' => 1]];
+    }
+}
+
+/**
+ * WatchHistory double for the S-trakt-07 stop-path pin: counts every
+ * getForMediaItem() read so a test can assert the stop gate and the sync
+ * layer share ONE row read instead of re-SELECTing the same (profile, item)
+ * row twice. Returns a completed (>= 90%) row with an external id so the
+ * push passes both the caller's completion gate and the sync layer's own
+ * re-judgement.
+ *
+ * @internal test seam
+ */
+final class CountingPushWatchHistory extends \Phlix\Auth\WatchHistory
+{
+    public int $reads = 0;
+
+    public function getForMediaItem(string $profileId, string $mediaItemId): ?array
+    {
+        $this->reads++;
+
+        return [
+            'media_name' => 'Test Movie',
+            'media_type' => 'movie',
+            'metadata' => ['tmdb_id' => 42],
+            'progress_percent' => 95.0,
+            'last_watched_at' => '2024-06-15T12:00:00Z',
+            'duration_ticks' => 1000 * \Phlix\Auth\WatchHistory::TICKS_PER_SECOND,
+        ];
     }
 }
 

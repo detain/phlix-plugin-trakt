@@ -214,6 +214,25 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const SYNC_STATE_KEY = 'trakt.sync_last_run_at';
 
     /**
+     * Ledger key for the persisted per-username history watermarks
+     * (S-trakt-07, finding phlix-trakt-007): a JSON map of Trakt username =>
+     * unix epoch, written by {@see TraktHistorySync::advanceHistoryWatermark()}
+     * after a walk that completed without truncating and read back as the
+     * `start_at` delta point of the next walk.
+     *
+     * Unlike {@see self::SYNC_STATE_KEY} this key has NO host-side
+     * counterpart: the host sweep never reads or writes it, so it is the
+     * plugin's own bookkeeping row living in the same shared store. The
+     * point of persisting it is the cold-start half of phlix-trakt-007 —
+     * before this, the frontier died with the process and every worker
+     * restart re-paid a full history walk against the same remote entries.
+     *
+     * Forward-only and advisory: a missing or unreadable row degrades to a
+     * full pull (the pre-S-trakt-07 shape), never to a wrong delta.
+     */
+    public const HISTORY_WATERMARK_KEY = 'trakt.history_watermarks';
+
+    /**
      * S-trakt-017 (finding trakt-017): absolute cap on the per-process
      * initial-delay offset folded into the periodic pull arm.
      *
@@ -3986,7 +4005,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            $outcome = $this->pushCompletedHistory($profileId, $mediaItemId, $watchedAt, $duration);
+            // S-trakt-07 (phlix-trakt-007): the gate above already read this
+            // row; hand it down instead of paying a second identical SELECT
+            // inside the sync layer.
+            $outcome = $this->pushCompletedHistory($profileId, $mediaItemId, $watchedAt, $duration, $entry);
 
             if ($outcome === null) {
                 $this->noteLocallyDoomedPush($mediaItemId);
@@ -4029,7 +4051,10 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             try {
                 // Fresh sync on CURRENT settings — the rotated token lives
                 // in $this->settings now; a cached sync would replay the
-                // dead credential the refresh just replaced.
+                // dead credential the refresh just replaced. This arm keeps
+                // its own row read (no $entry hand-down, unlike the first
+                // push): a credential refresh sits between the gate and the
+                // re-push, so the row is re-judged against CURRENT state.
                 $outcome = $this->pushCompletedHistory($profileId, $mediaItemId, $watchedAt, $duration);
 
                 if ($outcome === null) {
@@ -4071,6 +4096,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * @param string $mediaItemId Media item that completed
      * @param string $watchedAt Last-watched timestamp (string form)
      * @param int|null $durationTicks Total duration when known
+     * @param array<mixed, mixed>|null $existingRow The row the caller already
+     *     read to gate the completion. S-trakt-07 (phlix-trakt-007): the stop
+     *     path used to pay TWO identical watch-history SELECTs per event —
+     *     one here, one inside the sync layer; handing the first read down
+     *     collapses them. The journal replay arm passes null and keeps its
+     *     fresh read: its law is to judge every attempt against the CURRENT
+     *     row.
      *
      * @return bool|null Three-state outcome straight from the sync layer:
      *                   true = Trakt accepted the push; false = transient
@@ -4085,13 +4117,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         string $profileId,
         string $mediaItemId,
         string $watchedAt,
-        ?int $durationTicks
+        ?int $durationTicks,
+        ?array $existingRow = null
     ): ?bool {
         return $this->makeHistorySync()->syncPhlixToTrakt(
             $profileId,
             $mediaItemId,
             $watchedAt,
-            $durationTicks
+            $durationTicks,
+            $existingRow
         );
     }
 
@@ -4895,7 +4929,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $watchHistory,
             $this->settings,
             $db,
-            $this->logger
+            $this->logger,
+            // S-trakt-07 (phlix-trakt-007): the same shared store that
+            // carries the pull-completion stamp also persists the history
+            // watermark, so a cold worker resumes from the last trusted
+            // frontier instead of re-paying the full walk. Null when no
+            // usable store resolved — the memory-only S-trakt-06 posture.
+            $this->syncStateStore
         );
     }
 
