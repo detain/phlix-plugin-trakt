@@ -11,9 +11,9 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
@@ -24,7 +24,7 @@ use Workerman\MySQL\Connection;
  * Uses reflection to test the private findMediaItemId method with a custom DB double.
  */
 #[AllowMockObjectsWithoutExpectations]
-final class TraktHistorySyncTest extends TestCase
+final class TraktHistorySyncTest extends TraktTestCase
 {
     private function createSync(Connection $db, ?LoggerInterface $logger = null): TraktHistorySync
     {

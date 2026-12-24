@@ -7,12 +7,18 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 use PHPUnit\Framework\TestCase;
 
 /**
- * TRK-S19: every logger call in src/ starts its message with one of the four
+ * TRK-S19: every logger call in src/ starts its message with one of the
  * allowed 'Trakt <component>:' prefixes.
+ *
+ * S-trakt-062 (finding trakt-078): the 'Trakt OAuth state store:' family is
+ * not in the list any more. Its emitters died with the plugin-side state
+ * store (S-trakt-11), so keeping the entry let a re-introduced prefix pass
+ * the guard without review — the taxonomy now admits only the three live
+ * families.
  */
 final class LogPrefixTaxonomyTest extends TestCase
 {
-    private const ALLOWED = ['Trakt API:', 'Trakt history sync:', 'Trakt OAuth state store:', 'Trakt plugin:'];
+    private const ALLOWED = ['Trakt API:', 'Trakt history sync:', 'Trakt plugin:'];
 
     public function testEveryLoggerMessageCarriesAnAllowedPrefix(): void
     {

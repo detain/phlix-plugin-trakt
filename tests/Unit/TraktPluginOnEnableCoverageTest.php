@@ -12,7 +12,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use Phlix\Plugins\Scrobbler\Trakt\TokenCipher;
-use PHPUnit\Framework\TestCase;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Log\NullLogger;
 
@@ -22,7 +22,7 @@ use Psr\Log\NullLogger;
  * These tests exercise the private resolveSettingsRepository and resolveTokenCipher
  * methods indirectly through onEnable to improve code coverage.
  */
-final class TraktPluginOnEnableCoverageTest extends TestCase
+final class TraktPluginOnEnableCoverageTest extends TraktTestCase
 {
     /**
      * TRK-1 regression pin: the lazy self-wire inside syncHistoryFromTrakt()

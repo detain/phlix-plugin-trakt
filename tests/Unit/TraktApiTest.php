@@ -689,7 +689,11 @@ final class TraktApiTest extends TestCase
 
     public function testAddRatingClampsRatingToOneThroughTen(): void
     {
-        $http = new MockHttpClient([['added' => 1]]);
+        // trakt-096 (S-trakt-062): three dials, three planned responses —
+        // the loud-exhaustion fake reddens this test when the queue is
+        // shorter than the calls, which is exactly the vacuous-green class
+        // the old silent [] fallback let through.
+        $http = new MockHttpClient([['added' => 1], ['added' => 1], ['added' => 1]]);
         $api = new TraktApi($http, self::CLIENT_ID, self::CLIENT_SECRET, new NullLogger());
 
         // Test upper bound (11 should become 10)
@@ -2011,7 +2015,14 @@ final class MockHttpClient implements HttpClientInterface
     private function getNextResponse(): array
     {
         if ($this->responseIndex >= count($this->responses)) {
-            return [];
+            // trakt-096 (S-trakt-062): an exhausted queue used to answer []
+            // forever, so an over-asserting test passed vacuously on
+            // responses the real transport would never give. Fail loudly —
+            // every call must be one the test planned for.
+            throw new \RuntimeException(
+                'MockHttpClient queue exhausted after ' . $this->responseIndex
+                . ' response(s); refusing to invent an empty answer for ' . $this->lastMethod . ' ' . $this->lastUrl
+            );
         }
 
         return $this->responses[$this->responseIndex++];

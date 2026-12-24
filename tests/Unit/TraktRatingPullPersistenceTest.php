@@ -8,9 +8,9 @@ use Phlix\Auth\WatchHistory;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\TestableConnection;
 
@@ -43,7 +43,7 @@ use Workerman\MySQL\TestableConnection;
  *     runtime" to "no numeric shape that survives an int-tick cast").
  */
 #[AllowMockObjectsWithoutExpectations]
-final class TraktRatingPullPersistenceTest extends TestCase
+final class TraktRatingPullPersistenceTest extends TraktTestCase
 {
     private const PROFILE_ID = 'profile-uuid-1';
     private const USER_ID = 'user-uuid-1';

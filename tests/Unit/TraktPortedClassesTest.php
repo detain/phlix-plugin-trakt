@@ -248,6 +248,94 @@ final class TraktPortedClassesTest extends TestCase
         $this->assertSame('file-id', $result['client_id']);
     }
 
+    // --- TraktOperatorConfig::envValue() tiers (trakt-094, S-trakt-062) ----
+
+    /**
+     * The README promises all three env channels are read; before this pin
+     * only getenv() was exercised, so deleting the $_ENV/$_SERVER fallback
+     * arms of envValue() kept the suite green.
+     */
+    public function testEnvValueReadsGetenvChannel(): void
+    {
+        putenv('TRAKT_CLIENT_ID=from-getenv');
+
+        $this->assertSame('from-getenv', TraktOperatorConfig::envValue('TRAKT_CLIENT_ID'));
+    }
+
+    public function testEnvValueFallsBackToTheEnvSuperGlobal(): void
+    {
+        // getenv unset (setUp quarantines it) — only $_ENV carries the value.
+        $_ENV['TRAKT_CLIENT_ID'] = 'from-env-mirror';
+
+        $this->assertSame('from-env-mirror', TraktOperatorConfig::envValue('TRAKT_CLIENT_ID'));
+    }
+
+    public function testEnvValueFallsBackToTheServerSuperGlobal(): void
+    {
+        // Only $_SERVER carries the value — the last channel a variables_order
+        // restricted SAPI leaves populated.
+        $_SERVER['TRAKT_CLIENT_SECRET'] = 'from-server-mirror';
+
+        $this->assertSame('from-server-mirror', TraktOperatorConfig::envValue('TRAKT_CLIENT_SECRET'));
+    }
+
+    public function testGetenvWinsOverTheMirrorChannels(): void
+    {
+        // The documented precedence inside envValue(): the real process
+        // environment is consulted first, the SAPI mirrors only after it
+        // reads as unset/empty.
+        putenv('TRAKT_REDIRECT_URI=https://getenv.test/cb');
+        $_ENV['TRAKT_REDIRECT_URI'] = 'https://env-mirror.test/cb';
+        $_SERVER['TRAKT_REDIRECT_URI'] = 'https://server-mirror.test/cb';
+
+        $this->assertSame('https://getenv.test/cb', TraktOperatorConfig::envValue('TRAKT_REDIRECT_URI'));
+    }
+
+    public function testEnvValueTreatsEmptyStringAsUnsetOnEveryChannel(): void
+    {
+        // A half-populated deployment must never blank a working credential:
+        // an empty getenv() value falls through to the mirrors, and an all-
+        // empty set reads as unset (null), not as ''.
+        putenv('TRAKT_TOKEN_ENCRYPTION_KEY=');
+        $_ENV['TRAKT_TOKEN_ENCRYPTION_KEY'] = '';
+        $_SERVER['TRAKT_TOKEN_ENCRYPTION_KEY'] = '';
+
+        $this->assertNull(TraktOperatorConfig::envValue('TRAKT_TOKEN_ENCRYPTION_KEY'));
+
+        // An empty getenv() still yields to a populated mirror: unset the
+        // empty $_ENV entry (the ?? chain only skips unset, not '') and the
+        // $_SERVER value must carry the read.
+        $_SERVER['TRAKT_TOKEN_ENCRYPTION_KEY'] = 'mirror-rescues-it';
+        unset($_ENV['TRAKT_TOKEN_ENCRYPTION_KEY']);
+
+        $this->assertSame('mirror-rescues-it', TraktOperatorConfig::envValue('TRAKT_TOKEN_ENCRYPTION_KEY'));
+    }
+
+    /**
+     * NEGATIVE pin (trakt-094): TRAKT_SYNC_INTERVAL is deliberately absent
+     * from ENV_KEY_MAP — the cadence is a per-plugin setting in
+     * plugins.settings_json, not an operator env tier. A published
+     * TRAKT_SYNC_INTERVAL must change nothing applyEnv() resolves, and the
+     * name must stay out of the map.
+     */
+    public function testTraktSyncIntervalIsNeverAnOperatorConfigEnvTier(): void
+    {
+        // Baseline under the quarantined environment (setUp clears every
+        // TRAKT_* name, including TRAKT_SYNC_INTERVAL).
+        $cleared = TraktOperatorConfig::applyEnv([]);
+
+        putenv('TRAKT_SYNC_INTERVAL=45');
+        $_ENV['TRAKT_SYNC_INTERVAL'] = '45';
+        $_SERVER['TRAKT_SYNC_INTERVAL'] = '45';
+
+        $this->assertArrayNotHasKey('TRAKT_SYNC_INTERVAL', TraktOperatorConfig::ENV_KEY_MAP);
+        $this->assertSame(
+            $cleared,
+            TraktOperatorConfig::applyEnv([]),
+            'a published TRAKT_SYNC_INTERVAL must change nothing the operator config resolves',
+        );
+    }
+
     // --- TraktOperatorConfig::load() ---------------------------------------
 
     public function testLoadReturnsEmptyArrayWhenConfigFileNotFound(): void

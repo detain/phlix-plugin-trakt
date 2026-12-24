@@ -16,19 +16,19 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
 use Phlix\Plugins\Scrobbler\Trakt\SodiumTokenCipher;
 use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\RawSettingsSeam;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use Phlix\Shared\Events\Playback\PlaybackPaused;
 use Phlix\Shared\Events\Playback\PlaybackResumed;
 use Phlix\Shared\Events\Playback\PlaybackStarted;
 use Phlix\Shared\Events\Playback\PlaybackStopped;
 use Phlix\Shared\Plugin\ConfigurableInterface;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionNamedType;
 use Workerman\Timer;
 
-final class TraktPluginTest extends TestCase
+final class TraktPluginTest extends TraktTestCase
 {
     use RawSettingsSeam;
 
@@ -3584,6 +3584,10 @@ final class TraktPluginTest extends TestCase
 
     protected function setUp(): void
     {
+        // S-trakt-062: the base hook clears the static history watermark
+        // before every test (trakt-095), so no shuffled run inherits one.
+        parent::setUp();
+
         // S-trakt-051: the Workerman Timer stub now queues one-shots until an
         // explicit tick, so every test must start from a clean arm queue —
         // a leftover pending arm from another test would fire into it.
@@ -3611,6 +3615,8 @@ final class TraktPluginTest extends TestCase
         }
 
         $this->envSnapshot = [];
+
+        parent::tearDown();
     }
 
     /**

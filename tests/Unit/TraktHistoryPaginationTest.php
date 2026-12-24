@@ -10,8 +10,8 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
@@ -31,10 +31,15 @@ use Workerman\MySQL\Connection;
  * requested and how many items come back — not that a pagination helper exists.
  */
 #[AllowMockObjectsWithoutExpectations]
-final class TraktHistoryPaginationTest extends TestCase
+final class TraktHistoryPaginationTest extends TraktTestCase
 {
     protected function setUp(): void
     {
+        // S-trakt-062: the base hook clears the static history watermark
+        // around every test (trakt-095), so a shuffled run cannot inherit a
+        // frontier written by another suite.
+        parent::setUp();
+
         // The pacing law (phlix-trakt-008) reads the process-wide defer
         // window, so every walk in this file must start with it closed.
         TraktPlugin::resetRateLimit();
@@ -43,6 +48,8 @@ final class TraktHistoryPaginationTest extends TestCase
     protected function tearDown(): void
     {
         TraktPlugin::resetRateLimit();
+
+        parent::tearDown();
     }
 
     /**

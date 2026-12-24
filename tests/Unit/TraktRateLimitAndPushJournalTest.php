@@ -23,35 +23,34 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktPushJournal;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettingsRepository;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
 use Workerman\Timer;
 
 #[AllowMockObjectsWithoutExpectations]
-final class TraktRateLimitAndPushJournalTest extends TestCase
+final class TraktRateLimitAndPushJournalTest extends TraktTestCase
 {
     protected function setUp(): void
     {
+        // S-trakt-062 (trakt-095): the static history-watermark reset that
+        // used to live in this file alone is now the shared base hook, so
+        // every watermark-touching suite clears it — a shuffled run cannot
+        // inherit a frontier from another file.
+        parent::setUp();
+
         Timer::reset();
         TraktPlugin::resetRateLimit();
         TraktPushJournal::resetForTests();
-        $this->resetWatermarks();
     }
 
     protected function tearDown(): void
     {
         TraktPlugin::resetRateLimit();
         TraktPushJournal::resetForTests();
-        $this->resetWatermarks();
-    }
 
-    private function resetWatermarks(): void
-    {
-        $property = new \ReflectionProperty(TraktHistorySync::class, 'historyWatermarks');
-        $property->setAccessible(true);
-        $property->setValue(null, []);
+        parent::tearDown();
     }
 
     /**

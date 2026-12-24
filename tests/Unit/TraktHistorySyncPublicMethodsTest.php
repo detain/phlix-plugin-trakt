@@ -8,8 +8,8 @@ use Phlix\Auth\WatchHistory;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
+use Phlix\Tests\Unit\Plugins\Scrobbler\Trakt\Support\TraktTestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
 use Workerman\MySQL\TestableConnection;
@@ -18,7 +18,7 @@ use Workerman\MySQL\TestableConnection;
  * Tests for TraktHistorySync public sync methods: syncTraktToPhlix and syncPhlixToTrakt.
  */
 #[AllowMockObjectsWithoutExpectations]
-final class TraktHistorySyncPublicMethodsTest extends TestCase
+final class TraktHistorySyncPublicMethodsTest extends TraktTestCase
 {
     private function createSync(
         ?TraktApi $api = null,
