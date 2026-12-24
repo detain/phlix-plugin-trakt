@@ -14,6 +14,7 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 
 use Phlix\Auth\WatchHistory;
 use Phlix\Media\Library\MediaItem;
+use Phlix\Plugins\Scrobbler\Trakt\RemoteText;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktHistorySync;
@@ -183,6 +184,92 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
         $this->assertNotNull($context);
         $this->assertSame(42, $context['retry_after']);
         $this->assertTrue(TraktPlugin::rateLimitActive());
+    }
+
+    /**
+     * trakt-040 (SEC-005): the scrobble INFO lines carry the LOCAL media
+     * item name in their structured context, and a pathologically long
+     * title bloats every log line that ships it. Both 'submitted' sites
+     * funnel it through RemoteText::bound — same cap, same marker, same
+     * honest pass-through for an ordinary title.
+     */
+    public function testScrobbleSubmittedLogTitleIsBounded(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')->willReturn([]);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', str_repeat('x', RemoteText::MAX_MESSAGE_CHARS + 200), 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $context = $this->logContext($logs, 'info', 'Trakt plugin: scrobble start submitted');
+        $this->assertNotNull($context, 'the submitted line must still be logged');
+        $this->assertSame(
+            str_repeat('x', RemoteText::MAX_MESSAGE_CHARS) . RemoteText::MARKER,
+            $context['title'],
+            'the logged title must cross the RemoteText bound (trakt-040)'
+        );
+    }
+
+    /**
+     * trakt-040: the bound must not disturb the normal case — an honest
+     * title is logged byte-identical.
+     */
+    public function testScrobbleSubmittedLogTitleShortEnoughStaysVerbatim(): void
+    {
+        $logs = [];
+        $logger = new RateLimitTestLogger($logs);
+        $api = $this->createStub(TraktApi::class);
+        $api->method('scrobbleStart')->willReturn([]);
+
+        $plugin = $this->makePlugin($logger, $api);
+        $item = new MediaItem('mi-1', 'Pawnee Zoo', 'movie', '/tmp/x');
+
+        $method = new \ReflectionMethod(TraktPlugin::class, 'executeScrobble');
+        $method->setAccessible(true);
+        $method->invoke($plugin, 'start', $item, 50.0, 'fresh-access', $api);
+
+        $context = $this->logContext($logs, 'info', 'Trakt plugin: scrobble start submitted');
+        $this->assertNotNull($context);
+        $this->assertSame('Pawnee Zoo', $context['title']);
+    }
+
+    /**
+     * trakt-040: the after-refresh retry line carries the same bounded
+     * title. Pinned at source level because that regime needs a 401 whose
+     * recovery adopts an advanced pair (see CrossProcessRefreshRaceTest's
+     * harness) — a heavier fixture than this law deserves, while the
+     * first-attempt line above already proves the bound is what reaches
+     * the context. The comment-strip source-scan precedent is
+     * phlix-trakt-031's.
+     */
+    public function testBothScrobbleSubmittedTitleSitesAreBounded(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/TraktPlugin.php');
+
+        // Strip comments: the prose around the law NAMES the raw site it
+        // retired; only code may pin where the bound is applied.
+        $codeOnly = (string) preg_replace(
+            '#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s',
+            '',
+            $source
+        );
+
+        $this->assertSame(
+            2,
+            substr_count($codeOnly, "'title' => RemoteText::bound(\$mediaItem->name)"),
+            'both scrobble submitted log lines must bound the title (trakt-040)'
+        );
+        $this->assertStringNotContainsString(
+            "'title' => \$mediaItem->name",
+            $codeOnly,
+            'no raw local title may reach log context (trakt-040)'
+        );
     }
 
     /**

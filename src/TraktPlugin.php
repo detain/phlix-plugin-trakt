@@ -1769,7 +1769,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             $post($accessToken);
 
             $this->logger->info('Trakt plugin: scrobble ' . $action . ' submitted', [
-                'title' => $mediaItem->name,
+                // trakt-040 (SEC-005): the name is LOCAL text, but a
+                // pathologically long title bloats every log line that
+                // carries it, so it crosses the same RemoteText bound
+                // remote titles do. Short titles pass byte-identical.
+                'title' => RemoteText::bound($mediaItem->name),
                 'progress' => $progressPercent,
             ]);
         } catch (TraktAuthenticationException $e) {
@@ -1778,7 +1782,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                     $post($this->settings->accessToken ?? '');
 
                     $this->logger->info('Trakt plugin: scrobble ' . $action . ' submitted after refresh', [
-                        'title' => $mediaItem->name,
+                        // trakt-040 (SEC-005): same bound as the first-attempt
+                        // log line above.
+                        'title' => RemoteText::bound($mediaItem->name),
                         'progress' => $progressPercent,
                     ]);
                 } catch (TraktRateLimitException $retry) {

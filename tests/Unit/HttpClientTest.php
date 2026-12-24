@@ -624,6 +624,66 @@ final class HttpClientTest extends TestCase
     }
 
     /**
+     * trakt-072 (CONV-008): both transport-error concatenations must cross
+     * the RemoteText boundary. Pinned at source level because the strings
+     * being bounded are libcurl's and the vendor's own — this libcurl
+     * refuses control bytes and non-ASCII in a URL and caps curl_error()
+     * at 255 bytes, so no socket-free input can produce an over-cap or
+     * escape-bearing error text to exercise bound() end to end. The
+     * comment-strip source-scan precedent is phlix-trakt-031's.
+     */
+    public function testTransportErrorConcatenationsAreBoundedAtSource(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        // Strip comments: the prose around the law NAMES the raw
+        // concatenation (it cites the defect); only code may pin the shape.
+        $codeOnly = (string) preg_replace(
+            '#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s',
+            '',
+            $source
+        );
+
+        $this->assertSame(
+            1,
+            substr_count($codeOnly, "'HTTP error: ' . RemoteText::bound("),
+            'the async transport-error message must be bounded exactly once (trakt-072)'
+        );
+        $this->assertSame(
+            1,
+            substr_count($codeOnly, "'cURL error: ' . RemoteText::bound("),
+            'the cURL transport-error message must be bounded exactly once (trakt-072)'
+        );
+
+        // No raw concatenation may survive beside the bounded one.
+        $this->assertStringNotContainsString("'HTTP error: ' . \$message", $codeOnly);
+        $this->assertStringNotContainsString("'cURL error: ' . \$error", $codeOnly);
+    }
+
+    /**
+     * trakt-072: an honest, short transport error still passes the new
+     * boundary byte-identical — the existing 'cURL error:' pins stay true
+     * and the local prefix is never cut.
+     */
+    public function testShortCurlErrorPassesTheBoundaryUntouched(): void
+    {
+        $client = new HttpClient(timeout: 5);
+
+        try {
+            $client->get('https://127.0.0.1:1/unreachable');
+            $this->fail('Expected TraktApiException');
+        } catch (TraktApiException $e) {
+            $message = $e->getMessage();
+            $this->assertStringStartsWith('cURL error: ', $message);
+            $this->assertStringNotContainsString(RemoteText::MARKER, $message);
+            $this->assertLessThanOrEqual(
+                strlen('cURL error: ') + RemoteText::MAX_MESSAGE_CHARS + strlen(RemoteText::MARKER),
+                strlen($message)
+            );
+        }
+    }
+
+    /**
      * TRK-7: an unencodable payload (invalid UTF-8) used to go out as a
      * bodiless POST, so the failure surfaced as whatever the remote said. It
      * must now fail locally, before the handle is built: against the dead

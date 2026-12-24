@@ -7,6 +7,7 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Trakt;
 use Phlix\Common\Http\EventLoopTls;
 use Phlix\Common\Runtime\WorkerContext;
 use Phlix\Plugins\Scrobbler\Trakt\HttpClient;
+use Phlix\Plugins\Scrobbler\Trakt\RemoteText;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
@@ -489,6 +490,57 @@ final class HttpClientAsyncTest extends TestCase
             $this->fail('Expected TraktApiException');
         } catch (TraktApiException $e) {
             $this->assertStringStartsWith('HTTP error:', $e->getMessage());
+        }
+    }
+
+    /**
+     * trakt-072 (CONV-008): the transport error text is chosen by whatever
+     * answered on the wire (or by the vendor library describing it), so it
+     * crosses the RemoteText boundary before riding into the exception
+     * message — control bytes and invisibles stripped, length cut with the
+     * honest marker, and the local 'HTTP error: ' prefix kept whole.
+     */
+    public function testAsyncTransportErrorIsBoundedNotEchoedRaw(): void
+    {
+        Client::$error = new \RuntimeException("remote\x1b[31m " . str_repeat('x', 900) . "\u{202E}tail");
+
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://api.trakt.tv/unreachable');
+            $this->fail('Expected TraktApiException');
+        } catch (TraktApiException $e) {
+            $message = $e->getMessage();
+            $this->assertStringStartsWith('HTTP error: remote[31m ', $message);
+            $this->assertStringEndsWith(RemoteText::MARKER, $message);
+            $this->assertStringNotContainsString("\x1b", $message, 'ESC must not survive the transport boundary');
+            $this->assertStringNotContainsString("\u{202E}", $message, 'RLO must not survive the transport boundary');
+            // The prefix is LOCAL and never counts against the remote budget:
+            // the remote part alone is cut to MAX_MESSAGE_CHARS.
+            $remotePart = substr($message, strlen('HTTP error: '));
+            $this->assertSame(
+                RemoteText::MAX_MESSAGE_CHARS + mb_strlen(RemoteText::MARKER, 'UTF-8'),
+                mb_strlen($remotePart, 'UTF-8')
+            );
+        }
+    }
+
+    /**
+     * trakt-072: a short, honest transport error passes through the new
+     * boundary byte-identical — the existing verbatim-message pins (e.g.
+     * testAsyncTransportErrorSurfacesAsApiException) stay true.
+     */
+    public function testAsyncTransportErrorShortMessageIsUntouched(): void
+    {
+        Client::$error = new \RuntimeException('Connection refused');
+
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->get('https://api.trakt.tv/unreachable');
+            $this->fail('Expected TraktApiException');
+        } catch (TraktApiException $e) {
+            $this->assertSame('HTTP error: Connection refused', $e->getMessage());
         }
     }
 

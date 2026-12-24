@@ -380,7 +380,12 @@ class HttpClient implements HttpClientInterface
                 // used to fatal on the string cast; report their type instead.
                 $message = gettype($error);
             }
-            throw new TraktApiException('HTTP error: ' . $message);
+            // trakt-072 (CONV-008): the transport error text is chosen by
+            // whatever answered on the wire (or by the vendor library
+            // describing it), so it crosses the same RemoteText boundary
+            // the response bodies do — the local prefix stays whole and
+            // the remote part is stripped and cut.
+            throw new TraktApiException('HTTP error: ' . RemoteText::bound($message));
         }
 
         $response = $state['response'];
@@ -543,7 +548,11 @@ class HttpClient implements HttpClientInterface
         }
 
         if ($transferred === false || $error !== '') {
-            throw new TraktApiException('cURL error: ' . $error);
+            // trakt-072 (CONV-008): curl_error() text is upstream-shaped
+            // (proxy banners, DNS answers echoed by resolvers), so it
+            // crosses the RemoteText boundary like every other remote
+            // string before it rides into an exception message.
+            throw new TraktApiException('cURL error: ' . RemoteText::bound($error));
         }
 
         return $this->parseResponse((int) $httpCode, $bodyState['body'], $responseHeaders);
