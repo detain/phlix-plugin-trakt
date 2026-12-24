@@ -50,10 +50,27 @@ It subscribes to `phlix.playback.started`, `phlix.playback.paused`,
 > to re-link about every 90 days. See
 > [What a plugin install must provide for persistence](#what-a-plugin-install-must-provide-for-persistence).
 
+### Terms: account, link, connection
+
+Three words in this document name three different things and are not used
+interchangeably:
+
+- **account** — the Trakt.tv user account the server reports to: the
+  external service identity (one Trakt account can be shared by every Phlix
+  user).
+- **link** — the pairing between this Phlix server and that account: the
+  stored credential set and its lifecycle. You connect, re-link or unlink a
+  *link*; when a link dies, the account and its history upstream are
+  untouched.
+- **connection** — the state a link is in, as the admin Services page
+  labels it (**Connected** / disconnected). Prose names the label; the
+  thing itself is a link.
+
 ## Requirements
 
-Requires a Phlix server at version 1.2.4 or newer. The floor is set by the
-newest of three host-side pieces this plugin depends on:
+Requires a Phlix server at version 1.2.4 or newer. The floor is the first
+server release that carries all three host-side pieces this plugin depends
+on:
 
 - **Per-user OAuth state** — this plugin is only usable once its host has
   completed the Trakt authorization ceremony, and that ceremony runs
@@ -63,23 +80,23 @@ newest of three host-side pieces this plugin depends on:
   `user_id` column of `oauth_state_store`, added by server migration
   `110_oauth_state_store_user_id.sql`. As measured 2026-12-01 that
   migration is in **no released server tag**, so the floor sits beyond the
-  last release (1.2.3) at the first server version that can carry it.
+  last release (v1.2.3) at the first server version that can carry it.
 - **Settings metadata** — the manifest's `link` and `link_text` keys
   validate only against the host manifest schema from the `phlix-shared`
-  v0.19.0 line (server tags 1.2.1+); server 1.2.0's older schema rejects
+  v0.19.0 line (server tags v1.2.1+); server v1.2.0's older schema rejects
   them outright. The `tier` key needs the `phlix-shared` v0.43.0 line
   (commit ce6c60b), which no released server tag vendors — server v1.2.3
   still pins shared ^0.20.0 — so `tier` admission also rides on the first
-  future release (>= 1.2.4), as with migration 110.
+  future release (>= v1.2.4), as with migration 110.
 - **Host tick wiring** — the playback-cadence hooks resolve the entry
   instance (a live plugin object) through `PluginLoader::getEntryInstance`,
-  first shipped in server 1.2.3.
+  first shipped in server v1.2.3.
 
 `plugin.json.phlix_min_server_version` carries the same floor and
 `tests/Unit/TraktManifestTest.php` pins the two surfaces together. Because
 the host enforces the floor with `version_compare(Version::STRING, …)` and
 server releases currently report `1.2.3`, installs from this repository's
-master are refused on every tagged host until a >= 1.2.4 server is
+master are refused on every tagged host until a >= v1.2.4 server is
 released — that is the honest state of this dependency set, not a bug in
 the version check.
 
@@ -282,7 +299,7 @@ server's database by itself:
 ### Cross-process token-refresh lock
 
 Trakt one-time-rotates the refresh token, so two server processes that
-refresh at the same moment burn the account. The plugin therefore takes an
+refresh at the same moment burn the link. The plugin therefore takes an
 advisory `flock` before every exchange, and **fails closed**: if the lock
 cannot be opened the exchange is refused outright (an ERROR is logged and the
 rotation retries on the next call) rather than continuing unserialized.
@@ -357,8 +374,8 @@ resolver answers. A resolution failure surfaces as a transport error
 Pressing **Disconnect** on the admin Services page clears the stored
 `access_token` / `refresh_token` / `expires_at` / `username`. On the shipped
 host that write reaches **storage only** — the host stores settings without
-re-delivering them to the running plugin (finding trakt-021; see "Rate Limits
-and Scheduling"), so the resident process keeps its in-memory credential
+re-delivering them to the running plugin (finding trakt-021; see "Rate limits
+and scheduling"), so the resident process keeps its in-memory credential
 until it notices otherwise. It can notice — but only through a seam the
 shipped host does not provide: the plugin's own custody read seam
 (S-trakt-053 cure, review d23oh r1) compares what this instance holds with
@@ -436,7 +453,7 @@ by finding id in the settings copy above.
   position is never overwritten nor promoted into Recently Watched
   (finding trakt-048); every other pulled row takes the write instant.
 - **One Trakt account for every Phlix user** (finding phlix-trakt-010).
-  The connection is per server, not per user, and every history pull
+  The link is per server, not per user, and every history pull
   writes into the one default profile. To stop user B's viewing from
   scrobbling under user A's account, set the `linked_user_id` owner
   binding: while it is set, playback start/pause/resume/stop events
@@ -455,7 +472,7 @@ by finding id in the settings copy above.
   (future work), so until that lands, run this plugin where one
   shared viewing identity is acceptable — or bind it to one owner.
 
-## Rate Limits and Scheduling
+## Rate limits and scheduling
 
 Trakt throttles by request rate and answers HTTP 429 with a
 `Retry-After` hint. The plugin **consumes** it: any 429 opens a
@@ -575,7 +592,7 @@ name themselves and need no action beyond what the line already says:
 - **`operator config is missing client_id, client_secret; Trakt OAuth API
   client was not initialized`** — the plugin process has no API credentials,
   so every Trakt leg stays inert. Because the Services page reads the
-  *stored tokens*, the account can still show **Connected** while no traffic
+  *stored tokens*, the link can still show **Connected** while no traffic
   flows (estate finding phlix-trakt-003; its host-side half is tracked
   there). Save the credentials as the `trakt.client_id` /
   `trakt.client_secret` admin keys (they take precedence) or set the
@@ -601,7 +618,7 @@ name themselves and need no action beyond what the line already says:
   pulls and history pushes defer during it, queued completions replay on the
   next scheduled tick, and scrobbles are not pre-gated — one that meets the
   limiter is logged and dropped by design, its own hint extending the window
-  for everything else (see **Rate Limits and Scheduling**).
+  for everything else (see **Rate limits and scheduling**).
 - **`queued history completion dropped after repeated push failures`** — an
   ERROR: a journaled Phlix→Trakt completion has now failed
   `TraktPushJournal::MAX_ATTEMPTS` (10) replays and leaves the journal for
@@ -717,6 +734,24 @@ run-scoped review rounds cite as `review <run-label> r<round>` (e.g.
 fixlog prose, `reviews/...` path references — which stay as written: the
 fixlog and CHANGELOG are verbatim history, corrected by forward entries,
 never rewritten (S-trakt-059, findings trakt-080/081/084).
+
+### Doc style
+
+Three laws keep the prose in one voice (S-trakt-060, findings
+trakt-086/089/090/091/092/093):
+
+- **Heading case**: sentence case throughout — capitalize only the first
+  word and proper nouns. Applies to `README.md` and `AGENTS.md` alike.
+- **Version citations**: a released version is cited `vX.Y.Z` (`v1.2.3`,
+  `v0.43.0`). The one exception is a bare field value — the literal
+  `phlix_min_server_version` string and the pinned
+  "version 1.2.4 or newer" sentence `TraktManifestTest` binds to it carry
+  no prefix, because that prefix is not part of the stored value.
+- **Terms**: *account*, *link* and *connection* mean the three things the
+  [glossary above](#terms-account-link-connection) names; don't swap them.
+
+Fixlog `## Verdict` headings stay one short line: the landing SHA and any
+qualifying detail go in the body beneath, not inside the heading.
 
 ## License
 

@@ -1,6 +1,9 @@
 # M-TRAKT-09 — refreshAfterAuthFailure() bypasses the single-flight refresh gate [srphp M4] — status: LANDED
 
-## Verdict — LANDED (same fix as M-TRAKT-06; one cure closes both queue IDs — secaudit Major-1 and srphp M4 are the same defect from two personas)
+## Verdict — LANDED
+
+(same fix as M-TRAKT-06; one cure closes both queue IDs — secaudit Major-1 and
+srphp M4 are the same defect from two personas)
 
 Evidence coords from the review (head 8afbc46) re-verified live at tip 0026505: the method
 performed the exchange with no gate, while the class header (:36-40) claimed two concurrent

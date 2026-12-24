@@ -1,6 +1,8 @@
 # M-TRAKT-06 — 401-recovery refresh bypasses the single-flight rotation gate [secaudit Major-1] — status: LANDED
 
-## Verdict — LANDED (this branch's fix commit; same cure as M-TRAKT-09, see that file for the full note)
+## Verdict — LANDED
+
+(this branch's fix commit; same cure as M-TRAKT-09, see that file for the full note)
 
 VERIFY-FIRST at tip 0026505 (era d477b85/015d0ba guards + post-corpus fixes 95026cc..61831e5):
 LIVE. `refreshAfterAuthFailure()` called `$this->api->refreshAccessToken($refreshToken)`

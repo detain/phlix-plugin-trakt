@@ -1,4 +1,4 @@
-# phlix-plugin-trakt — Agent Guide
+# phlix-plugin-trakt — agent guide
 
 Trakt.tv **scrobbler plugin** for [Phlix](https://github.com/detain/phlix-server):
 scrobbles playback (start/pause/resume/stop) and syncs watch history both
@@ -134,7 +134,7 @@ CI mirrors these via `.github/workflows/test.yml`: a `phpunit` job on PHP
 - `plugin.json.version` and the CHANGELOG head release section are pinned
   equal by `TraktManifestTest` — bump both in one commit (S-trakt-19 law).
 - Tagging is an **owner-only release ritual** (estate rule). Never create
-  or push git tags from an agent lane; until `v1.6.0` is cut, the 1.6.0
+  or push git tags from an agent lane; until `v1.6.0` is cut, the v1.6.0
   line is resolvable only through the catalog dev channel.
 
 ## CI guard laws

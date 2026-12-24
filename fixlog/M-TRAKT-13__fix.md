@@ -3,7 +3,11 @@
 > Entry seeded by the S-trakt-20 documentation sweep — the citation below is
 > backfilled from this repo's git history, not a historical fixlog file.
 
-## Verdict — LANDED (35c9344ff63369b451b78850d0b31570c3315675, documented-deliberate disposition; timer half coordinated later by ccf5310febfd2fb1496564294909a7eb575f48a8 [S-trakt-02])
+## Verdict — LANDED
+
+(35c9344ff63369b451b78850d0b31570c3315675, documented-deliberate disposition;
+timer half coordinated later by ccf5310febfd2fb1496564294909a7eb575f48a8
+[S-trakt-02])
 
 `TraktRateLimitException` carries the parsed `Retry-After` hint and no plugin
 code consumes it. The commit adjudicates this as the ratified S254-era posture:

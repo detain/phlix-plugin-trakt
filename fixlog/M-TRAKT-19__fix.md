@@ -3,7 +3,11 @@
 > Entry seeded by the S-trakt-20 documentation sweep — the citation below is
 > backfilled from this repo's git history, not a historical fixlog file.
 
-## Verdict — LANDED (35c9344ff63369b451b78850d0b31570c3315675 documented the reality; ccf5310febfd2fb1496564294909a7eb575f48a8 [S-trakt-02] gated arming and ticks on the shared trakt.sync_last_run_at ledger)
+## Verdict — LANDED
+
+(35c9344ff63369b451b78850d0b31570c3315675 documented the reality;
+ccf5310febfd2fb1496564294909a7eb575f48a8 [S-trakt-02] gated arming and ticks
+on the shared trakt.sync_last_run_at ledger)
 
 A linked account could see both cadences: the plugin's periodic pull timer and
 the host's own history sweep, neither aware of the other. The first landing

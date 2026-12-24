@@ -21,7 +21,11 @@ use Psr\Log\NullLogger;
  *
  * Trakt uses a 3-state scrobble protocol (start/pause/stop) that differs
  * from Last.fm's 2-state (start/stop). This client handles:
- * - OAuth2 PKCE authentication flow
+ * - OAuth2 PKCE authentication legs — the ceremony itself (the browser
+ *   redirect, the code exchange and the token storage) runs host-side (the
+ *   server's `Phlix\Server\Http\Controllers\TraktOAuthController`); this
+ *   client only builds the authorize URL and performs the exchange the host
+ *   drives ({@see self::getAuthUrl()}, {@see self::exchangeCode()}).
  * - Token refresh requests ({@see self::refreshAccessToken()}) — the 401
  *   retry orchestration itself lives in the host plugin
  *   ({@see TraktPlugin::refreshAfterAuthFailure()}); this client never
@@ -400,6 +404,12 @@ class TraktApi
     /**
      * Build the OAuth2 PKCE authorization URL.
      *
+     * The PKCE ceremony is HOST-DRIVEN: the server's
+     * `Phlix\Server\Http\Controllers\TraktOAuthController` owns the browser
+     * redirect and the callback, and calls this builder and
+     * {@see self::exchangeCode()} to do it; the plugin never runs the
+     * ceremony itself. This method only shapes the URL.
+     *
      * The challenge is derived per RFC 7636 S256 —
      * `base64url(sha256(verifier))` — and the URL leads with the PUBLIC
      * site host {@see self::AUTHORIZE_URL}, never the API host: the historic
@@ -436,6 +446,9 @@ class TraktApi
 
     /**
      * Exchange an authorization code for access/refresh tokens.
+     *
+     * The second PKCE leg, also host-driven (see
+     * {@see self::getAuthUrl()}); the caller stores the returned pair.
      *
      * @param string $code Authorization code from OAuth callback
      * @param string $codeVerifier PKCE code verifier used in initial request

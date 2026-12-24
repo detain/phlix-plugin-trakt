@@ -1,6 +1,8 @@
 # M-TRAKT-07 — pull-sync runs with never a refresh; 401 swallowed as generic warning [secaudit Major-2] — status: LANDED
 
-## Verdict — LANDED (this branch's fix commit; same cure as M-TRAKT-11 — srphp M6 is the same defect)
+## Verdict — LANDED
+
+(this branch's fix commit; same cure as M-TRAKT-11 — srphp M6 is the same defect)
 
 VERIFY-FIRST at tip 729c722: LIVE. Neither `syncHistoryFromTrakt()` (public entry)
 nor `runScheduledSync()` (timer tick) ever consulted `ensureFreshToken()`; the tick
