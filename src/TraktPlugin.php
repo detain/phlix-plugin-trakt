@@ -165,6 +165,19 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const RATE_LIMIT_BACKOFF_FLOOR_SEC = 60;
 
     /**
+     * phlix-trakt-010 (S-trakt-010): saturating ceiling on the consumed
+     * Retry-After hint. The header is remote-sourced and untrusted: a value
+     * at or beyond PHP_INT_MAX saturates the int cast in
+     * {@see HttpClient::extractRetryAfter()}, and the old arithmetic
+     * `now + hint + floor` then overflowed into a float — assigning which to
+     * the `?int` static {@see self::$rateLimitedUntil} raised a TypeError
+     * under strict_types and killed the worker mid-tick. The defer window is
+     * now min(hint, this cap) plus the floor: the worst a hostile or broken
+     * limiter can do is park the process for one hour, not a century.
+     */
+    public const RATE_LIMIT_MAX_DEFER_SEC = 3600;
+
+    /**
      * Always an instance: the constructor coerces a null argument to
      * NullLogger (PG-002, review trakt srphp #16 — the nullable declaration
      * forced 37 dead `?->` call sites onto a property that can never be null).
@@ -3099,14 +3112,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * phlix-trakt-011: consume a 429 hint by opening (or extending) the
-     * process-wide defer window: now + max(0, retryAfter) + the floor.
-     * Called from every arm that sees a {@see TraktRateLimitException},
-     * which is where the parsed hint used to die unconsumed.
+     * process-wide defer window: now + min(max(0, retryAfter), the cap)
+     * + the floor, saturating at PHP_INT_MAX (S-trakt-010). Called from
+     * every arm that sees a {@see TraktRateLimitException}, which is where
+     * the parsed hint used to die unconsumed.
      */
     public static function noteRateLimit(int $retryAfter, ?int $now = null): void
     {
         $now ??= time();
-        $until = $now + max(0, $retryAfter) + self::RATE_LIMIT_BACKOFF_FLOOR_SEC;
+        $hint = min(max(0, $retryAfter), self::RATE_LIMIT_MAX_DEFER_SEC);
+        $window = $hint + self::RATE_LIMIT_BACKOFF_FLOOR_SEC;
+        // Saturate, never overflow: the raw sum of two sane ints is still an
+        // int, but a hostile $now (or a future widening of the cap) must not
+        // silently promote to float and TypeError on the ?int static.
+        $until = $now > PHP_INT_MAX - $window ? PHP_INT_MAX : $now + $window;
 
         if ($until > (self::$rateLimitedUntil ?? 0)) {
             self::$rateLimitedUntil = $until;

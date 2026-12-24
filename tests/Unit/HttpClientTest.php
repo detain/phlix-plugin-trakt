@@ -310,6 +310,51 @@ final class HttpClientTest extends TestCase
         $this->assertSame(0, $method->invoke($client, ['Retry-After' => '-5']));
     }
 
+    /**
+     * S-trakt-010: adversarial Retry-After shapes. Values at or beyond
+     * PHP_INT_MAX saturate the int cast, so the parse must clamp the hint to
+     * HttpClient::MAX_RETRY_AFTER_SEC; non-numeric shapes (HTTP-date, junk,
+     * empty) stay 0. On the parent the oversized rows returned the saturated
+     * PHP_INT_MAX, which overflowed the defer-window sum to float and
+     * TypeErrored the `?int` static.
+     *
+     * @return array<string, array{0: array<string, string|int|array{0: string|int}>, 1: int}>
+     */
+    public static function retryAfterFuzzProvider(): array
+    {
+        return [
+            'oversized digit string' => [['Retry-After' => '99999999999999999999'], 3600],
+            'exactly PHP_INT_MAX' => [['Retry-After' => '9223372036854775807'], 3600],
+            'one past PHP_INT_MAX' => [['Retry-After' => '9223372036854775808'], 3600],
+            'int-typed PHP_INT_MAX' => [['Retry-After' => PHP_INT_MAX], 3600],
+            'array-shaped oversized (async)' => [['retry-after' => ['99999999999999999999']], 3600],
+            'just over the cap' => [['Retry-After' => '3661'], 3600],
+            'at the cap' => [['Retry-After' => '3600'], 3600],
+            'ordinary hint' => [['Retry-After' => '42'], 42],
+            'zero' => [['Retry-After' => '0'], 0],
+            'negative oversized' => [['Retry-After' => '-99999999999999999999'], 0],
+            'http-date' => [['Retry-After' => 'Wed, 21 Oct 2015 07:28:00 GMT'], 0],
+            'exponential junk' => [['Retry-After' => '1e400'], 0],
+            'non-numeric' => [['Retry-After' => 'soon'], 0],
+            'empty' => [['Retry-After' => ''], 0],
+            'null-valued array' => [['Retry-After' => []], 0],
+        ];
+    }
+
+    #[DataProvider('retryAfterFuzzProvider')]
+    public function testExtractRetryAfterCapsOversizedAndRejectsNonNumeric(array $headers, int $expected): void
+    {
+        $client = new HttpClient(timeout: 1);
+        $method = new \ReflectionMethod($client, 'extractRetryAfter');
+        $method->setAccessible(true);
+
+        $hint = $method->invoke($client, $headers);
+
+        $this->assertIsInt($hint, 'the ?int seam must never receive a float');
+        $this->assertLessThanOrEqual(HttpClient::MAX_RETRY_AFTER_SEC, $hint);
+        $this->assertSame($expected, $hint);
+    }
+
     // --- success path ------------------------------------------------------
 
     public function testSuccessfulResponseIsDecoded(): void

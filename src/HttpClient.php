@@ -52,6 +52,15 @@ class HttpClient implements HttpClientInterface
     private const MAX_HEADER_VALUE_LENGTH = 8192;
 
     /**
+     * S-trakt-010: ceiling on a parsed Retry-After hint (seconds). The header
+     * is remote-sourced: a value at or beyond PHP_INT_MAX saturates the int
+     * cast below, and an un-capped hint then overflows the defer-window
+     * arithmetic in TraktPlugin::noteRateLimit(). One hour is the most any
+     * advertised Retry-After may defer the process.
+     */
+    public const MAX_RETRY_AFTER_SEC = 3600;
+
+    /**
      * Pooled async HTTP clients, keyed by TLS peer host.
      *
      * PG-125: the client used to be constructed per request (paying the pool
@@ -798,12 +807,15 @@ class HttpClient implements HttpClientInterface
      *
      * Only the delay-seconds form (RFC 9110) is understood: Trakt sends
      * seconds, so an HTTP-date Retry-After value would be non-numeric and map
-     * to 0 (retry immediately). Negative values are clamped to 0.
+     * to 0 (retry immediately). Negative values are clamped to 0 and values
+     * above {@see self::MAX_RETRY_AFTER_SEC} to that cap (S-trakt-010): the
+     * int cast saturates at PHP_INT_MAX on an oversized header, and the
+     * window arithmetic downstream must never see a hint that overflows it.
      *
      * @param array<string, string|int|array{0: string|int}> $headers Header map
      *
      * @return int Seconds to wait before retrying; 0 when the header is
-     *              missing, non-numeric, or negative.
+     *              missing, non-numeric, or negative, at most the cap.
      */
     private static function extractRetryAfter(array $headers): int
     {
@@ -820,7 +832,7 @@ class HttpClient implements HttpClientInterface
                 return 0;
             }
 
-            return max(0, (int) trim((string) $value));
+            return min(max(0, (int) trim((string) $value)), self::MAX_RETRY_AFTER_SEC);
         }
 
         return 0;

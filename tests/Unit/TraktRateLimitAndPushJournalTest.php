@@ -79,6 +79,37 @@ final class TraktRateLimitAndPushJournalTest extends TestCase
     }
 
     /**
+     * S-trakt-010: the consumed hint saturates. A Retry-After at or beyond
+     * PHP_INT_MAX (what the int cast yields for an oversized header) must
+     * open a window of cap + floor, and the deadline must stay an int — on
+     * the parent `now + hint + floor` overflowed to float and assigning it
+     * to the `?int` static raised TypeError under strict_types.
+     */
+    public function testNoteRateLimitCapsHintAndKeepsDeadlineInt(): void
+    {
+        TraktPlugin::noteRateLimit(PHP_INT_MAX, 1000);
+        $until = TraktPlugin::rateLimitedUntil();
+
+        $this->assertIsInt($until, 'the ?int static must never receive a float');
+        $this->assertSame(1000 + TraktPlugin::RATE_LIMIT_MAX_DEFER_SEC + TraktPlugin::RATE_LIMIT_BACKOFF_FLOOR_SEC, $until);
+
+        // A hint just over the cap lands on the same clamped window.
+        TraktPlugin::resetRateLimit();
+        TraktPlugin::noteRateLimit(TraktPlugin::RATE_LIMIT_MAX_DEFER_SEC + 61, 0);
+        $this->assertSame(
+            TraktPlugin::RATE_LIMIT_MAX_DEFER_SEC + TraktPlugin::RATE_LIMIT_BACKOFF_FLOOR_SEC,
+            TraktPlugin::rateLimitedUntil()
+        );
+
+        // A deadline pushed against PHP_INT_MAX saturates instead of
+        // promoting to float.
+        TraktPlugin::resetRateLimit();
+        TraktPlugin::noteRateLimit(3600, PHP_INT_MAX - 30);
+        $this->assertSame(PHP_INT_MAX, TraktPlugin::rateLimitedUntil());
+        $this->assertIsInt(TraktPlugin::rateLimitedUntil());
+    }
+
+    /**
      * phlix-trakt-024: an escaped \Error from the API layer is logged and
      * dropped, not rethrown, when the funnel runs inline.
      */
