@@ -244,6 +244,27 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     public const SYNC_START_JITTER_MAX_SEC = 300;
 
     /**
+     * S-trakt-009 (finding trakt-009): aggregate hrtime budget (milliseconds)
+     * for ONE scheduled-sync tick callback.
+     *
+     * On the shipped host the sole production transport is blocking cURL, so
+     * one callback used to run the ENTIRE pull (up to HISTORY_MAX_PAGES x a
+     * 15 s leg) plus a full 100-entry journal drain inline — worst case ~27
+     * minutes of frozen worker event loop, taking every other plugin and host
+     * request in that worker with it. The tick now carries one deadline
+     * (hrtime nanoseconds, monotonic) from callback entry: the page walk stops
+     * at the next page boundary once it is gone, and the journal drain yields
+     * between entries. Neither arm burns anything on the stop — the walk's
+     * watermark law keeps its place (a truncated walk never advances the
+     * frontier, and the ledger is not stamped, so the next tick resumes) and
+     * un-drained journal entries simply stay queued. The budget is checked at
+     * leg boundaries only: a blocking leg already in flight finishes within
+     * its own {@see HttpClient::$timeout} cap, so the hard worst case of one
+     * callback is this budget plus a single leg.
+     */
+    public const SCHEDULED_TICK_BUDGET_MS = 5000;
+
+    /**
      * phlix-trakt-011: every consumed HTTP 429 hint opens a defer window of
      * Retry-After plus this floor. The floor keeps a sub-second (or absent)
      * hint from becoming a hammer, and gives a sustained limiter breathing
@@ -349,6 +370,20 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * await budgets, not cadence gates like this one.
      */
     private static ?int $rateLimitedUntil = null;
+
+    /**
+     * S-trakt-009 (finding trakt-009): end of the aggregate hrtime budget
+     * (monotonic nanoseconds) for the scheduled-sync tick callback currently
+     * in flight; null while no tick runs.
+     *
+     * Process-lifetime static on purpose, the same shape as
+     * {@see self::$rateLimitedUntil}: the page walk inside
+     * {@see TraktHistorySync} and the journal drain consult it at every leg
+     * boundary, and both layers are re-built per tick. The clock is hrtime,
+     * never wall time: an NTP step must not lengthen or shorten the stall a
+     * budgeted callback can cause.
+     */
+    private static ?int $tickDeadlineNs = null;
 
     /**
      * Host container cached by onEnable() so a live settings re-save can
@@ -4208,6 +4243,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * new one. trakt-061 (S-trakt-042) guards the success/cap drops by
      * watched_at: the loop acts on a snapshot, so a stale send's forget
      * must not delete a completion that was re-queued fresher mid-flight.
+     * S-trakt-009 (finding trakt-009) adds the time law: the drain yields
+     * between entries once the tick's hrtime budget is exhausted, so the
+     * replay leg of one callback is bounded by the same budget as the pull.
      * Never throws out into the scheduled tick.
      */
     private function replayPushJournal(): void
@@ -4225,6 +4263,22 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         foreach (TraktPushJournal::entries() as $entry) {
             if (self::rateLimitActive()) {
+                return;
+            }
+
+            // S-trakt-009 (finding trakt-009): the drain yields BETWEEN
+            // entries once the tick's aggregate hrtime budget is gone — a
+            // full 100-entry journal must never hold the event loop past
+            // the budget. Nothing is burned by the yield: entries are
+            // process-lifetime and the endpoint idempotent, so the rest
+            // replays on the next tick exactly as if this one had not run.
+            if (self::tickBudgetExhausted()) {
+                $this->logger->debug(
+                    'Trakt plugin: push journal drain yielded — the tick time budget is exhausted;'
+                    . ' the remaining entries replay on the next tick',
+                    ['queued' => TraktPushJournal::count()]
+                );
+
                 return;
             }
 
@@ -4451,6 +4505,56 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // seed), and non-negative on 64-bit — the offset must never be a
         // surprise float or a negative pull-forward.
         return crc32('trakt-sync-' . $pid) % ($cap + 1);
+    }
+
+    /**
+     * S-trakt-009 (finding trakt-009): arm the aggregate hrtime budget for
+     * one scheduled-sync tick callback.
+     *
+     * Called by {@see self::runScheduledSync()} at callback entry and
+     * released by {@see self::endTickBudget()} in its finally arm, so a
+     * deadline never leaks into the next callback or into the on-demand
+     * pull entry (which runs unbudgeted: it is host-requested, not a timer
+     * callback). The walk ({@see TraktHistorySync::fetchAllPages()}) and the
+     * journal drain ({@see self::replayPushJournal()}) stop at their next leg
+     * boundary once {@see self::tickBudgetExhausted()} is true — work
+     * resumes on the next tick, it never overruns inline.
+     *
+     * @param int $budgetMs Aggregate monotonic time the callback may spend.
+     *                      A zero budget is already exhausted on the next
+     *                      check — the deterministic seam for tests to stand
+     *                      the budget down mid-walk without sleeping.
+     */
+    public static function beginTickBudget(int $budgetMs): void
+    {
+        self::$tickDeadlineNs = (int) hrtime(true) + max(0, $budgetMs) * 1000000;
+    }
+
+    /**
+     * S-trakt-009: disarm the tick budget (see {@see self::beginTickBudget()}).
+     */
+    public static function endTickBudget(): void
+    {
+        self::$tickDeadlineNs = null;
+    }
+
+    /**
+     * S-trakt-009: true while a tick callback holds its budget (armed and
+     * not yet elapsed).
+     */
+    public static function tickBudgetActive(): bool
+    {
+        return self::$tickDeadlineNs !== null;
+    }
+
+    /**
+     * S-trakt-009: true when the tick callback currently in flight has used
+     * its aggregate time. Outside a tick (no deadline armed) this is always
+     * false — the on-demand entries run unbudgeted, exactly as before.
+     */
+    public static function tickBudgetExhausted(): bool
+    {
+        return self::$tickDeadlineNs !== null && (int) hrtime(true) >= self::$tickDeadlineNs;
     }
 
     /**
@@ -4737,9 +4841,41 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * stamps either, so the next tick retries on cadence instead of
      * waiting out a full interval behind a false completion.
      *
+     * S-trakt-009 (finding trakt-009): the WHOLE callback rides one
+     * aggregate hrtime budget ({@see self::SCHEDULED_TICK_BUDGET_MS}). The
+     * page walk stops at its next page boundary and the journal drain stops
+     * at its next entry once the budget is gone — a multi-page pull plus a
+     * full 100-entry replay can no longer freeze the worker's event loop
+     * inline for the worst-case ~27 minutes; the unfinished work simply
+     * resumes on the next tick (the truncated walk never advances the
+     * watermark, the un-drained entries never leave the journal). The
+     * budget is checked at leg boundaries only, so the hard ceiling of one
+     * callback is the budget plus a single in-flight blocking leg (capped by
+     * the transport's own timeout).
+     *
      * @return void
      */
     private function runScheduledSync(): void
+    {
+        // S-trakt-009: arm the per-callback budget at entry and release it
+        // in the finally arm, so a deadline can never leak into the next
+        // callback or into the unbudgeted on-demand pull entry.
+        self::beginTickBudget(self::SCHEDULED_TICK_BUDGET_MS);
+
+        try {
+            $this->scheduledSyncTick();
+        } finally {
+            self::endTickBudget();
+        }
+    }
+
+    /**
+     * The scheduled tick body, running inside the per-callback time budget
+     * armed by {@see self::runScheduledSync()} (see there for the laws).
+     *
+     * @return void
+     */
+    private function scheduledSyncTick(): void
     {
         if ($this->watchHistory === null || $this->api === null || $this->db === null) {
             return;

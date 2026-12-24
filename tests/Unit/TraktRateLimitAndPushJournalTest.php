@@ -49,6 +49,9 @@ final class TraktRateLimitAndPushJournalTest extends TraktTestCase
     {
         TraktPlugin::resetRateLimit();
         TraktPushJournal::resetForTests();
+        // S-trakt-009: a budget armed by hand must never survive the test
+        // that armed it.
+        TraktPlugin::endTickBudget();
 
         parent::tearDown();
     }
@@ -768,6 +771,165 @@ final class TraktRateLimitAndPushJournalTest extends TraktTestCase
 
         $this->invokeRunScheduledSync($plugin);
         $this->assertSame(TraktPushJournal::MAX_ATTEMPTS + 1, $pushes);
+    }
+
+    /**
+     * S-trakt-009 (finding trakt-009): the journal drain yields BETWEEN
+     * entries once the tick's aggregate hrtime budget is exhausted. A full
+     * journal used to be replayed entirely inside one callback — the second
+     * blocking leg of the ~27-minute stall this finding names. Once the
+     * budget is gone the drain returns with every un-attempted entry still
+     * queued (nothing is burned: the endpoint is idempotent, the next tick
+     * resumes the drain).
+     */
+    public function testJournalDrainYieldsBetweenEntriesOnceBudgetIsExhausted(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        // Push 1+2 fail (they journal); push 3+4 (the later drain) succeed.
+        $plugin = $this->makeJournalPlugin($logs, $pulls, $pushes, [false, false, true, true]);
+
+        $this->invokeSyncToTrakt($plugin, 'mi-yield-a');
+        $this->invokeSyncToTrakt($plugin, 'mi-yield-b');
+        $this->assertSame(2, TraktPushJournal::count(), 'two completions journaled for replay');
+        $this->assertSame(2, $pushes, 'the two enqueue pushes ran before the drain');
+
+        // Stand the budget down to exhausted without sleeping: a zero
+        // budget is already past its deadline on the first boundary check.
+        TraktPlugin::beginTickBudget(0);
+        $this->invokeReplayPushJournal($plugin);
+
+        $this->assertSame(
+            2,
+            $pushes,
+            'an exhausted budget must stop the drain before the first entry is attempted'
+        );
+        $this->assertSame(
+            2,
+            TraktPushJournal::count(),
+            'yielding burns nothing — both entries stay queued for the next tick'
+        );
+        $this->assertNotNull($this->logContext(
+            $logs,
+            'debug',
+            'Trakt plugin: push journal drain yielded — the tick time budget is exhausted; the remaining entries replay on the next tick'
+        ), 'the yield is surfaced, not silent');
+
+        // The very next drain, budget released, does the work — the yield is
+        // a pause, never a drop.
+        TraktPlugin::endTickBudget();
+        $this->invokeReplayPushJournal($plugin);
+        $this->assertSame(4, $pushes, 'both entries replay once budget is back');
+        $this->assertSame(0, TraktPushJournal::count());
+    }
+
+    /**
+     * S-trakt-009: the scheduled tick arms its budget for the whole callback
+     * and releases it on the way out, so a deadline never leaks into the
+     * next callback or into the unbudgeted on-demand pull entry.
+     */
+    public function testScheduledTickArmsBudgetForTheCallbackAndReleasesItAfter(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $budgetActiveDuringPull = null;
+
+        $plugin = $this->makeBudgetProbePlugin($logs, $pulls, $pushes, $budgetActiveDuringPull);
+
+        $this->assertFalse(TraktPlugin::tickBudgetActive(), 'no deadline before the tick');
+
+        $this->invokeRunScheduledSync($plugin);
+
+        $this->assertTrue(
+            $budgetActiveDuringPull,
+            'the pull leg must run inside the armed tick budget'
+        );
+        $this->assertFalse(
+            TraktPlugin::tickBudgetActive(),
+            'the tick releases its budget on exit — a leaked deadline would truncate the next callback'
+        );
+    }
+
+    /**
+     * S-trakt-009: the on-demand pull entry runs UNBUDGETED — it is
+     * host-requested, not a timer callback, and must keep its full walk.
+     */
+    public function testOnDemandPullEntryRunsUnbudgeted(): void
+    {
+        $logs = [];
+        $pulls = 0;
+        $pushes = 0;
+        $budgetActiveDuringPull = null;
+
+        $plugin = $this->makeBudgetProbePlugin($logs, $pulls, $pushes, $budgetActiveDuringPull);
+
+        $plugin->syncHistoryFromTrakt(new RateLimitMapContainer([]));
+
+        $this->assertSame(1, $pulls);
+        $this->assertFalse(
+            $budgetActiveDuringPull,
+            'the on-demand entry must never arm the scheduled-tick budget'
+        );
+    }
+
+    /**
+     * A journal plugin whose pull leg reports whether a tick budget is armed
+     * while it runs, so the arm/release law can be observed from inside the
+     * callback rather than inferred from timing.
+     *
+     * @param bool|null $budgetActiveDuringPull out: TraktPlugin::tickBudgetActive()
+     *        as read from inside syncTraktToPhlix().
+     */
+    private function makeBudgetProbePlugin(
+        array &$logs,
+        int &$pulls,
+        int &$pushes,
+        ?bool &$budgetActiveDuringPull
+    ): TraktPlugin {
+        $settings = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'budget-probe-user',
+            syncEnabled: true
+        );
+
+        $plugin = new RateLimitSeamPlugin(
+            $settings,
+            new RateLimitTestLogger($logs),
+            $this->createStub(TraktApi::class)
+        );
+
+        $seam = $this->createStub(TraktHistorySync::class);
+        $seam->method('syncTraktToPhlix')
+            ->willReturnCallback(function (string $profileId) use (&$pulls, &$budgetActiveDuringPull): int {
+                $pulls++;
+                $budgetActiveDuringPull = TraktPlugin::tickBudgetActive();
+
+                return 0;
+            });
+
+        $plugin->syncSeam = $seam;
+
+        $container = new RateLimitMapContainer([
+            \Psr\Log\LoggerInterface::class => new NullLogger(),
+            WatchHistory::class => $this->createStub(WatchHistory::class),
+            Connection::class => $this->createStub(Connection::class),
+        ]);
+
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->onEnable($container);
+
+        return $plugin;
+    }
+
+    private function invokeReplayPushJournal(TraktPlugin $plugin): void
+    {
+        $method = new \ReflectionMethod(TraktPlugin::class, 'replayPushJournal');
+        $method->setAccessible(true);
+        $method->invoke($plugin);
     }
 
     /**

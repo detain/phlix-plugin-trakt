@@ -110,12 +110,14 @@ class TraktHistorySync
 
     /**
      * phlix-trakt-011: set when a page-walk was cut short by an HTTP 429.
-     * The walk's fetched pages are still processed, but the truncated walk
-     * must not advance the watermark — the next tick re-walks from the last
-     * trusted point. Per-instance (a fresh sync instance runs every tick),
-     * unlike the process-lifetime watermark map above.
+     * S-trakt-009 (finding trakt-009): also set when the tick's aggregate
+     * hrtime budget ran out mid-walk. The walk's fetched pages are still
+     * processed, but any truncated walk must not advance the watermark —
+     * the next tick re-walks from the last trusted point. Per-instance (a
+     * fresh sync instance runs every tick), unlike the process-lifetime
+     * watermark map above.
      */
-    private bool $rateLimitTruncatedWalk = false;
+    private bool $truncatedWalk = false;
 
     /**
      * S-trakt-07 (phlix-trakt-007): the host settings ledger the history
@@ -210,6 +212,14 @@ class TraktHistorySync
      * pages into a known-limited endpoint. Both arms mark the walk
      * truncated, so the watermark is kept and a later tick re-walks.
      *
+     * Time budget (S-trakt-009 / finding trakt-009): the tick's aggregate
+     * hrtime deadline ({@see TraktPlugin::tickBudgetExhausted()}) is
+     * consulted at the SAME boundary. A walk that runs out of time stops
+     * with the pages kept and marks itself truncated — the budget is what
+     * chunks the walk across ticks, so a long history resumes page by page
+     * instead of freezing the worker event loop inline. Outside a scheduled
+     * tick no deadline is armed and the walk runs to its page cap as before.
+     *
      * @param callable(int): array<mixed> $fetchPage Receives the 1-based
      *        page number, returns that page's items.
      * @param string $what Label woven into the cap warning ("history",
@@ -226,13 +236,37 @@ class TraktHistorySync
         $all = [];
 
         for ($page = 1; $page <= self::HISTORY_MAX_PAGES; $page++) {
+            // S-trakt-009 (finding trakt-009): the tick's aggregate hrtime
+            // budget is consulted at EVERY page boundary alongside the
+            // limiter. A walk that runs out of time stops with the pages
+            // kept and marks itself truncated, so the watermark is kept and
+            // the un-fetched tail re-walks on the next tick — the chunked
+            // walk resumes by cadence, it never overruns inline. Checked
+            // only while a tick holds a deadline: the on-demand entries run
+            // unbudgeted exactly as before.
+            if (TraktPlugin::tickBudgetExhausted()) {
+                $this->truncatedWalk = true;
+
+                $this->logger->warning(
+                    'Trakt history sync: tick time budget exhausted mid-'
+                    . $what . ' walk; stopping before page ' . $page,
+                    [
+                        'budget_ms' => TraktPlugin::SCHEDULED_TICK_BUDGET_MS,
+                        'pages_fetched' => $page - 1,
+                        'items_kept' => count($all),
+                    ]
+                );
+
+                break;
+            }
+
             // phlix-trakt-008: honour Retry-After before page N+1 — the
             // limiter is consulted mid-walk, not only at the tick entry.
             // An open window stops the walk with the pages kept; marking
             // it truncated keeps the watermark at its last trusted point
             // so a later tick re-walks the un-fetched tail.
             if (TraktPlugin::rateLimitActive()) {
-                $this->rateLimitTruncatedWalk = true;
+                $this->truncatedWalk = true;
 
                 $this->logger->warning(
                     'Trakt history sync: rate-limit window active mid-'
@@ -258,7 +292,7 @@ class TraktHistorySync
                 // the loop-top check above stops before page N+1, so the
                 // remaining pages are never burst into the limiter.
                 TraktPlugin::noteRateLimit($e->retryAfter);
-                $this->rateLimitTruncatedWalk = true;
+                $this->truncatedWalk = true;
 
                 $this->logger->warning(
                     'Trakt history sync: rate limited mid-' . $what . ' walk; keeping the fetched pages',
@@ -638,7 +672,9 @@ class TraktHistorySync
         // phlix-trakt-011: a walk cut short by an HTTP 429 is a truncated
         // walk — the kept pages are processed, but next tick re-walks from
         // the last trusted point instead of skipping the un-fetched tail.
-        if (!$this->rateLimitTruncatedWalk) {
+        // S-trakt-009: a walk stopped by the tick's time budget is the same
+        // truncated class — the budget is what chunks the walk across ticks.
+        if (!$this->truncatedWalk) {
             $this->advanceHistoryWatermark($this->settings->username, $history);
         }
 

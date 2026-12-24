@@ -48,6 +48,9 @@ final class TraktHistoryPaginationTest extends TraktTestCase
     protected function tearDown(): void
     {
         TraktPlugin::resetRateLimit();
+        // S-trakt-009: a budget armed by hand must never survive the test
+        // that armed it — a leaked deadline truncates every later walk.
+        TraktPlugin::endTickBudget();
 
         parent::tearDown();
     }
@@ -663,6 +666,161 @@ final class TraktHistoryPaginationTest extends TraktTestCase
             'the next tick runs inside the window the 429 opened and must fire no page request'
         );
         $this->assertSame([null, null], $startAts);
+    }
+
+    // --- tick time budget (finding trakt-009 / S-trakt-009) ------------------
+
+    /**
+     * CONSEQUENCE: the tick callback used to run the whole page walk inline
+     * with no aggregate time budget — worst case 10 pages x a 15 s blocking
+     * leg freezing the worker event loop. With the budget, a walk that
+     * starts past its deadline fires no page request at all: the work
+     * resumes on the next tick instead of overrunning inline.
+     */
+    public function test_walk_started_past_the_tick_budget_fires_no_page_request(): void
+    {
+        $calls = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit) use (&$calls): array {
+                $calls++;
+
+                return $this->fullPage();
+            }
+        );
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'budget-window-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        // A zero budget is exhausted on the very first boundary check.
+        TraktPlugin::beginTickBudget(0);
+
+        $this->assertSame([], $this->fetchAll($sync));
+        $this->assertSame(
+            0,
+            $calls,
+            'an exhausted tick budget must stop the walk before page 1 — inline overrun is the defect this budget exists to stop'
+        );
+    }
+
+    /**
+     * CONSEQUENCE: a walk that runs out of time mid-walk stops at the next
+     * page boundary with the pages it fetched kept, instead of spending the
+     * remaining legs inline. The un-fetched tail re-walks on a later tick.
+     */
+    public function test_mid_walk_budget_exhaustion_stops_before_the_next_page_and_keeps_the_pages(): void
+    {
+        $calls = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit) use (&$calls): array {
+                $calls++;
+                if ($page === 1) {
+                    // Spend past the armed deadline inside page 1's leg, so
+                    // the boundary check before page 2 is what stops the walk.
+                    $spent = (int) hrtime(true);
+                    while ((int) hrtime(true) - $spent < 5_000_000) {
+                    }
+
+                    return $this->fullPage();
+                }
+
+                return array_fill(0, 3, ['movie' => ['ids' => ['trakt' => 1]]]);
+            }
+        );
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'budget-midwalk-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        TraktPlugin::beginTickBudget(1);
+
+        $all = $this->fetchAll($sync);
+
+        $this->assertSame(
+            1,
+            $calls,
+            'the walk must stop at the page boundary once the budget is gone; firing page 2 is the inline overrun this law forbids'
+        );
+        $this->assertCount($this->pageSize(), $all, 'pages fetched before the deadline are kept');
+    }
+
+    /**
+     * LAW: a budget-truncated walk has no known frontier — the tail was
+     * never seen. It must not advance the watermark, exactly like the 429
+     * class, so the next tick re-walks from the last trusted point instead
+     * of skipping the un-imported remainder forever.
+     */
+    public function test_budget_truncated_walk_does_not_advance_the_watermark(): void
+    {
+        $entry = ['movie' => ['ids' => ['tmdb' => 91]], 'watched_at' => '2024-07-07T07:07:07Z'];
+        $calls = 0;
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturnCallback(
+            function (string $u, string $t, int $page, int $limit) use (&$calls, $entry): array {
+                $calls++;
+                if ($page === 1) {
+                    $spent = (int) hrtime(true);
+                    while ((int) hrtime(true) - $spent < 5_000_000) {
+                    }
+
+                    return array_fill(0, $this->pageSize(), $entry);
+                }
+
+                return [];
+            }
+        );
+        $sync = new TraktHistorySync(
+            $api,
+            $this->createMock(WatchHistory::class),
+            new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'budget-wm-user', syncEnabled: true),
+            $this->createMock(Connection::class),
+            new NullLogger()
+        );
+
+        TraktPlugin::beginTickBudget(1);
+        $sync->syncTraktToPhlix('default');
+
+        $this->assertSame(1, $calls, 'the walk stops at the boundary after the budget is spent');
+
+        $property = new \ReflectionProperty(TraktHistorySync::class, 'historyWatermarks');
+        $property->setAccessible(true);
+        $this->assertArrayNotHasKey(
+            'budget-wm-user',
+            $property->getValue(),
+            'a budget-truncated walk must leave the watermark at its last trusted point'
+        );
+    }
+
+    /**
+     * LAW: the budget is a scheduled-tick instrument only. Outside a tick no
+     * deadline is armed, and the walk runs to its normal stop laws — the
+     * on-demand pull entry must not start truncating walks it never budgeted.
+     */
+    public function test_walk_outside_a_tick_is_unbudgeted_and_runs_to_completion(): void
+    {
+        $this->assertFalse(TraktPlugin::tickBudgetActive(), 'no deadline is armed outside a tick');
+        $this->assertFalse(TraktPlugin::tickBudgetExhausted(), 'an unarmed budget is never exhausted');
+
+        $pages = [
+            $this->fullPage(),
+            array_fill(0, 4, ['movie' => ['ids' => ['trakt' => 5]]]),
+        ];
+
+        $sync = $this->syncWithPages($pages);
+
+        $this->assertCount(
+            $this->pageSize() + 4,
+            $this->fetchAll($sync),
+            'an unarmed walk keeps the pre-budget stop laws: page to the short page'
+        );
     }
 
     // --- persisted watermark across a simulated restart (S-trakt-07) ---------

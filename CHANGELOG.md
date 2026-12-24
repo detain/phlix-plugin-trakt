@@ -13,6 +13,33 @@ point at the introducing commits on `master`.
 
 ## [Unreleased]
 
+**S-trakt-009** — 2026-12-24 (finding trakt-009)
+
+- The scheduled sync tick can no longer freeze the worker event loop. One
+  timer callback used to run the ENTIRE page walk (up to 10 pages x a 15 s
+  blocking cURL leg) plus a full 100-entry journal drain inline — worst case
+  ~27 minutes with every other plugin and host request in that worker parked
+  behind it. The callback now carries one aggregate hrtime budget
+  (`TraktPlugin::SCHEDULED_TICK_BUDGET_MS`, 5 s, monotonic, armed at entry
+  and released in a `finally` arm so no deadline leaks into the next
+  callback or into the unbudgeted on-demand pull entry): the page walk
+  consults it at EVERY page boundary alongside the rate-limit window and
+  stops with the pages kept, and the journal drain yields BETWEEN entries.
+  Neither arm burns anything on the stop — a budget-truncated walk is the
+  same truncated class the 429 cure defined (the watermark stays at its last
+  trusted point, so the un-fetched tail re-walks on the next tick; the
+  ledger is not stamped; un-drained journal entries simply stay queued and
+  replay behind the next budget). The budget is checked at leg boundaries
+  only, so the hard ceiling of one callback is now the budget plus a single
+  in-flight leg (itself capped by the transport timeout) instead of the full
+  walk. The scheduled arm's per-process jitter (S-trakt-017) is unchanged.
+  `TraktHistoryPaginationTest` pins the walk legs (no request when the
+  budget is already gone, stop at the boundary mid-walk with pages kept, no
+  watermark advance over a budget-truncated walk, unbudgeted outside a
+  tick); `TraktRateLimitAndPushJournalTest` pins the drain yield, the
+  arm/release lifecycle of one callback and the on-demand entry's unbudgeted
+  posture.
+
 **S-trakt-007** — 2026-12-24 (finding trakt-007)
 
 - The cold history import stops re-paying its own N+1. Three legs of the
