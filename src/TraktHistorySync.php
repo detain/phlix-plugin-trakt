@@ -21,7 +21,8 @@ use Psr\Log\NullLogger;
  *
  * - Trakt→Phlix: Pulls Trakt watched history on schedule and writes local
  *   WatchHistory rows: new items, plus existing sub-threshold items, which
- *   are overwritten with a completed row (existing ≥ 90% rows are kept).
+ *   are overwritten with a completed row (existing ≥ 90% rows and items
+ *   with a live in-progress session are kept).
  *   Completed rows are sized from the Trakt entry runtime when present,
  *   else from local history/metadata duration (PG-127); only when neither
  *   side has one is the entry skipped to preserve local state.
@@ -122,6 +123,20 @@ class TraktHistorySync
      * forever inside a resident Workerman worker.
      */
     private const HISTORY_MAX_PAGES = 10;
+
+    /**
+     * trakt-048 (S-trakt-044): a local watch-history row in playing/paused
+     * status whose `last_watched_at` heartbeat falls inside this window is
+     * a LIVE session and is skipped by the Trakt→Phlix pull. The host
+     * stamps that column with the row's write instant (ON UPDATE
+     * CURRENT_TIMESTAMP), so the freshest progress write is the heartbeat
+     * this seam can see. 15 minutes sits comfortably above any real
+     * progress-report cadence: a false "live" costs at most that row's
+     * import until the next full pull (the watermark walks past it in the
+     * meantime), while a false "not live" is the clobber this guard exists
+     * to stop — so the read is deliberately generous.
+     */
+    private const LIVE_SESSION_WINDOW_SECONDS = 900;
 
     /**
      * Walk ONE paginated Trakt list endpoint to completion (PG-133).
@@ -307,11 +322,18 @@ class TraktHistorySync
      * Conflict policy (PG-004: folded here from an orphaned block that used
      * to float above HISTORY_PAGE_SIZE — one method, one contract): there is
      * no timestamp comparison. A local entry already at ≥ 90% completion
-     * always wins (skipped); a local entry below that threshold is
-     * overwritten unconditionally with a completed Trakt row regardless of
-     * when either side was watched. The parsed `watchedAt` is log context
-     * only. (A true "last-write-wins by watchedAt" merge is NOT implemented;
-     * shipping one would be a behavior change, not a correction of prose.)
+     * always wins (skipped), and so does an entry with a LIVE in-progress
+     * session — a playing/paused row whose last_watched_at heartbeat is
+     * inside {@see self::LIVE_SESSION_WINDOW_SECONDS} (trakt-048 /
+     * S-trakt-044): "below threshold" used to include the resume position
+     * of a session being watched right now, and the write-instant
+     * completion stamped below both clobbered that position and promoted
+     * the still-playing item into Recently Watched. A local entry below the
+     * threshold WITHOUT a fresh heartbeat is overwritten unconditionally
+     * with a completed Trakt row regardless of when either side was
+     * watched. The parsed `watchedAt` is log context only. (A true
+     * "last-write-wins by watchedAt" merge is NOT implemented; shipping one
+     * would be a behavior change, not a correction of prose.)
      *
      * Chronology disclosure (finding phlix-trakt-009): the host watch-history
      * write seam {@see WatchHistory::updateProgress()} accepts no event
@@ -437,6 +459,19 @@ class TraktHistorySync
                     'media_item_id' => $mediaItemId,
                     'progress' => $existingProgress,
                 ]);
+                continue;
+            }
+
+            // trakt-048 (S-trakt-044): a live in-progress session outranks
+            // the remote completion. Writing over it would clobber the
+            // resume position the viewer is using right now and stamp the
+            // row at the import instant, promoting a still-playing item
+            // into Recently Watched.
+            if ($this->hasLiveWatchSession($existing)) {
+                $this->logger->debug(
+                    'Trakt history sync: item has a live in-progress session, skipping',
+                    ['media_item_id' => $mediaItemId]
+                );
                 continue;
             }
 
@@ -868,6 +903,51 @@ class TraktHistorySync
         }
 
         return null;
+    }
+
+    /**
+     * Decide whether a local watch-history row is a live in-progress
+     * session the pull must not touch (trakt-048 / S-trakt-044).
+     *
+     * The row must carry a playing/paused status AND a `last_watched_at`
+     * heartbeat inside {@see self::LIVE_SESSION_WINDOW_SECONDS}. Anything
+     * unreadable — no row, absent/non-string status, absent or
+     * unparseable stamp — answers false, the pre-existing import behavior:
+     * the guard protects only a session the row positively shows to be
+     * live, and never blocks an import on a guess (same conservative-read
+     * law as {@see self::parseProgressPercent()} above, applied to the
+     * other side of the conflict).
+     *
+     * @param array<mixed, mixed>|null $existing Local row from getForMediaItem()
+     *
+     * @return bool True when the row is a live session the pull must skip.
+     */
+    private function hasLiveWatchSession(?array $existing): bool
+    {
+        if ($existing === null) {
+            return false;
+        }
+
+        $status = $existing['playback_status'] ?? null;
+        if (
+            !is_string($status)
+            || ($status !== WatchHistory::STATUS_PLAYING && $status !== WatchHistory::STATUS_PAUSED)
+        ) {
+            return false;
+        }
+
+        $lastWatchedAt = $existing['last_watched_at'] ?? null;
+        if (!is_string($lastWatchedAt) || $lastWatchedAt === '') {
+            return false;
+        }
+
+        try {
+            $heartbeat = new \DateTimeImmutable($lastWatchedAt);
+        } catch (\Exception $e) {
+            return false;
+        }
+
+        return $heartbeat->getTimestamp() >= time() - self::LIVE_SESSION_WINDOW_SECONDS;
     }
 
     /**

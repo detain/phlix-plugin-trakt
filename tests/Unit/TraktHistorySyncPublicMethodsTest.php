@@ -172,7 +172,158 @@ final class TraktHistorySyncPublicMethodsTest extends TestCase
     }
 
     /**
-     * PG-136 (review trakt__srphp m13): the guard compared the host row's
+     * trakt-048 (S-trakt-044): "below 90%" used to include the resume
+     * position of a session being watched RIGHT NOW — the pull overwrote
+     * it with a completed row and stamped the import instant, promoting a
+     * still-playing item into Recently Watched. A local row in
+     * playing/paused status with a fresh last_watched_at heartbeat is a
+     * live session and the item is skipped outright.
+     */
+    public function testSyncTraktToPhlixSkipsItemWithFreshWatchHeartbeat(): void
+    {
+        foreach ([WatchHistory::STATUS_PLAYING, WatchHistory::STATUS_PAUSED] as $status) {
+            $traktHistory = [
+                [
+                    'movie' => ['ids' => ['tmdb' => 123]],
+                    'watched_at' => '2024-01-15T10:30:00Z',
+                    'runtime' => 120,
+                ],
+            ];
+
+            $api = $this->createStub(TraktApi::class);
+            $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+            $db = new TestableConnection();
+            $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+
+            $watchHistory = $this->getMockBuilder(WatchHistory::class)
+                ->onlyMethods(['getForMediaItem', 'updateProgress'])
+                ->getMock();
+
+            // Sub-threshold (40%) but a live session: heartbeat 1 minute ago.
+            $watchHistory->method('getForMediaItem')
+                ->willReturn([
+                    'progress_percent' => 40.0,
+                    'duration_ticks' => 45000000,
+                    'playback_status' => $status,
+                    'last_watched_at' => (new \DateTimeImmutable('-1 minute'))->format('Y-m-d H:i:s'),
+                ]);
+
+            $watchHistory->expects($this->never())->method('updateProgress');
+
+            $sync = $this->createSync($api, $watchHistory, null, $db);
+
+            $this->assertSame(0, $sync->syncTraktToPhlix('default'), "live $status session must not be clobbered");
+        }
+    }
+
+    /**
+     * trakt-048: the guard fires only on a FRESH heartbeat. A paused row
+     * last touched two hours ago is a finished session, not a live one,
+     * and the import proceeds exactly as before — the cure must not turn
+     * every abandoned resume position into a permanent pull skip.
+     */
+    public function testSyncTraktToPhlixImportsStaleInProgressRow(): void
+    {
+        $traktHistory = [
+            [
+                'movie' => ['ids' => ['tmdb' => 123]],
+                'watched_at' => '2024-01-15T10:30:00Z',
+                'runtime' => 120,
+            ],
+        ];
+
+        $api = $this->createStub(TraktApi::class);
+        $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+        $db = new TestableConnection();
+        $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+
+        $watchHistory = $this->getMockBuilder(WatchHistory::class)
+            ->onlyMethods(['getForMediaItem', 'updateProgress'])
+            ->getMock();
+
+        $watchHistory->method('getForMediaItem')
+            ->willReturn([
+                'progress_percent' => 40.0,
+                'duration_ticks' => 45000000,
+                'playback_status' => WatchHistory::STATUS_PAUSED,
+                // Outside the 15-minute live window.
+                'last_watched_at' => (new \DateTimeImmutable('-2 hours'))->format('Y-m-d H:i:s'),
+            ]);
+
+        $watchHistory->expects($this->once())->method('updateProgress');
+
+        $sync = $this->createSync($api, $watchHistory, null, $db);
+
+        $this->assertSame(1, $sync->syncTraktToPhlix('default'));
+    }
+
+    /**
+     * trakt-048 conservative-read law (mirrors the PG-136 typed-boundary
+     * shape): only a row that POSITIVELY shows a live session is skipped.
+     * A stopped row with a fresh stamp, and a row whose status or stamp is
+     * absent/unparseable, keep the pre-existing import behavior.
+     */
+    public function testSyncTraktToPhlixLiveGuardFiresOnlyOnPositiveLiveEvidence(): void
+    {
+        $fresh = (new \DateTimeImmutable('-1 minute'))->format('Y-m-d H:i:s');
+
+        $cases = [
+            'stopped row, fresh stamp' => [
+                'progress_percent' => 40.0,
+                'duration_ticks' => 45000000,
+                'playback_status' => WatchHistory::STATUS_STOPPED,
+                'last_watched_at' => $fresh,
+            ],
+            'no status key at all' => [
+                'progress_percent' => 40.0,
+                'duration_ticks' => 45000000,
+                'last_watched_at' => $fresh,
+            ],
+            'unparseable heartbeat' => [
+                'progress_percent' => 40.0,
+                'duration_ticks' => 45000000,
+                'playback_status' => WatchHistory::STATUS_PLAYING,
+                'last_watched_at' => 'n/a',
+            ],
+            'no heartbeat key' => [
+                'progress_percent' => 40.0,
+                'duration_ticks' => 45000000,
+                'playback_status' => WatchHistory::STATUS_PLAYING,
+            ],
+        ];
+
+        foreach ($cases as $label => $row) {
+            $traktHistory = [
+                [
+                    'movie' => ['ids' => ['tmdb' => 123]],
+                    'watched_at' => '2024-01-15T10:30:00Z',
+                    'runtime' => 120,
+                ],
+            ];
+
+            $api = $this->createStub(TraktApi::class);
+            $api->method('getWatchedHistory')->willReturn($traktHistory);
+
+            $db = new TestableConnection();
+            $db->setResults([[['id' => 'local-id-123', 'ext_id' => '123']]]);
+
+            $watchHistory = $this->getMockBuilder(WatchHistory::class)
+                ->onlyMethods(['getForMediaItem', 'updateProgress'])
+                ->getMock();
+
+            $watchHistory->method('getForMediaItem')->willReturn($row);
+            $watchHistory->expects($this->once())->method('updateProgress');
+
+            $sync = $this->createSync($api, $watchHistory, null, $db);
+
+            $this->assertSame(1, $sync->syncTraktToPhlix('default'), $label . ' must still import');
+        }
+    }
+
+    /**
+     * PG-136: the guard compared the host row's
      * `progress_percent` RAW. Under PHP 8's both-to-string rule a corrupt
      * non-numeric value like 'n/a' compares GREATER than 90.0, so the row
      * silently protected itself from repair and real Trakt history was

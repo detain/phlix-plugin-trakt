@@ -2363,6 +2363,10 @@ final class TraktPluginTest extends TestCase
      * item's Trakt watched-at instant, and the README settings row mirrors
      * that description byte-for-byte. The disclosure stays load-bearing
      * until the host watch-history write seam gains a timestamp parameter.
+     * S-trakt-044 (trakt-048) keeps it honest: the copy must also state
+     * that a live in-progress session is skipped outright, so the
+     * import-instant stamping never lands on a resume position being
+     * watched right now.
      */
     public function testSyncHistoryCopyDisclosesImportTimeChronology(): void
     {
@@ -2372,6 +2376,8 @@ final class TraktPluginTest extends TestCase
         $this->assertStringContainsString('marked watched at the time the import runs', $description);
         $this->assertStringContainsString('phlix-trakt-009', $description);
         $this->assertStringContainsString('reorder Recently Watched', $description);
+        $this->assertStringContainsString('live in-progress Phlix session', $description);
+        $this->assertStringContainsString('trakt-048', $description);
 
         $row = null;
         foreach (explode("\n", $this->readReadme()) as $line) {
