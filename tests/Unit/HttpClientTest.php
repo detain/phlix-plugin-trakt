@@ -1003,4 +1003,273 @@ final class HttpClientTest extends TestCase
 
         $client->get('https://127.0.0.1:1/', [], ['X-Trakt' => str_repeat('a', 8192)]);
     }
+
+    // --- cURL handle lifecycle (trakt-050 + trakt-055, S-trakt-046) ---------
+
+    /**
+     * A counting factory over the real curl_init(): every handle the transport
+     * creates passes through it, so `$inits` is the handshake counter the
+     * acceptance names, and the false arm is injectable without a namespace
+     * trick. With explicit answers the i-th call serves $answers[i] (the last
+     * value repeats forever); with none it always calls the real curl_init().
+     *
+     * @param \CurlHandle|false ...$answers sequence the factory serves
+     *
+     * @return array{0: \Closure, 1: \Closure} [factory, counter reader]
+     */
+    private static function countingCurlInitFactory(mixed ...$answers): array
+    {
+        $inits = 0;
+        $factory = static function () use (&$inits, $answers): mixed {
+            $inits++;
+
+            if ($answers === []) {
+                return curl_init();
+            }
+
+            return $answers[min($inits - 1, count($answers) - 1)];
+        };
+
+        return [$factory, static function () use (&$inits): int {
+            return $inits;
+        }];
+    }
+
+    /**
+     * trakt-050: curl_init() returning false used to flow straight into
+     * curl_setopt_array() — an unreadable TypeError from the transport
+     * internals. It must now surface as the typed transport failure every
+     * caller already catches, and it must not name a socket error it never
+     * made.
+     */
+    public function testFailedCurlInitSurfacesAsTypedTransportError(): void
+    {
+        [$factory] = self::countingCurlInitFactory(false);
+        $client = new HttpClient(timeout: 1, curlInitFactory: $factory);
+
+        try {
+            $client->get('https://127.0.0.1:1/never-dialed');
+            $this->fail('a curl_init() false arm must raise TraktApiException');
+        } catch (TraktApiException $e) {
+            $this->assertStringContainsString('curl_init', $e->getMessage());
+            $this->assertStringNotContainsString('cURL error:', $e->getMessage(), 'no dial was attempted');
+            $this->assertNotInstanceOf(TraktAuthenticationException::class, $e);
+            $this->assertNotInstanceOf(TraktRateLimitException::class, $e);
+        }
+    }
+
+    /**
+     * trakt-050: the failure happens BEFORE the resident property is written
+     * and before the busy latch flips — a client whose first init failed must
+     * still be dialable on the next call, not deadlocked on a handle that was
+     * never taken.
+     */
+    public function testFailedCurlInitLeavesTheClientAbleToRecover(): void
+    {
+        [$factory] = self::countingCurlInitFactory(false, curl_init());
+        $client = new HttpClient(timeout: 1, curlInitFactory: $factory);
+
+        try {
+            $client->get('https://127.0.0.1:1/first');
+            $this->fail('Expected the typed init failure on the first dial');
+        } catch (TraktApiException $e) {
+            $this->assertStringContainsString('curl_init', $e->getMessage());
+        }
+
+        // Second dial: the factory now answers with a real handle, so the
+        // request proceeds and fails at the dead port — the transport error,
+        // not the init error.
+        try {
+            $client->get('https://127.0.0.1:1/second');
+            $this->fail('Expected the dead-port transport failure on the recovery dial');
+        } catch (TraktApiException $e) {
+            $this->assertStringStartsWith('cURL error:', $e->getMessage());
+        }
+    }
+
+    /**
+     * trakt-055 acceptance: a 10-page walk must pay ONE handle creation (and
+     * with it one connect/handshake cycle against the cached connection),
+     * not ten. Every dial here fails locally at the closed port — no traffic
+     * leaves the host — but the checkout accounting is identical to a
+     * successful walk.
+     */
+    public function testTenPageWalkCreatesOneCurlHandle(): void
+    {
+        [$factory, $inits] = self::countingCurlInitFactory();
+        $client = new HttpClient(timeout: 1, curlInitFactory: $factory);
+
+        for ($page = 1; $page <= 10; $page++) {
+            try {
+                $client->get('https://127.0.0.1:1/page' . $page);
+                $this->fail('dial ' . $page . ' must fail at the closed port');
+            } catch (TraktApiException $e) {
+                $this->assertStringStartsWith('cURL error:', $e->getMessage());
+            }
+        }
+
+        $this->assertSame(1, $inits(), 'a 10-page walk checks out the resident handle ten times but creates it once');
+
+        $resident = (new \ReflectionProperty(HttpClient::class, 'curlHandle'))->getValue($client);
+        $this->assertInstanceOf(\CurlHandle::class, $resident, 'the handle stays resident between dials');
+
+        $busy = (new \ReflectionProperty(HttpClient::class, 'curlHandleBusy'))->getValue($client);
+        $this->assertFalse($busy, 'every completed dial returns its checkout');
+    }
+
+    /**
+     * trakt-055: one handle carries one option matrix, so a dial that finds
+     * the resident handle checked out (the swoole-hook interleave case) must
+     * run on its own throwaway — never over the resident one's bearer token —
+     * and must not release a latch it never owned.
+     */
+    public function testDialThatFindsTheResidentHandleBusyRunsOnItsOwnThrowaway(): void
+    {
+        [$factory, $inits] = self::countingCurlInitFactory();
+        $client = new HttpClient(timeout: 1, curlInitFactory: $factory);
+        $residentProp = new \ReflectionProperty(HttpClient::class, 'curlHandle');
+        $busyProp = new \ReflectionProperty(HttpClient::class, 'curlHandleBusy');
+
+        $this->dialClosedPort($client);
+        $first = $residentProp->getValue($client);
+        $this->assertInstanceOf(\CurlHandle::class, $first);
+        $this->assertSame(1, $inits());
+
+        // Simulate a sibling coroutine holding the checkout mid-dial.
+        $busyProp->setValue($client, true);
+
+        $this->dialClosedPort($client);
+
+        $this->assertSame(2, $inits(), 'the contended dial pays for its own throwaway handle');
+        $this->assertSame($first, $residentProp->getValue($client), 'the throwaway must not displace the resident handle');
+        $this->assertTrue($busyProp->getValue($client), 'a dial that ran on a throwaway must not release a latch it never owned');
+
+        // Once the latch frees again, dials go back to reusing the resident.
+        $busyProp->setValue($client, false);
+        $this->dialClosedPort($client);
+        $this->assertSame(2, $inits(), 'the free resident handle is reused, not recreated');
+    }
+
+    /**
+     * trakt-050/055: reuse gives the handle a lifetime beyond any request, so
+     * destruction must close it — and the client must recover by building a
+     * fresh one if a dial ever follows a shutdown-path destruction.
+     */
+    public function testDestructionClosesTheResidentHandleAndTheClientRecovers(): void
+    {
+        [$factory, $inits] = self::countingCurlInitFactory();
+        $client = new HttpClient(timeout: 1, curlInitFactory: $factory);
+        $residentProp = new \ReflectionProperty(HttpClient::class, 'curlHandle');
+
+        $this->dialClosedPort($client);
+        $first = $residentProp->getValue($client);
+        $this->assertInstanceOf(\CurlHandle::class, $first);
+
+        $client->__destruct();
+
+        $this->assertNull($residentProp->getValue($client), 'destruction must release the resident handle, not leave it live on a dead client');
+
+        $this->dialClosedPort($client);
+        $second = $residentProp->getValue($client);
+        $this->assertInstanceOf(\CurlHandle::class, $second, 'a post-destruction dial builds a fresh handle');
+        $this->assertNotSame($first, $second, 'the closed handle must never be handed back to the transport');
+        $this->assertSame(2, $inits());
+    }
+
+    /**
+     * trakt-055: the whole reuse law is that a PARKED handle carries none of
+     * the last dial's posture — no URL, no answer code — while the connection
+     * cache (the point of keeping it) survives. Behaviourally on a real
+     * handle: after release, the observable option/info state is back at
+     * libcurl defaults. Note what curl_easy_reset(3) deliberately does NOT
+     * clear: the stored error buffer — curl_error() still reports the last
+     * failed transfer on a parked handle. That is exactly why the transport
+     * captures $error per-dial immediately after curl_exec (pinned in the
+     * structural test below), never from a parked handle.
+     */
+    public function testParkedResidentHandleCarriesNoTraceOfTheLastDial(): void
+    {
+        $client = new HttpClient(timeout: 1);
+
+        try {
+            $client->post('https://127.0.0.1:1/dial', ['token' => 'secret-ish']);
+            $this->fail('Expected the closed-port failure');
+        } catch (TraktApiException $e) {
+            $this->assertStringStartsWith('cURL error:', $e->getMessage());
+        }
+
+        $resident = (new \ReflectionProperty(HttpClient::class, 'curlHandle'))->getValue($client);
+        $this->assertInstanceOf(\CurlHandle::class, $resident);
+
+        $this->assertSame('', curl_getinfo($resident, CURLINFO_EFFECTIVE_URL), 'the dialed URL must not survive the release reset');
+        $this->assertSame(0, curl_getinfo($resident, CURLINFO_HTTP_CODE), 'the last answer code must not survive either');
+    }
+
+    /**
+     * Structural pin (anilist-037 precedent): the dial must not create or
+     * close its own handle, the option matrix must be re-applied after the
+     * checkout, and the release must sit in a finally below the exec. The
+     * creation site is exactly one (newCurlHandle) and the close sites are
+     * exactly two (destructor + throwaway release) — a second creation site
+     * would be a second place to forget the false check and the reset.
+     */
+    public function testHandleLifecycleSeamsAreTheOnlyInitAndCloseSites(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        // Strip comments: the prose around the law NAMES curl_init/curl_close
+        // (it cites the defect); only code may pin where they live.
+        $codeOnly = (string) preg_replace('#/\*.*?\*/|//[^\r\n]*|\#[^\r\n]*#s', '', $source);
+
+        $dialStart = strpos($codeOnly, 'private function requestCurl');
+        $acquireDecl = strpos($codeOnly, 'private function acquireCurlHandle');
+        $this->assertIsInt($dialStart);
+        $this->assertIsInt($acquireDecl);
+
+        $dialBody = substr($codeOnly, $dialStart, $acquireDecl - $dialStart);
+
+        $this->assertStringNotContainsString('curl_init(', $dialBody, 'the dial must not create its own handle');
+        $this->assertStringNotContainsString('curl_close(', $dialBody, 'the dial must not close the handle it borrowed');
+        $this->assertStringNotContainsString('curl_reset(', $dialBody, 'the reset lives in the acquire/release seams, not inline');
+
+        $acquire = strpos($dialBody, '$this->acquireCurlHandle()');
+        $matrix = strpos($dialBody, 'curl_setopt_array($ch, $options)');
+        $exec = strpos($dialBody, 'curl_exec($ch)');
+        $finally = strpos($dialBody, '} finally {');
+        $release = strpos($dialBody, '$this->releaseCurlHandle(');
+
+        $this->assertIsInt($acquire, 'the dial must check its handle out');
+        $this->assertIsInt($matrix, 'the option matrix must be applied as a set');
+        $this->assertIsInt($exec, 'the dial must execute on the checked-out handle');
+        $this->assertIsInt($finally, 'the release must sit in a finally');
+        $this->assertIsInt($release, 'the dial must release the handle');
+        $this->assertLessThan($matrix, $acquire, 'checkout BEFORE the matrix (it resets on the way in)');
+        $this->assertGreaterThan($exec, $finally, 'release AFTER the exec');
+        $this->assertGreaterThan($finally, $release, 'release inside the finally');
+
+        // Error freshness: curl_easy_reset does NOT clear the stored error
+        // buffer, so the verdict must read curl_error on this dial's own
+        // handle immediately after this dial's exec — never from a parked
+        // handle's residue.
+        $errorCapture = strpos($dialBody, 'curl_error($ch)', $exec);
+        $this->assertIsInt($errorCapture, 'the dial must capture curl_error after its exec');
+        $this->assertLessThan($finally, $errorCapture, 'capture BEFORE the release');
+
+        $this->assertSame(1, substr_count($codeOnly, 'curl_init('), 'exactly one handle-creation site (trakt-050)');
+        $this->assertSame(2, substr_count($codeOnly, 'curl_close('), 'exactly two close sites: destructor + throwaway release (trakt-050)');
+    }
+
+    /**
+     * Drive one dial that fails locally at the closed port — no traffic
+     * leaves the host — for the lifecycle tests above.
+     */
+    private function dialClosedPort(HttpClient $client): void
+    {
+        try {
+            $client->get('https://127.0.0.1:1/lifecycle');
+            $this->fail('Expected the closed-port failure');
+        } catch (TraktApiException $e) {
+            $this->assertStringStartsWith('cURL error:', $e->getMessage());
+        }
+    }
 }

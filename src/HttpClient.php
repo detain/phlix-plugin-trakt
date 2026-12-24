@@ -88,11 +88,77 @@ class HttpClient implements HttpClientInterface
     private array $asyncClients = [];
 
     /**
+     * Blocking-curl handle retained for the client's whole life (trakt-055).
+     *
+     * libcurl keeps its live connection, TLS session IDs and DNS answers ON
+     * THE HANDLE, so a handle created per dial pays a full handshake per dial:
+     * a 10-page history walk cost 10 handshakes of pure overhead (finding
+     * trakt-050 names the same churn as its leak — every discarded handle also
+     * stayed alive until request shutdown, because nothing closed it). One
+     * resident handle amortizes both to one: created on first dial, reused by
+     * every later one, closed when this client is destroyed.
+     *
+     * The handle is checked out per dial through {@see self::$curlHandleBusy}
+     * and put back to libcurl defaults by {@see self::resetCurlHandle()} on
+     * both sides of a dial, so reuse never inherits the previous request's
+     * option matrix while the connection cache — the whole point of keeping
+     * the handle — does survive the reset (curl_easy_reset(3) leaves live
+     * connections, the session ID cache and the DNS cache alone; the stored
+     * error buffer is NOT cleared, which is why the transport captures
+     * curl_error() per dial right after its own curl_exec()).
+     *
+     * @var \CurlHandle|null
+     */
+    private ?\CurlHandle $curlHandle = null;
+
+    /**
+     * Latch: the resident handle is checked out by an in-flight dial.
+     *
+     * swoole-hooked curl_exec can yield inside the call, so two coroutines can
+     * be mid-dial on ONE HttpClient at the same instant — the same reason the
+     * body sink in {@see self::requestCurl()} is per-call state and never a
+     * property. One handle carries one option matrix, so two interleaved dials
+     * on it would send one caller's bearer token and POST body on another
+     * caller's request; a dial that finds the handle busy runs on its own
+     * throwaway handle instead of sharing.
+     *
+     * @var bool
+     */
+    private bool $curlHandleBusy = false;
+
+    /**
      * @param int $timeout Request timeout in seconds
+     * @param \Closure|null $curlInitFactory Seam over the single handle-creation
+     *        site: a `callable(): (\CurlHandle|false)` (S-trakt-046). Null —
+     *        the production shape — calls the real curl_init(); a test injects
+     *        the false arm to prove the typed transport failure, or a counting
+     *        arm to prove a walk dials once.
      */
     public function __construct(
         private readonly int $timeout = 15,
+        private readonly ?\Closure $curlInitFactory = null,
     ) {
+    }
+
+    /**
+     * Close the resident cURL handle on the way out (trakt-050, trakt-055).
+     *
+     * Reuse means the handle outlives any single request, so its lifetime now
+     * needs an owner: the client closes it once, at destruction, instead of
+     * leaking a live handle (and with it its cached connection, session IDs and
+     * DNS answers) for the rest of the resident worker's life. Nulling the
+     * property in the same breath keeps a destructor that runs during shutdown
+     * — or one driven twice by a test — from ever handing a closed handle back
+     * to the transport; the next dial simply builds a fresh one.
+     */
+    public function __destruct()
+    {
+        if ($this->curlHandle instanceof \CurlHandle) {
+            curl_close($this->curlHandle);
+            $this->curlHandle = null;
+        }
+
+        $this->curlHandleBusy = false;
     }
 
     /**
@@ -484,7 +550,18 @@ class HttpClient implements HttpClientInterface
         // fails locally instead of being POSTed with no body at all.
         $body = $method === 'POST' ? self::encodeRequestBody($data) : null;
 
-        $ch = curl_init();
+        // trakt-050 + trakt-055 (S-trakt-046): the handle is checked out, not
+        // created — the resident one is reset to libcurl defaults, given the
+        // full option matrix again below, and released in the finally so no
+        // exit path (overflow throw, transport throw, return) strands it
+        // checked out or leaves its posture parked for the next caller. A walk
+        // of N pages therefore pays one handshake and reuses the cached
+        // connection instead of churning N.
+        $checkout = $this->acquireCurlHandle();
+        /** @var \CurlHandle $ch */
+        $ch = $checkout['handle'];
+        /** @var bool $resident */
+        $resident = $checkout['resident'];
 
         $requestHeaders = [];
         foreach ($headers as $key => $value) {
@@ -524,22 +601,29 @@ class HttpClient implements HttpClientInterface
                 return strlen($line);
             };
 
-        curl_setopt_array($ch, $options);
+        try {
+            curl_setopt_array($ch, $options);
 
-        if ($body !== null) {
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            if ($body !== null) {
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            }
+
+            if ($url !== '') {
+                curl_setopt($ch, CURLOPT_URL, $url);
+            }
+
+            $transferred = curl_exec($ch);
+            /** @var int $httpCode */
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            /** @var string $error */
+            $error = curl_error($ch);
+        } finally {
+            // The verdicts above are already captured in locals (and in the
+            // by-reference per-call sinks), so resetting the handle here cannot
+            // disturb the answer this dial produced.
+            $this->releaseCurlHandle($ch, $resident);
         }
-
-        if ($url !== '') {
-            curl_setopt($ch, CURLOPT_URL, $url);
-        }
-
-        $transferred = curl_exec($ch);
-        /** @var int $httpCode */
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        /** @var string $error */
-        $error = curl_error($ch);
 
         if ($bodyState['overflow']) {
             // Fail loud as a size law — not as the generic write-error the
@@ -556,6 +640,122 @@ class HttpClient implements HttpClientInterface
         }
 
         return $this->parseResponse((int) $httpCode, $bodyState['body'], $responseHeaders);
+    }
+
+    /**
+     * Check out a blocking-curl handle for exactly one dial (trakt-055).
+     *
+     * The resident handle is created on first use and kept for the client's
+     * lifetime; every later dial takes it back after
+     * {@see self::resetCurlHandle()} has put it at libcurl defaults. Reset,
+     * not recreation, is what makes the reuse safe: curl_easy_reset(3) clears
+     * the options, callbacks, error state and progress data while deliberately
+     * KEEPING the connection cache, TLS session IDs and DNS answers — the
+     * cached keep-alive connection a walk reuses, and the only reason to keep
+     * the handle at all.
+     *
+     * A dial that finds the resident handle already checked out runs on its own
+     * throwaway handle (see {@see self::$curlHandleBusy}): the honest cost under
+     * coroutine interleaving is the old per-dial handle, never a shared one.
+     *
+     * @return array{handle: \CurlHandle, resident: bool} The handle to dial
+     *         with, and whether it is the resident one (so the release knows
+     *         whether to keep or close it).
+     *
+     * @throws TraktApiException When libcurl answers with no handle.
+     */
+    private function acquireCurlHandle(): array
+    {
+        if ($this->curlHandleBusy === true) {
+            return ['handle' => $this->newCurlHandle(), 'resident' => false];
+        }
+
+        if ($this->curlHandle instanceof \CurlHandle) {
+            // Belt and braces: the release leg resets too, but a dial that
+            // died before reaching it must not hand this one its posture.
+            $this->resetCurlHandle($this->curlHandle);
+            $handle = $this->curlHandle;
+        } else {
+            // Built BEFORE the latch flips: a failed init leaves the client
+            // free to try again on the next dial, never deadlocked on a
+            // handle that was never taken.
+            $handle = $this->newCurlHandle();
+            $this->curlHandle = $handle;
+        }
+
+        $this->curlHandleBusy = true;
+
+        return ['handle' => $handle, 'resident' => true];
+    }
+
+    /**
+     * Return a handle after its dial (trakt-050, trakt-055).
+     *
+     * The resident handle goes back to libcurl defaults and stays alive for
+     * the next dial — a parked handle must never hold the last caller's bearer
+     * token, POST body or dial target — while a throwaway concurrent handle is
+     * closed, because nothing else owns it. Before this release the dial path
+     * closed nothing at all, so every handle a worker ever created stayed live
+     * until request shutdown.
+     *
+     * @param \CurlHandle $handle The handle this dial checked out
+     * @param bool $resident Whether it is the client's resident one
+     */
+    private function releaseCurlHandle(\CurlHandle $handle, bool $resident): void
+    {
+        $this->resetCurlHandle($handle);
+
+        if ($resident === true) {
+            $this->curlHandleBusy = false;
+
+            return;
+        }
+
+        curl_close($handle);
+    }
+
+    /**
+     * Clear a handle back to libcurl defaults between dials.
+     *
+     * Named as its own seam so the reuse law is legible at the call sites and
+     * so the reset cannot be half-applied: options, callbacks and progress
+     * data all go; the connection cache, TLS session IDs and DNS answers stay
+     * (curl_easy_reset(3)) — and so does the stored error buffer, which
+     * libcurl clears only when the next transfer starts. That last point is
+     * why the dial path reads curl_error() immediately after its own
+     * curl_exec() and never from a parked handle.
+     */
+    private function resetCurlHandle(\CurlHandle $handle): void
+    {
+        curl_reset($handle);
+    }
+
+    /**
+     * Ask libcurl for one fresh handle — the transport's only creation site.
+     *
+     * trakt-050 (S-trakt-046): curl_init() returns false when libcurl cannot
+     * hand one over, and the old code fed that false straight into
+     * curl_setopt_array() — an unreadable TypeError from the transport
+     * internals instead of the typed transport failure every caller already
+     * catches. The false arm now raises TraktApiException, and it does so
+     * before the resident property is written, so a failed init leaves the
+     * client able to try again on the next dial.
+     *
+     * @return \CurlHandle
+     *
+     * @throws TraktApiException When libcurl answers with no handle.
+     */
+    private function newCurlHandle(): \CurlHandle
+    {
+        $factory = $this->curlInitFactory;
+        /** @var \CurlHandle|false $handle */
+        $handle = $factory !== null ? $factory() : curl_init();
+
+        if (!$handle instanceof \CurlHandle) {
+            throw new TraktApiException('cURL transport unavailable: no handle from curl_init');
+        }
+
+        return $handle;
     }
 
     /**
