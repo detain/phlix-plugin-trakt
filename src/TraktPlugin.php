@@ -596,9 +596,13 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * S-trakt-053 (finding trakt-064): when a re-delivered document carries
      * NO token while this instance still holds one, that is the unlink
-     * signal (host clears re-enter through configure() delivery) and the
-     * dropped credential rides a best-effort upstream revoke — see
-     * {@see self::revokeAfterUnlink()}.
+     * signal and the dropped credential rides a best-effort upstream
+     * revoke — see {@see self::revokeAfterUnlink()}. This delivery edge is
+     * correct but NOT reachable on the shipped host, which stores settings
+     * without re-delivering them to the resident plugin (finding
+     * trakt-021); the production-reachable twin is the read-seam detection
+     * in {@see self::revokeIfStorageCleared()}, consulted from every
+     * credential-bearing path via {@see self::ensureFreshToken()}.
      *
      * @param array<string, mixed> $settings Key-value settings array
      *
@@ -715,6 +719,106 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
                 ['error' => $e->getMessage()]
             );
         }
+    }
+
+    /**
+     * Detect a host-side unlink through the READ SEAM (MAJOR-1 cure,
+     * review d23oh r1 on S-trakt-053).
+     *
+     * The configure()-delivery edge in {@see self::hydrateSettings()} is
+     * correct but unreachable on the shipped host: the host stores settings
+     * without re-delivering them to the resident plugin (finding trakt-021;
+     * README "Rate Limits and Scheduling"), so a Disconnect that clears the
+     * stored token pair never re-enters configure() in the live process.
+     * This method supplies the second, production-reachable edge: the
+     * plugin's own read seam, which the custody paths already consult.
+     *
+     * The edge is "this instance HOLDS a credential, and the CURRENT
+     * observable stored document carries none while the baseline this
+     * instance last observed DID". The byte-comparison discipline is the
+     * same one {@see self::readAdvancedStoredDocument()} applies, and the
+     * same refusals hold:
+     *  - no reader bound / failed read (null) fails OPEN — a seam we cannot
+     *    see through is not evidence of a clear;
+     *  - an EMPTY observable document ([] = "no row") is NOT a clear
+     *    (TraktSettingsReader contract): a fresh install or storage the
+     *    plugin cannot see must never strand live credentials;
+     *  - a tokenless BASELINE (this instance never observed a linked row)
+     *    is not a clear either — our in-memory pair is a link whose write
+     *    has not landed yet, not an orphan; revoking here would kill a
+     *    credential the operator just minted because a persist flaked.
+     *
+     * When the edge fires: local custody drops INLINE (the operator's
+     * Disconnect must stop scrobbling now, not on a timer — this is the
+     * half MAJOR-1 names as the worst consequence), a parked credential
+     * write is DISCARDED with an ERROR (the flush law mirrored: never
+     * resurrect a credential storage has dropped), and the upstream revoke
+     * rides the house one-shot deferral ({@see self::scheduleScrobbleTask()},
+     * INFO-1 cure) so the bounded blocking-curl arm never stalls the caller
+     * inline on the event loop.
+     *
+     * @return bool True when the clear was detected and handled — callers
+     *              must treat the credential as gone (fail their leg loudly)
+     *              rather than proceed with the pair hydration just dropped.
+     */
+    private function revokeIfStorageCleared(): bool
+    {
+        // Nothing held, nothing orphaned: the dominant case for every
+        // unlinked or tokenless install, checked before any seam read.
+        if (!self::carriesToken($this->settings->accessToken, $this->settings->refreshToken)) {
+            return false;
+        }
+
+        $stored = $this->readStoredDocument();
+        if ($stored === null || $stored === []) {
+            // Fail open: no reader, or "no observable row" — neither is a
+            // clear (see docblock refusals).
+            return false;
+        }
+
+        if (self::carriesToken($stored['access_token'] ?? null, $stored['refresh_token'] ?? null)) {
+            // Storage still carries a credential — ours (no clear) or a
+            // newer generation (adoption's job, not this method's).
+            return false;
+        }
+
+        $baseline = is_array($this->configuredSettings) ? $this->configuredSettings : [];
+        if (!self::carriesToken($baseline['access_token'] ?? null, $baseline['refresh_token'] ?? null)) {
+            // This instance never observed a linked row; the in-memory pair
+            // is an unlanded link, not an orphaned credential.
+            return false;
+        }
+
+        // The clear is real. Drop local custody immediately and inline —
+        // preferences ride along, the token triple goes as one unit
+        // (PG-131 wither law).
+        $dropped = $this->settings;
+        $this->settings = $dropped->withTokenPair(null, null, null);
+        $this->storedLinked = false;
+        $this->storedTokensEncrypted = false;
+        $this->configuredSettings = $stored;
+
+        if ($this->pendingPersist !== null) {
+            $this->pendingPersist = null;
+            $this->logger->error(
+                'Trakt plugin: deferred credential write discarded; storage was cleared while the write was queued'
+            );
+        }
+
+        $this->logger->warning(
+            'Trakt plugin: storage no longer carries the credential this instance holds; local custody dropped'
+            . ' (unlink detected through the read seam) — attempting upstream revoke'
+        );
+
+        // INFO-1 cure: the revoke is a bounded synchronous HTTP leg and the
+        // detection runs on hot paths (playback credential gate, sync tick).
+        // Arm it on the house one-shot so a black-holed upstream never
+        // stalls the caller; inline when no loop exists (CLI, unit tests).
+        $this->scheduleScrobbleTask(function () use ($dropped): void {
+            $this->revokeAfterUnlink($dropped);
+        });
+
+        return true;
     }
 
     /**
@@ -1837,6 +1941,22 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function ensureFreshToken(): bool
     {
+        // MAJOR-1 cure (review d23oh r1): the production-reachable unlink
+        // signal is the read seam, not configure() delivery (the shipped
+        // host stores settings without re-delivering them — trakt-021), and
+        // this is the one entry every credential-bearing path funnels
+        // through: the playback gate (playbackCredentialUsable), both pull
+        // entries (pullHistoryWithAuthRecovery), and the refresh owner
+        // section. Checked BEFORE the park flush below: a queued credential
+        // write must never resurrect a pair the operator just cleared, and
+        // flushPendingPersist's adoption guard cannot see a tokenless row by
+        // design. Returns true when the clear landed: custody is already
+        // dropped and the caller's leg must fail loudly, not POST with an
+        // orphaned pair.
+        if ($this->revokeIfStorageCleared()) {
+            return false;
+        }
+
         // phlix-trakt-004: before anything else rotates or reuses a token,
         // give a previously failed credential write its retry — storage
         // must never be asked to hold a newer pair than one it has not yet
@@ -2824,11 +2944,15 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * The current stored document IFF its credential bytes differ from this
      * generation's last-observed baseline (drift).
      *
-     * A row without tokens carries no adoption signal — host clears re-enter
-     * through configure() delivery, and treating a transient empty read as a
-     * clear would strand live credentials. Byte comparison is sound because
-     * both sides are stored-form: the baseline is exactly the document this
-     * instance last wrote or read.
+     * A row without tokens carries no adoption signal — a clear is not a
+     * newer credential generation, and treating a transient empty read as a
+     * clear would strand live credentials. The clear itself is a custody
+     * event, not an adoption event: the shipped host does NOT re-deliver
+     * settings to the resident plugin (finding trakt-021), so it is caught
+     * through the read seam by {@see self::revokeIfStorageCleared()}, which
+     * keeps the same transient-empty refusal. Byte comparison is sound
+     * because both sides are stored-form: the baseline is exactly the
+     * document this instance last wrote or read.
      *
      * @return array<string, mixed>|null The advanced document, or null when
      *                                   there is no drift signal.

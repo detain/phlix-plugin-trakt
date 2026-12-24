@@ -8,6 +8,7 @@ use Phlix\Media\Library\MediaItem;
 use Phlix\Plugins\Scrobbler\Trakt\HttpClientInterface;
 use Phlix\Plugins\Scrobbler\Trakt\SodiumTokenCipher;
 use Phlix\Plugins\Scrobbler\Trakt\TraktApi;
+use Phlix\Plugins\Scrobbler\Trakt\TraktApiException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktAuthenticationException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktPlugin;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
@@ -637,6 +638,220 @@ final class CrossProcessRefreshRaceTest extends TestCase
         );
     }
 
+    // --- read-seam unlink detection (S-trakt-053 MAJOR-1 cure, d23oh r1) ----
+
+    /**
+     * The shipped host's Disconnect reaches STORAGE only — it never
+     * re-delivers settings to the resident plugin (finding trakt-021), so
+     * the configure() delivery edge cannot fire. The production-reachable
+     * unlink signal is the plugin's own read seam, consulted from
+     * ensureFreshToken(): when storage no longer carries the credential
+     * this instance holds (and the baseline it last observed did), local
+     * custody drops on the spot and the dropped pair rides a best-effort
+     * upstream revoke.
+     */
+    public function testStorageClearDropsCustodyAndRevokesViaReadSeam(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceUnlinkApi();
+        $logger = new RaceCapturingLogger();
+
+        $held = new TraktSettings(
+            accessToken: 'live-access',
+            refreshToken: 'live-refresh',
+            expiresAt: time() + 3600,
+            username: 'nora',
+        );
+
+        // The host's disconnect write shape (TraktOAuthController::
+        // disconnect()): the whole document stays, the token fields go to
+        // null — a NON-EMPTY tokenless document, distinguishable from the
+        // "no observable row" [] the reader contract reserves.
+        $repo->stored = array_merge($held->toArray(), [
+            'enabled' => true,
+            'access_token' => null,
+            'refresh_token' => null,
+            'expires_at' => null,
+            'username' => '',
+        ]);
+
+        $plugin = new TraktPlugin($held, $logger, $api, $repo, null, self::scratchLockPath('clear'));
+        // Re-deliver the HELD document: the delivery edge sees no unlink
+        // (storage-as-delivered still carries the pair); only the read
+        // seam below can see the clear.
+        $plugin->configure(array_merge($held->toArray(), ['enabled' => true]));
+        $this->assertSame(0, $api->revokeCalls, 'the delivery edge did not fire');
+
+        $armsBefore = count(\Workerman\Timer::$arms);
+        $this->assertFalse($plugin->ensureFreshToken(), 'a cleared credential cannot serve the caller');
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertFalse($settings->hasTokens(), 'local custody drops inline — the unlink stops this process now');
+        $this->assertTrue($logger->hasWarningContaining('unlink detected through the read seam'));
+        $this->assertSame([], $repo->saved, 'detection writes nothing back; storage is already cleared');
+
+        // INFO-1 cure: the leg rides the house one-shot timer arm, it does
+        // not run inline on the caller's path. The stub (always loaded by
+        // tests/bootstrap.php) fires one-shots immediately — the unit-test
+        // equivalent of "next tick" — so the attempt is observable either
+        // way; the arm record pins the deferral SHAPE.
+        $this->assertCount(
+            $armsBefore + 1,
+            \Workerman\Timer::$arms,
+            'the revoke rode exactly one timer arm'
+        );
+        $this->assertFalse(
+            \Workerman\Timer::$arms[$armsBefore]['persistent'],
+            'the revoke arm is a one-shot, never a repeating timer'
+        );
+        $this->assertSame(1, $api->revokeCalls, 'the revoke ran (stub one-shots fire on the next tick)');
+        $this->assertSame('live-refresh', $api->lastRevokeToken, 'the refresh token is the preferred subject');
+    }
+
+    /**
+     * Failure arm of the read-seam edge: a throwing revoke never blocks or
+     * reverses the local custody drop, and is logged loudly with the manual
+     * remedy.
+     */
+    public function testReadSeamUnlinkRevokeFailureStillDropsCustody(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceUnlinkApi();
+        $api->throwOnRevoke = true;
+        $logger = new RaceCapturingLogger();
+
+        $held = new TraktSettings(
+            accessToken: 'live-access',
+            refreshToken: 'live-refresh',
+            expiresAt: time() + 3600,
+            username: 'nora',
+        );
+        $repo->stored = array_merge($held->toArray(), [
+            'enabled' => true,
+            'access_token' => null,
+            'refresh_token' => null,
+            'expires_at' => null,
+            'username' => '',
+        ]);
+
+        $plugin = new TraktPlugin($held, $logger, $api, $repo, null, self::scratchLockPath('clearfail'));
+        $plugin->configure(array_merge($held->toArray(), ['enabled' => true]));
+
+        $this->assertFalse($plugin->ensureFreshToken());
+
+        $this->assertFalse($this->rawSettings($plugin)->hasTokens(), 'the unlink stands regardless of the leg');
+        $this->assertSame(1, $api->revokeCalls);
+        $this->assertTrue($logger->hasWarningContaining('unlink revoke failed'));
+    }
+
+    /**
+     * The [] refusal: "no observable row" is NOT a clear — a transient
+     * empty read (or an install whose storage the plugin cannot see) must
+     * never strand live credentials or fake an unlink revoke.
+     */
+    public function testTransientEmptyReadNeverFakesAnUnlink(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceUnlinkApi();
+
+        $held = new TraktSettings(
+            accessToken: 'live-access',
+            refreshToken: 'live-refresh',
+            expiresAt: time() + 3600,
+            username: 'nora',
+        );
+        // stored stays null => current() answers [] ("no row observable").
+
+        $plugin = new TraktPlugin($held, new NullLogger(), $api, $repo, null, self::scratchLockPath('empty'));
+        $plugin->configure(array_merge($held->toArray(), ['enabled' => true]));
+
+        $this->assertTrue($plugin->ensureFreshToken(), 'the fresh pair still serves — no fake clear');
+        $this->assertTrue($this->rawSettings($plugin)->hasTokens(), 'custody is untouched');
+        $this->assertSame(0, $api->revokeCalls);
+    }
+
+    /**
+     * The unlanded-link refusal: an instance that HOLDS a credential but
+     * whose baseline never observed a linked row (a first persist that has
+     * not landed yet) must not read a tokenless row as an operator clear —
+     * revoking here would kill the credential the operator just minted.
+     */
+    public function testTokenlessBaselineNeverReadsAsAClear(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceUnlinkApi();
+
+        $held = new TraktSettings(
+            accessToken: 'fresh-access',
+            refreshToken: 'fresh-refresh',
+            expiresAt: time() + 3600,
+            username: 'nora',
+        );
+        // A linked-shaped row with no credential bytes, written by someone
+        // else while our first persist is still pending: non-empty, so the
+        // [] refusal above does not cover it — the BASELINE check does.
+        $repo->stored = ['enabled' => true, 'access_token' => null, 'refresh_token' => null, 'username' => ''];
+
+        // No configure(): configuredSettings is null, i.e. this generation
+        // never observed a linked document.
+        $plugin = new TraktPlugin($held, new NullLogger(), $api, $repo, null, self::scratchLockPath('nobase'));
+
+        $this->assertTrue($plugin->ensureFreshToken());
+        $this->assertTrue($this->rawSettings($plugin)->hasTokens());
+        $this->assertSame(0, $api->revokeCalls);
+    }
+
+    /**
+     * Flush law mirrored: a credential write parked by a failed persist is
+     * DISCARDED (loudly) when storage is cleared while it queues — the
+     * deferred flush must never resurrect a pair the operator dropped.
+     */
+    public function testReadSeamClearDiscardsQueuedCredentialWrite(): void
+    {
+        $repo = new RaceRecordingRepository();
+        $api = new RaceUnlinkApi();
+        $logger = new RaceCapturingLogger();
+
+        $held = new TraktSettings(
+            accessToken: 'live-access',
+            refreshToken: 'live-refresh',
+            expiresAt: time() + 3600,
+            username: 'nora',
+        );
+        $repo->stored = array_merge($held->toArray(), ['enabled' => true]);
+
+        $plugin = new TraktPlugin($held, $logger, $api, $repo, null, self::scratchLockPath('park'));
+        $plugin->configure(array_merge($held->toArray(), ['enabled' => true]));
+
+        // Park a rotated pair: storage write fails.
+        $repo->failNext = true;
+        $plugin->setAccessToken('rotated-then-parked');
+        $park = (new \ReflectionClass(TraktPlugin::class))->getProperty('pendingPersist');
+        $this->assertIsArray($park->getValue($plugin), 'the failed write is queued');
+
+        // Operator presses Disconnect: storage now carries no credential.
+        $repo->stored = array_merge($held->toArray(), [
+            'enabled' => true,
+            'access_token' => null,
+            'refresh_token' => null,
+            'expires_at' => null,
+            'username' => '',
+        ]);
+
+        $this->assertFalse($plugin->ensureFreshToken());
+        $this->assertNull($park->getValue($plugin), 'the park is discarded, never flushed over a clear');
+        $this->assertTrue(
+            $logger->hasErrorContaining('storage was cleared while the write was queued'),
+            'the discard is named'
+        );
+        $this->assertSame(1, $api->revokeCalls, 'the dropped generation rides the revoke');
+        $this->assertSame(
+            'live-refresh',
+            $api->lastRevokeToken,
+            'the in-memory refresh token is the subject — revoking it ends the whole grant, parked rotation included'
+        );
+    }
+
     private static function scratchLockPath(string $key): string
     {
         return sys_get_temp_dir() . '/phlix-trakt-race-' . $key . '-' . getmypid() . '.lock';
@@ -800,6 +1015,54 @@ final class RaceRotateApi extends TraktApi
         $this->refreshCalls++;
 
         return $this->refreshResult;
+    }
+}
+
+/**
+ * @internal test seam — revoke-capable rotation fake for the read-seam
+ * unlink edge (S-trakt-053 MAJOR-1 cure): counts revoke attempts, records
+ * the subject, and can drive the failure arm.
+ */
+final class RaceUnlinkApi extends TraktApi
+{
+    public int $refreshCalls = 0;
+
+    /** Number of revoke attempts. */
+    public int $revokeCalls = 0;
+
+    /** Token last handed to revokeToken(). */
+    public ?string $lastRevokeToken = null;
+
+    /** Make revokeToken() throw — the failure arm of the unlink leg. */
+    public bool $throwOnRevoke = false;
+
+    /** @var array<string, mixed> */
+    public array $refreshResult = [
+        'access_token' => 'rotated-access',
+        'refresh_token' => 'rotated-refresh',
+        'expires_in' => 7200,
+    ];
+
+    public function __construct()
+    {
+        parent::__construct(new RaceNullClient(), 'client-id', 'client-secret', new NullLogger());
+    }
+
+    public function refreshAccessToken(string $refreshToken): array
+    {
+        $this->refreshCalls++;
+
+        return $this->refreshResult;
+    }
+
+    public function revokeToken(string $token): void
+    {
+        $this->revokeCalls++;
+        $this->lastRevokeToken = $token;
+
+        if ($this->throwOnRevoke) {
+            throw new TraktApiException('revoke boom', 500);
+        }
     }
 }
 

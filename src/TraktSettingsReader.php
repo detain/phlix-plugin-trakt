@@ -36,10 +36,14 @@ namespace Phlix\Plugins\Scrobbler\Trakt;
  * drift comparison byte-compares against the stored bytes IT last wrote, so
  * both sides of every comparison are storage-shaped. An empty array means
  * "no observable row" (fresh install, or storage the plugin cannot see);
- * it is deliberately NOT treated as "the row was cleared", because host
- * clears re-enter the plugin through {@see ConfigurableInterface} delivery
- * on the next save, and reading a transient empty as a clear would discard
- * live in-memory credentials.
+ * it is deliberately NOT treated as "the row was cleared", because a
+ * transient empty read is indistinguishable from storage the plugin cannot
+ * see, and reading it as a clear would discard live in-memory credentials.
+ * A genuine clear IS observable: the host's disconnect write replaces the
+ * token fields with nulls, so the document stays non-empty while carrying
+ * no credential — {@see TraktPlugin::revokeIfStorageCleared()} detects that
+ * shape on the custody paths (the shipped host does not re-deliver settings
+ * to the resident plugin, finding trakt-021).
  *
  * A read that cannot be answered should throw: the plugin fails OPEN to its
  * last-observed document (a read flake must never become a custody outage)
