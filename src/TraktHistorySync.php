@@ -1328,6 +1328,10 @@ class TraktHistorySync
      * - Only timestamps that parse strictly count ({@see
      *   self::newestWatchedAt()}); parseWatchedAt's now-fallback must never
      *   leak a fabricated time into the watermark.
+     * - S-trakt-018: a row dated past "now" never anchors the watermark
+     *   either — the forward-only map would then start every later delta in
+     *   the future and starve the import until restart. The far-future row
+     *   is dropped with a warning and the newest genuine timestamp wins.
      * - The value only ever moves forward, and an empty/uncountable walk
      *   leaves the previous watermark untouched rather than clobbering it.
      *
@@ -1359,6 +1363,13 @@ class TraktHistorySync
      * must never anchor the delta watermark. Here an unparsable or absent
      * watched_at simply does not count.
      *
+     * S-trakt-018 (phlix-trakt-018): a row dated past "now" does not count
+     * either. The watermark is forward-only and process-lifetime, so one
+     * poisoned far-future watched_at would anchor every later delta in the
+     * future and starve the import until a restart; the newest GENUINE
+     * timestamp must still advance the frontier, so the candidate is
+     * dropped (loudly) rather than the whole walk being distrusted.
+     *
      * @param array<mixed> $history Walked history entries (mixed shapes)
      *
      * @return int|null Unix epoch of the newest parseable entry, null if none
@@ -1366,6 +1377,7 @@ class TraktHistorySync
     private function newestWatchedAt(array $history): ?int
     {
         $newest = null;
+        $now = time();
 
         foreach ($history as $item) {
             if (!is_array($item)) {
@@ -1378,6 +1390,13 @@ class TraktHistorySync
             try {
                 $epoch = (new \DateTimeImmutable($watchedAt))->getTimestamp();
             } catch (\Exception) {
+                continue;
+            }
+            if ($epoch > $now) {
+                $this->logger->warning('Trakt history sync: ignoring future-dated watched_at in watermark', [
+                    'watched_at' => RemoteText::bound($watchedAt),
+                ]);
+
                 continue;
             }
             if ($newest === null || $epoch > $newest) {

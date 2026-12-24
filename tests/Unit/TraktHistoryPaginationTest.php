@@ -12,6 +12,7 @@ use Phlix\Plugins\Scrobbler\Trakt\TraktRateLimitException;
 use Phlix\Plugins\Scrobbler\Trakt\TraktSettings;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
 
@@ -311,8 +312,10 @@ final class TraktHistoryPaginationTest extends TestCase
      *
      * @param list<array<string, mixed>> $pool
      * @param list<int|null> $startAts
+     * @param list<array{level: string, message: string, context: array<array-key, mixed>}>|null $logs
+     *        Captures warnings when given (S-trakt-018); NullLogger otherwise.
      */
-    private function watermarkSync(string $username, array $pool, array &$startAts): TraktHistorySync
+    private function watermarkSync(string $username, array $pool, array &$startAts, ?array &$logs = null): TraktHistorySync
     {
         $api = $this->createStub(TraktApi::class);
         $api->method('getWatchedHistory')->willReturnCallback(
@@ -332,6 +335,19 @@ final class TraktHistoryPaginationTest extends TestCase
             }
         );
 
+        $logger = new NullLogger();
+        if ($logs !== null) {
+            $recorder = $this->createStub(LoggerInterface::class);
+            $recorder
+                ->method('warning')
+                ->willReturnCallback(
+                    static function (string|\Stringable $message, array $context = []) use (&$logs): void {
+                        $logs[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+                    }
+                );
+            $logger = $recorder;
+        }
+
         return new TraktHistorySync(
             $api,
             $this->createMock(WatchHistory::class),
@@ -342,7 +358,7 @@ final class TraktHistoryPaginationTest extends TestCase
                 syncEnabled: true,
             ),
             $this->createMock(Connection::class),
-            new NullLogger()
+            $logger
         );
     }
 
@@ -406,6 +422,52 @@ final class TraktHistoryPaginationTest extends TestCase
             [null, null],
             $startAts,
             "entries without a parseable string watched_at must not lift the watermark"
+        );
+    }
+
+    /**
+     * CONSEQUENCE (phlix-trakt-018 / S-trakt-018): one remote row dated
+     * past "now" lifted the forward-only, process-lifetime watermark into
+     * the future, so EVERY later delta request started after the whole
+     * real history — the import silently did nothing until a restart.
+     *
+     * LAW: a far-future candidate never anchors the watermark; it is
+     * dropped WITH a warning (not swallowed), and the newest genuine
+     * timestamp still advances the frontier so imports keep flowing
+     * without a restart.
+     */
+    public function test_far_future_row_is_dropped_and_the_watermark_stays_behind_now(): void
+    {
+        $pool = [
+            ['movie' => ['ids' => ['trakt' => 16]], 'watched_at' => '2024-01-02T10:00:00Z'],
+            ['movie' => ['ids' => ['trakt' => 17]], 'watched_at' => '2100-01-01T00:00:00Z'],
+        ];
+
+        $logs = [];
+        $startAts = [];
+        $this->watermarkSync('wm-future-user', $pool, $startAts, $logs)->syncTraktToPhlix('default');
+        $this->watermarkSync('wm-future-user', $pool, $startAts, $logs)->syncTraktToPhlix('default');
+
+        $genuine = (new \DateTimeImmutable('2024-01-02T10:00:00Z'))->getTimestamp();
+        $this->assertSame(
+            $genuine,
+            $startAts[1],
+            'the watermark must anchor on the newest REAL watched_at, not the future-dated row'
+        );
+        $this->assertLessThanOrEqual(
+            time(),
+            $startAts[1],
+            'a candidate watermark must never sit in the future'
+        );
+
+        $dropped = array_values(array_filter(
+            $logs,
+            static fn (array $log): bool => $log['level'] === 'warning'
+                && str_contains($log['message'], 'future-dated')
+        ));
+        $this->assertNotEmpty(
+            $dropped,
+            'a dropped far-future row must be logged, not silently ignored'
         );
     }
 
