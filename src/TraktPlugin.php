@@ -408,6 +408,16 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $storedTokensEncrypted = false;
 
     /**
+     * The three-way {@see TraktSettings::STORAGE_FORM_*} verdict behind
+     * {@see $storedTokensEncrypted} (trakt-049, S-trakt-045). The boolean
+     * answers "does the row claim encryption?" — enough for the refuse gate,
+     * never enough for the SPA: a foreign envelope and a bare provenance
+     * stamp both claim encryption the plugin cannot open, and the form is
+     * what tells those apart from an ordinary v1: row.
+     */
+    private string $storedTokenForm = TraktSettings::STORAGE_FORM_PLAIN;
+
+    /**
      * Explicit lock-file override (constructor seam, phlix-trakt-004
      * S-trakt-04b). Null on the production path — the real posture resolves
      * env tier then identity default in {@see self::resolveTokenLockPath()}.
@@ -679,7 +689,14 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         // plaintext-downgrade gate in persistSettings() both read the
         // STORED form — envelopes at rest stay envelopes regardless of
         // what the current cipher configuration can decrypt.
-        $this->storedTokensEncrypted = TraktSettings::storageFormIsEncrypted($settings);
+        // trakt-049 (S-trakt-045): the stored form is now a three-way verdict,
+        // and a foreign envelope or a bare provenance stamp claims encryption
+        // just as a v1: leg does — both keep the SPA honest and both trip the
+        // refuse-re-persist gate, which used to go blind on exactly those rows.
+        $storedForm = TraktSettings::storageFormOf($settings);
+        $this->storedTokenForm = $storedForm;
+        $this->storedTokensEncrypted = $storedForm !== TraktSettings::STORAGE_FORM_PLAIN;
+        $this->reportEncryptedFormBlindSpot($settings, $storedForm);
 
         try {
             $this->settings = TraktSettings::fromArray($settings, $this->tokenCipher);
@@ -725,6 +742,69 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         if ($unlinkedNow) {
             $this->revokeAfterUnlink($droppedCredential);
         }
+    }
+
+    /**
+     * Name, loudly, a stored document whose encrypted claim this plugin
+     * cannot honour (trakt-049 + trakt-067, S-trakt-045).
+     *
+     * Two shapes reach here. A FOREIGN envelope (`v2:` — another version of
+     * the scheme) is ciphertext no cipher bound in this package can open, and
+     * the decrypt law has no branch for it: the pair simply is not usable
+     * custody. A {@see TraktSettings::TOKEN_PROVENANCE_KEY} stamp whose token
+     * fields now hold UNMARKED values is the substitution case: the row has
+     * been through a cipher, so a legacy-shaped token sitting in it was
+     * written by something else holding the shared settings column, and
+     * {@see TraktSettings::fromArray()} refuses it. Both used to pass in
+     * silence — the first because the form check only knew `v1:`, the second
+     * because the pass-through arm had no provenance to consult.
+     *
+     * Runs only when a leg was actually refused, and never for the normal
+     * cipher-less boot pass (the PG-126 shape, where the pair is dropped
+     * quietly here and the alarm is raised by
+     * {@see self::resolveTokenCipher()} once resolution has settled): an
+     * envelope leg with no cipher is that case, not this one.
+     *
+     * @param array<string, mixed> $settings The raw stored settings document
+     * @param string $storedForm The {@see TraktSettings::storageFormOf()} verdict
+     *
+     * @return void
+     */
+    private function reportEncryptedFormBlindSpot(array $settings, string $storedForm): void
+    {
+        if ($storedForm !== TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN) {
+            return;
+        }
+
+        // PG-126 discipline: a cipher-null hydrate pass is the normal boot
+        // shape, not a settled verdict — resolveTokenCipher() owns the
+        // cipher-null report (its storageFormIsEncrypted check now sees the
+        // stamped/foreign rows too). The re-hydration onEnable() runs after
+        // resolution reaches here with the cipher bound; a row no cipher in
+        // this package can honour is reported once, loudly, there.
+        if ($this->tokenCipher === null) {
+            return;
+        }
+
+        $access = $settings['access_token'] ?? null;
+        $refresh = $settings['refresh_token'] ?? null;
+
+        if (TraktSettings::isForeignEnvelope($access) || TraktSettings::isForeignEnvelope($refresh)) {
+            $this->logger->error(
+                'Trakt plugin: stored tokens carry an envelope shape this plugin cannot open (a foreign cipher'
+                . ' version marker); the pair was dropped and re-link required (restore the cipher that wrote'
+                . ' the row, or re-link to re-seal it under the current key)'
+            );
+
+            return;
+        }
+
+        $this->logger->error(
+            'Trakt plugin: storage claims encrypted tokens but its token fields hold unmarked values; the'
+            . ' substitution was refused and the pair dropped (the row has been through a cipher, so a'
+            . ' legacy-shaped token written into it is not a pre-encryption credential — check what else'
+            . ' writes plugins.settings_json, then re-link)'
+        );
     }
 
     /**
@@ -867,7 +947,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         $dropped = $this->settings;
         $this->settings = $dropped->withTokenPair(null, null, null);
         $this->storedLinked = false;
-        $this->storedTokensEncrypted = false;
+        $this->storedTokenForm = TraktSettings::storageFormOf($stored);
+        $this->storedTokensEncrypted = $this->storedTokenForm !== TraktSettings::STORAGE_FORM_PLAIN;
         $this->configuredSettings = $stored;
 
         if ($this->pendingPersist !== null) {
@@ -2234,7 +2315,11 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
      * status. `token_encrypted` reports the STORED FORM of the tokens at
      * rest (phlix-trakt-015): true only when the row actually holds cipher
      * envelopes — never merely because a cipher is configured, since a
-     * cipher can come and go while the stored bytes stay the same. Use this
+     * cipher can come and go while the stored bytes stay the same.
+     * trakt-049 (S-trakt-045): `token_storage_form` carries the three-way
+     * verdict behind that boolean, so a row holding a foreign envelope or a
+     * bare provenance stamp reports encrypted-unknown instead of being
+     * squeezed into a claim this plugin cannot honour. Use this
      * (NOT {@see TraktPlugin::getSettings()}) anywhere settings are
      * serialized for the admin Plugins page.
      *
@@ -2251,6 +2336,7 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
         return $this->settings->toSpaArray(
             $this->storedTokensEncrypted,
             $this->resolveLinkedUserStatus($this->settings->linkedUserId),
+            $this->storedTokenForm,
         );
     }
 
@@ -3324,8 +3410,9 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
             // for access/refresh tokens, never the raw long-lived credentials.
             $repository->save($payload);
             $this->storedLinked = $carriesToken;
+            $this->storedTokenForm = TraktSettings::storageFormOf($payload);
             $this->storedTokensEncrypted = $carriesToken
-                && TraktSettings::storageFormIsEncrypted($payload);
+                && $this->storedTokenForm !== TraktSettings::STORAGE_FORM_PLAIN;
             $this->pendingPersist = null;
             // The document we just wrote becomes the merge baseline.
             $this->configuredSettings = $payload;
@@ -3498,7 +3585,8 @@ class TraktPlugin implements LifecycleInterface, ConfigurableInterface
 
         $this->pendingPersist = null;
         $this->storedLinked = self::carriesToken($pending['access_token'] ?? null, $pending['refresh_token'] ?? null);
-        $this->storedTokensEncrypted = TraktSettings::storageFormIsEncrypted($pending);
+        $this->storedTokenForm = TraktSettings::storageFormOf($pending);
+        $this->storedTokensEncrypted = $this->storedTokenForm !== TraktSettings::STORAGE_FORM_PLAIN;
         $this->configuredSettings = $pending;
         $this->logger->info('Trakt plugin: deferred credential write flushed to storage');
     }

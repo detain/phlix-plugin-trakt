@@ -339,14 +339,18 @@ final class TraktSettingsTest extends TestCase
         $this->assertNull($restored->expiresAt, 'the expiry drops with the sealed pair (PG-131)');
         $this->assertNull($restored->toSpaArray()['token_expires_at'], 'the SPA must not show a live expiry');
 
-        // Half-row: the envelope leg drops, the legacy plaintext leg rides.
+        // Half-row: the envelope leg drops — and since S-trakt-045
+        // (trakt-067) it takes the plaintext leg with it. A v1: leg is the
+        // row's own encrypted claim, so an unmarked leg in the same row can
+        // no longer be a pre-encryption legacy token: it is a substitution
+        // written by whoever else can reach the shared settings column.
         $half = TraktSettings::fromArray([
             'access_token' => $cipher->encrypt('sealed-access'),
             'refresh_token' => 'legacy-plain-refresh',
             'expires_at' => 1700000000,
         ]);
         $this->assertNull($half->accessToken);
-        $this->assertSame('legacy-plain-refresh', $half->refreshToken);
+        $this->assertNull($half->refreshToken, 'a sealed sibling makes the plain leg a substitution');
         $this->assertNull($half->expiresAt, 'a sealed leg takes the expiry with it');
 
         // Plaintext storage (no marker) still loads verbatim — expiry included.
@@ -868,6 +872,149 @@ final class TraktSettingsTest extends TestCase
             'access_token' => null,
             'refresh_token' => null,
         ]));
+    }
+
+    /**
+     * trakt-049 (S-trakt-045): a FOREIGN `vN:` envelope is an encrypted claim
+     * this plugin cannot open — the boolean must still say encrypted (the SPA
+     * flag must not lie and the refuse-re-persist gate must not go blind),
+     * and the three-way verdict names the difference. Only the version-tag
+     * family is inferred: another cipher's marker shape can be the honest
+     * output of a TokenCipher the host legitimately binds, and real OAuth
+     * tokens (base64url) never carry `vN:`.
+     */
+    public function testForeignEnvelopeReportsEncryptedUnknown(): void
+    {
+        $this->assertTrue(TraktSettings::isForeignEnvelope('v2:Zm9yZWlnbi1ibG9i'));
+        $this->assertTrue(TraktSettings::isForeignEnvelope('v9:whatever'), 'any vN other than our v1');
+        $this->assertFalse(TraktSettings::isForeignEnvelope('v1:ours'), 'our own envelope is not foreign');
+        $this->assertFalse(TraktSettings::isForeignEnvelope('legacy-plaintext-access'));
+        $this->assertFalse(TraktSettings::isForeignEnvelope('ENC(not-a-v1-envelope)'));
+        $this->assertFalse(TraktSettings::isForeignEnvelope(null));
+        $this->assertFalse(TraktSettings::isForeignEnvelope(42));
+        $this->assertFalse(TraktSettings::isForeignEnvelope('v:colon-no-digit'));
+
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN,
+            TraktSettings::storageFormOf(['access_token' => 'v2:Zm9yZWlnbi1ibG9i']),
+        );
+        $this->assertTrue(
+            TraktSettings::storageFormIsEncrypted([
+                'access_token' => 'v2:Zm9yZWlnbi1ibG9i',
+                'refresh_token' => 'legacy-plaintext-refresh',
+            ]),
+            'the refuse gate must see a foreign envelope as an encrypted claim',
+        );
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_ENCRYPTED,
+            TraktSettings::storageFormOf(['access_token' => 'v1:our-envelope']),
+            'our own shape stays distinguishable from the foreign one',
+        );
+    }
+
+    /**
+     * trakt-067 (S-trakt-045): the first write that puts a row through a
+     * cipher stamps the adoption. The stamp is the claim that survives the
+     * envelope bytes themselves — after a settings-column rewrite replaces
+     * the ciphertext, only the provenance key still says this row was never
+     * pre-encryption.
+     */
+    public function testFirstEncryptedAdoptionStampsProvenance(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x2a", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $settings = new TraktSettings(accessToken: 'a', refreshToken: 'r', username: 'u');
+
+        $stored = $settings->toStorageArray($cipher);
+        $this->assertSame(
+            TraktSettings::TOKEN_PROVENANCE_V1,
+            $stored[TraktSettings::TOKEN_PROVENANCE_KEY],
+            'the encrypted write stamps the row',
+        );
+
+        // No cipher means no adoption: nothing was encrypted, so nothing is
+        // claimed. The stamp must not leak onto plaintext rows, which would
+        // refuse their own honest legacy legs.
+        $this->assertArrayNotHasKey(
+            TraktSettings::TOKEN_PROVENANCE_KEY,
+            $settings->toStorageArray(null),
+        );
+    }
+
+    /**
+     * trakt-067 (S-trakt-045): once the row claims encrypted form — a provenance
+     * stamp whose envelopes are gone — unmarked token fields are REFUSED, not
+     * laundered through the legacy plaintext pass-through. A settings-column
+     * writer can mint legacy-shaped values that look exactly like genuine
+     * pre-encryption tokens; the stamp is what tells the two apart.
+     */
+    public function testUnmarkedTokensRefusedOnceStorageClaimsEncrypted(): void
+    {
+        $row = [
+            TraktSettings::TOKEN_PROVENANCE_KEY => TraktSettings::TOKEN_PROVENANCE_V1,
+            'access_token' => 'substituted-access',
+            'refresh_token' => 'substituted-refresh',
+            'expires_at' => 1700000000,
+            'username' => 'kim',
+        ];
+        $this->assertSame(TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN, TraktSettings::storageFormOf($row));
+
+        $restored = TraktSettings::fromArray($row);
+        $this->assertNull($restored->accessToken, 'a plain-looking leg under an encrypted claim is a substitution');
+        $this->assertNull($restored->refreshToken);
+        $this->assertFalse($restored->hasTokens());
+        $this->assertNull($restored->expiresAt, 'PG-131: the expiry drops with the refused pair');
+
+        // A bound cipher refuses the row the same way — the stamp is a claim
+        // about the row's history, not about which cipher is loaded.
+        $cipher = new SodiumTokenCipher(str_repeat("\x2a", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $withCipher = TraktSettings::fromArray($row, $cipher);
+        $this->assertFalse($withCipher->hasTokens());
+
+        // A foreign envelope leg drops even with a cipher bound: decrypt()
+        // would hand the literal envelope back verbatim as "legacy plaintext"
+        // and every later Bearer call would loop it into 400/401s.
+        $foreign = TraktSettings::fromArray([
+            'access_token' => 'v2:Zm9yZWlnbi1hY2Nlc3M',
+            'refresh_token' => 'v2:Zm9yZWlnbi1yZWZyZXNo',
+            'expires_at' => 1700000000,
+        ], $cipher);
+        $this->assertNull($foreign->accessToken);
+        $this->assertNull($foreign->refreshToken);
+        $this->assertNull($foreign->expiresAt);
+
+        // A never-stamped legacy row keeps the documented pass-through — the
+        // upgrade path the law still leans on.
+        $legacy = TraktSettings::fromArray([
+            'access_token' => 'legacy-access',
+            'refresh_token' => 'legacy-refresh',
+            'expires_at' => 1700000000,
+        ]);
+        $this->assertSame('legacy-access', $legacy->accessToken);
+        $this->assertSame('legacy-refresh', $legacy->refreshToken);
+    }
+
+    /**
+     * trakt-049 (S-trakt-045): the SPA projection carries the three-way form
+     * next to the boolean. A caller that passes only the boolean gets its
+     * honest mirror; a caller that read storageFormOf() reports
+     * encrypted-unknown instead of squeezing the foreign claim into "ours".
+     */
+    public function testSpaArrayCarriesStorageFormVerdict(): void
+    {
+        $settings = new TraktSettings();
+
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_PLAIN,
+            $settings->toSpaArray()['token_storage_form'],
+        );
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_ENCRYPTED,
+            $settings->toSpaArray(true)['token_storage_form'],
+        );
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN,
+            $settings->toSpaArray(true, null, TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN)['token_storage_form'],
+        );
     }
 
     /**

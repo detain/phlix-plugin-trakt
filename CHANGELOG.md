@@ -21,6 +21,31 @@ S-trakt-16 are retired without duplication here: their rows already sit in the
 covering `4ada414`, `f1a2e8a` and `0a0bfef`). S-trakt-08b ships no entry
 (honest-zero: no user-facing change).
 
+**S-trakt-045** — 2026-12-24 (findings trakt-049, trakt-067)
+
+- Encrypted-form recognition is no longer `v1:`-only, and adoption now leaves
+  a trace. A stored row whose token fields carry a FOREIGN version marker
+  (`v2:` — another cipher generation's envelope) used to answer
+  "not encrypted": the SPA's `token_encrypted` flag reported plaintext for a
+  row holding ciphertext, and the phlix-trakt-015 refuse-re-persist gate went
+  blind, so a later cipher-less save could rewrite credentials the plugin
+  cannot open. `TraktSettings::storageFormOf()` now returns a three-way
+  verdict — `encrypted`, `encrypted-unknown`, `plain` — with
+  `storageFormIsEncrypted()` reading it as "makes an encrypted claim", so
+  both blind spots close; the SPA carries the verdict as
+  `token_storage_form`, and a foreign leg drops at hydrate instead of riding
+  `decrypt()`'s legacy pass-through verbatim into an Authorization header.
+  Second half (trakt-067): the first write that puts a row through a cipher
+  stamps `token_provenance: v1` on it, and an unmarked token leg is honoured
+  as legacy plaintext ONLY while the row makes no encrypted claim — so a
+  settings-column writer can no longer swap ciphertext out for a
+  legacy-SHAPED value and have the plugin accept the substitution. A refused
+  substitution is reported at ERROR once the cipher posture is settled (the
+  PG-126 silent-boot discipline is preserved). `TraktSettingsTest` and
+  `TraktPluginTest` gain the encrypted-unknown, stamp-and-refuse and
+  substitution pins; the S-trakt-014 half-row assertion is updated to the
+  provenance law.
+
 **S-trakt-043** — 2026-12-24 (finding trakt-047)
 
 - The S-trakt-04c adoption drift predicate now compares the WHOLE credential

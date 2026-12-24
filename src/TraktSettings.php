@@ -44,6 +44,41 @@ final class TraktSettings
     private const REDACTION_MARKER = '[redacted]';
 
     /**
+     * Storage-document key recording that this row's token fields have been
+     * written through a cipher (trakt-067, S-trakt-045).
+     *
+     * The envelope marker on a leg proves the CURRENT bytes are ciphertext;
+     * it says nothing once a settings-column writer rewrites the legs with
+     * legacy-shaped plaintext. The provenance stamp is the durable claim:
+     * once a row has been adopted into encrypted form, an unmarked leg
+     * arriving afterwards is a substitution, not a pre-encryption legacy
+     * token, and {@see self::fromArray()} refuses it.
+     */
+    public const TOKEN_PROVENANCE_KEY = 'token_provenance';
+
+    /**
+     * Provenance value stamped when the at-rest payload carries THIS
+     * package's v1: envelopes ({@see SodiumTokenCipher}).
+     */
+    public const TOKEN_PROVENANCE_V1 = 'v1';
+
+    /**
+     * Storage-form verdicts of {@see self::storageFormOf()} (trakt-049):
+     * no envelope marker anywhere ({@see STORAGE_FORM_PLAIN}), our own v1:
+     * envelope ({@see STORAGE_FORM_ENCRYPTED}), or an encrypted claim the
+     * plugin cannot itself open — a foreign `vN:` envelope shape, or a
+     * provenance stamp whose envelope bytes are gone
+     * ({@see STORAGE_FORM_ENCRYPTED_UNKNOWN}). Both encrypted verdicts count
+     * as "storage claims encrypted" for the SPA flag and the
+     * plaintext-downgrade gate; only ENCRYPTED is openable by this cipher.
+     */
+    public const STORAGE_FORM_PLAIN = 'plain';
+
+    public const STORAGE_FORM_ENCRYPTED = 'encrypted';
+
+    public const STORAGE_FORM_ENCRYPTED_UNKNOWN = 'encrypted-unknown';
+
+    /**
      * Owner-binding verdicts reported to the admin SPA as
      * `linked_user_status` (finding trakt-065, S-trakt-054).
      *
@@ -115,6 +150,17 @@ final class TraktSettings
      * legacy plaintext and passes through, so tokens written before
      * encryption was enabled still load.
      *
+     * Provenance law (trakt-067, S-trakt-045): an unmarked token is legacy
+     * plaintext ONLY while the row makes no encrypted claim. Once
+     * {@see self::storageFormOf()} reads the document as encrypted — a v1:
+     * leg, a foreign envelope leg, or a {@see TOKEN_PROVENANCE_KEY} stamp
+     * left behind by an adoption — an unmarked leg can no longer be a
+     * pre-encryption token, because this row was never pre-encryption. It is
+     * a substituted value written by something holding the shared
+     * `plugins.settings_json` column, and it drops like any other sealed
+     * leg. A row that has never been through a cipher keeps the documented
+     * pass-through, so the upgrade path still loads.
+     *
      * @param array<string, mixed> $data Key-value array from settings_json
      * @param TokenCipher|null $cipher Optional decryptor for the token fields
      *
@@ -128,32 +174,35 @@ final class TraktSettings
         $refreshToken = is_string($data['refresh_token'] ?? null) ? $data['refresh_token'] : null;
         $expiresAt = is_int($data['expires_at'] ?? null) ? $data['expires_at'] : null;
 
-        if ($cipher !== null) {
-            $accessToken = $accessToken !== null ? $cipher->decrypt($accessToken) : null;
-            $refreshToken = $refreshToken !== null ? $cipher->decrypt($refreshToken) : null;
-        } else {
-            // S-trakt-014 (finding trakt-014): no cipher means nothing here
-            // can open a v1: envelope, so an envelope-marked field is not a
-            // token — it drops. Unmarked values keep the documented legacy
-            // plaintext pass-through, so a half-ciphertext row still rides
-            // its plaintext leg. An expiry drops with either sealed leg:
-            // PG-131's one-unit law (see withTokenPair(), the route the
-            // corruption arm takes) — leaving it behind projected
-            // token_expires_at next to has_tokens: false, a live clock on a
-            // credential the plugin had just declared it does not hold
-            // (review r1 minor).
-            $sealedLegDropped = false;
-            if (SodiumTokenCipher::isEnvelope($accessToken)) {
-                $accessToken = null;
-                $sealedLegDropped = true;
-            }
-            if (SodiumTokenCipher::isEnvelope($refreshToken)) {
-                $refreshToken = null;
-                $sealedLegDropped = true;
-            }
-            if ($sealedLegDropped) {
-                $expiresAt = null;
-            }
+        // trakt-067: the row's own encrypted claim, read from the stored
+        // document before any leg is trusted.
+        $claimsEncrypted = self::storageFormOf($data) !== self::STORAGE_FORM_PLAIN;
+
+        $sealedLegDropped = false;
+
+        // Each leg is judged on its own stored shape (trakt-049, trakt-067):
+        // our v1: envelope opens through the cipher and, with no cipher,
+        // drops as sealed (S-trakt-014); a foreign envelope shape drops
+        // whichever cipher posture the row has, since decrypt() would hand
+        // it back verbatim as legacy plaintext and every later Bearer call
+        // would loop the literal envelope into 400/401s; an unmarked leg is
+        // legacy plaintext only while the row makes no encrypted claim. The
+        // expiry drops with any sealed or refused leg: PG-131's one-unit law
+        // (see withTokenPair(), the route the corruption arm takes) — leaving
+        // it behind projected token_expires_at next to has_tokens: false, a
+        // live clock on a credential the plugin had just declared it does not
+        // hold (review r1 minor).
+        if ($accessToken !== null) {
+            $accessToken = self::hydrateTokenLeg($accessToken, $cipher, $claimsEncrypted);
+            $sealedLegDropped = $accessToken === null;
+        }
+        if ($refreshToken !== null) {
+            $refreshToken = self::hydrateTokenLeg($refreshToken, $cipher, $claimsEncrypted);
+            $sealedLegDropped = $sealedLegDropped || $refreshToken === null;
+        }
+
+        if ($sealedLegDropped) {
+            $expiresAt = null;
         }
 
         return new self(
@@ -278,7 +327,148 @@ final class TraktSettings
             $data['refresh_token'] = $cipher->encrypt($this->refreshToken);
         }
 
+        // trakt-067 (S-trakt-045): the first write that puts this row through
+        // a cipher stamps the adoption. The envelope marker proves the bytes
+        // sitting here now; the stamp is the claim that survives them — after
+        // a settings-column rewrite puts legacy-shaped plaintext back, only
+        // the provenance key tells {@see self::fromArray()} that the row was
+        // never pre-encryption and the plain-looking leg is a substitution.
+        if (
+            SodiumTokenCipher::isEnvelope($data['access_token'] ?? null)
+            || SodiumTokenCipher::isEnvelope($data['refresh_token'] ?? null)
+        ) {
+            $data[self::TOKEN_PROVENANCE_KEY] = self::TOKEN_PROVENANCE_V1;
+        }
+
         return $data;
+    }
+
+    /**
+     * Decide one stored token leg, or null when it must not be trusted.
+     *
+     * The single per-leg rule {@see self::fromArray()} applies to both token
+     * fields, so the v1: / foreign-envelope / unmarked verdicts cannot drift
+     * apart between the access and the refresh leg the way two hand-written
+     * copies did (PG-131's one-law-per-shape discipline).
+     *
+     * @param string $leg The raw stored token value
+     * @param TokenCipher|null $cipher The resolved cipher, if any
+     * @param bool $claimsEncrypted Whether the row makes an encrypted claim
+     *
+     * @return string|null The usable bearer value, or null to drop the leg
+     */
+    private static function hydrateTokenLeg(string $leg, ?TokenCipher $cipher, bool $claimsEncrypted): ?string
+    {
+        if (SodiumTokenCipher::isEnvelope($leg)) {
+            // Our own shape: openable only with a key. Without one it is a
+            // sealed credential, never a token (S-trakt-014).
+            return $cipher === null ? null : $cipher->decrypt($leg);
+        }
+
+        if (self::isForeignEnvelope($leg)) {
+            // trakt-049: another cipher's envelope. Nothing in this package
+            // can open it and decrypt() would pass it through verbatim as if
+            // it were legacy plaintext, so it is not a bearer token.
+            return null;
+        }
+
+        // trakt-067: unmarked. Legacy plaintext only while the row makes no
+        // encrypted claim; under a provenance stamp or a sealed sibling leg,
+        // a plain-looking value is a substitution written by whoever else can
+        // reach the shared settings column.
+        if ($claimsEncrypted) {
+            return null;
+        }
+
+        return $cipher === null ? $leg : $cipher->decrypt($leg);
+    }
+
+    /**
+     * Whether a stored value carries the envelope SHAPE of another version of
+     * this scheme (trakt-049): a `vN:` version tag with N other than the one
+     * {@see SodiumTokenCipher} writes. Such a value is unambiguously
+     * somebody's ciphertext — no cipher bound in this package can open it,
+     * and {@see SodiumTokenCipher::decrypt()} would hand it back verbatim as
+     * if it were legacy plaintext, which is the literal-envelope-in-the-
+     * Authorization-header loop the decrypt law exists to close.
+     *
+     * Only the version-tag family is inferred. Other marker shapes are not:
+     * a differently-marked value can be the honest output of a foreign
+     * {@see TokenCipher} the host legitimately binds (the suite's own seam is
+     * one), and guessing there would break the custody path rather than
+     * close it. A real OAuth token is base64url and never carries a `:` after
+     * a short `vN` tag, so no unmarked legacy credential trips this test.
+     *
+     * @param mixed $value A raw stored field value
+     *
+     * @return bool True when the value is marked as another version's ciphertext
+     */
+    public static function isForeignEnvelope(mixed $value): bool
+    {
+        if (!is_string($value) || SodiumTokenCipher::isEnvelope($value)) {
+            return false;
+        }
+
+        return preg_match('/^v[0-9]+:.++/', $value) === 1;
+    }
+
+    /**
+     * The storage form a raw settings document claims (trakt-049).
+     *
+     * Three verdicts, not one boolean, because "encrypted" is not the same
+     * claim as "encrypted by the cipher I have":
+     *  - {@see STORAGE_FORM_ENCRYPTED} — at least one leg carries our v1:
+     *    envelope, so the row holds ciphertext this package's cipher can open
+     *    (given the key);
+     *  - {@see STORAGE_FORM_ENCRYPTED_UNKNOWN} — the row claims encryption in
+     *    a form this cipher cannot recognise: a foreign envelope leg, or a
+     *    {@see TOKEN_PROVENANCE_KEY} stamp whose envelope bytes are gone.
+     *    Treated as encrypted everywhere the boolean was read — the SPA flag
+     *    must not promise a protection the row does not have, and the
+     *    plaintext-downgrade gate must not rewrite a row it cannot open —
+     *    while never being passed to decrypt() as if it were ours;
+     *  - {@see STORAGE_FORM_PLAIN} — no marker, no stamp: legacy plaintext.
+     *
+     * Either token field carrying the claim marks the WHOLE row: a
+     * half-ciphertext row still holds credentials whose form must not be
+     * silently rewritten (phlix-trakt-015).
+     *
+     * @param array<string, mixed> $stored The raw stored settings map
+     *
+     * @return string One of the {@see STORAGE_FORM_*} verdicts
+     */
+    public static function storageFormOf(array $stored): string
+    {
+        $access = $stored['access_token'] ?? null;
+        $refresh = $stored['refresh_token'] ?? null;
+
+        // No token bytes at rest means nothing to make a claim ABOUT: an
+        // unlinked row can still carry a stale provenance stamp (the key
+        // rides the merge base), and reading that as "encrypted" would leave
+        // the refuse gate armed against a row holding no credential.
+        if (!is_string($access) || $access === '') {
+            if (!is_string($refresh) || $refresh === '') {
+                return self::STORAGE_FORM_PLAIN;
+            }
+        }
+
+        if (SodiumTokenCipher::isEnvelope($access) || SodiumTokenCipher::isEnvelope($refresh)) {
+            return self::STORAGE_FORM_ENCRYPTED;
+        }
+
+        if (self::isForeignEnvelope($access) || self::isForeignEnvelope($refresh)) {
+            return self::STORAGE_FORM_ENCRYPTED_UNKNOWN;
+        }
+
+        // A provenance stamp with no envelope left at rest: the row has been
+        // through a cipher, so whatever sits in the token fields now is not a
+        // pre-encryption legacy token. Same claim, unopenable form.
+        $provenance = $stored[self::TOKEN_PROVENANCE_KEY] ?? null;
+        if (is_string($provenance) && $provenance !== '') {
+            return self::STORAGE_FORM_ENCRYPTED_UNKNOWN;
+        }
+
+        return self::STORAGE_FORM_PLAIN;
     }
 
     /**
@@ -292,14 +482,19 @@ final class TraktSettings
      * `token_encrypted` flag must never claim a form storage does not
      * actually have.
      *
+     * trakt-049 (S-trakt-045): the boolean is {@see self::storageFormOf()}
+     * read as "makes an encrypted claim", so a FOREIGN envelope or a bare
+     * provenance stamp counts too. Answering false for those told the SPA the
+     * row was plaintext and left the refuse-re-persist gate blind: either one
+     * let a later write rewrite credentials the plugin cannot open.
+     *
      * @param array<string, mixed> $stored The raw stored settings map
      *
-     * @return bool True when at least one token field carries the v1: envelope
+     * @return bool True when the row claims its tokens are encrypted at rest
      */
     public static function storageFormIsEncrypted(array $stored): bool
     {
-        return SodiumTokenCipher::isEnvelope($stored['access_token'] ?? null)
-            || SodiumTokenCipher::isEnvelope($stored['refresh_token'] ?? null);
+        return self::storageFormOf($stored) !== self::STORAGE_FORM_PLAIN;
     }
 
     /**
@@ -314,6 +509,13 @@ final class TraktSettings
      * cipher posture on its own, so the default is the conservative false
      * and {@see TraktPlugin::getSettingsForSpa()} passes the truth.
      *
+     * `token_storage_form` (trakt-049, S-trakt-045) is the same pattern for
+     * the FORM claim: the boolean cannot tell "encrypted with our v1:" from
+     * "encrypted with something this plugin cannot open", and a foreign
+     * envelope used to be reported as plain false. One of the
+     * {@see STORAGE_FORM_*} values; when the caller passes only the boolean
+     * the form degrades to its honest mirror (encrypted/plain).
+     *
      * `linked_user_status` (trakt-065, S-trakt-054) is the same pattern for
      * the owner binding: the raw `linked_user_id` alone reads as healthy even
      * when the user it names no longer exists, so the projection carries the
@@ -327,13 +529,19 @@ final class TraktSettings
      * @param string|null $linkedUserStatus Resolved owner-binding verdict
      *                                      ({@see LINKED_USER_*}); null means
      *                                      the caller has not resolved it
+     * @param string|null $tokenStorageForm Resolved stored-form verdict
+     *                                      ({@see STORAGE_FORM_*}); null means
+     *                                      the caller passed only the boolean
      *
      * @return array<string, mixed>
      *
      * @since 1.1.0
      */
-    public function toSpaArray(bool $tokensEncrypted = false, ?string $linkedUserStatus = null): array
-    {
+    public function toSpaArray(
+        bool $tokensEncrypted = false,
+        ?string $linkedUserStatus = null,
+        ?string $tokenStorageForm = null,
+    ): array {
         return [
             'username' => $this->username,
             'sync_enabled' => $this->syncEnabled,
@@ -348,6 +556,12 @@ final class TraktSettings
             'has_tokens' => $this->hasTokens(),
             'token_expires_at' => $this->expiresAt,
             'token_encrypted' => $tokensEncrypted,
+            // trakt-049: the FORM behind that boolean. A caller that passes
+            // only the boolean gets the honest mirror of it; a caller that
+            // read storageFormOf() passes the three-way verdict, so a foreign
+            // envelope never reads as plain "encrypted by us".
+            'token_storage_form' => $tokenStorageForm
+                ?? ($tokensEncrypted ? self::STORAGE_FORM_ENCRYPTED : self::STORAGE_FORM_PLAIN),
         ];
     }
 

@@ -3790,6 +3790,171 @@ final class TraktPluginTest extends TraktTestCase
             'the refusal is loud (ERROR), naming the fix',
         );
     }
+
+    /**
+     * trakt-049 (S-trakt-045): a foreign `v2:` envelope used to read as
+     * "not encrypted" — the SPA flag lied and the refuse-re-persist gate
+     * went blind, so a later cipher-less save could rewrite the unopenable
+     * row as plaintext. The claim now travels: encrypted-unknown in the SPA
+     * projection, and the downgrade gate refuses on it.
+     */
+    public function testForeignEnvelopeClaimsEncryptedAndRefusesPlaintextRepersist(): void
+    {
+        $stored = [
+            'access_token' => 'v2:Zm9yZWlnbi1hY2Nlc3MtYmxvYg',
+            'refresh_token' => 'v2:Zm9yZWlnbi1yZWZyZXNoLWJsb2',
+            'expires_at' => time() + 3600,
+            'username' => 'kim',
+            'enabled' => true,
+        ];
+        $repo = new RecordingSettingsRepository();
+        $logger = new CapturingLogger();
+
+        // No cipher: the foreign legs drop at hydrate (nothing here can open
+        // them) and the row keeps its encrypted claim.
+        $plugin = new TraktPlugin(TraktSettings::fromArray($stored), $logger, null, $repo, null);
+        $plugin->configure($stored);
+
+        $spa = $plugin->getSettingsForSpa();
+        $this->assertTrue($spa['token_encrypted'], 'a foreign envelope is still an encrypted claim');
+        $this->assertSame(
+            TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN,
+            $spa['token_storage_form'],
+            'and the SPA can tell it apart from our own v1: form',
+        );
+
+        // The refuse gate must see the row: a plaintext re-persist over
+        // credentials this plugin cannot open is exactly the rewrite the
+        // phlix-trakt-015 gate exists to stop.
+        $plugin->setAccessToken('brand-new-plaintext');
+
+        $this->assertSame([], $repo->saved, 'an unopenable encrypted row must not be clobbered with plaintext');
+        $this->assertTrue($logger->hasErrorContaining('refusing'));
+    }
+
+    /**
+     * trakt-049 (S-trakt-045): with a cipher BOUND, a foreign envelope is a
+     * settled verdict at hydrate, not the PG-126 boot shape — the pair drops
+     * (it never reaches decrypt()'s pass-through as a literal Bearer string)
+     * and the blind spot is named loudly.
+     */
+    public function testForeignEnvelopeDropsAndReportsOnceCipherIsBound(): void
+    {
+        $stored = [
+            'access_token' => 'v2:Zm9yZWlnbi1hY2Nlc3MtYmxvYg',
+            'refresh_token' => 'v2:Zm9yZWlnbi1yZWZyZXNoLWJsb2',
+            'expires_at' => time() + 3600,
+            'username' => 'kim',
+            'enabled' => true,
+        ];
+        $logger = new CapturingLogger();
+        $cipher = new SodiumTokenCipher(str_repeat("\x5c", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, $cipher);
+        $plugin->configure($stored);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertNull($settings->accessToken, 'a foreign envelope is not a bearer token');
+        $this->assertFalse($settings->hasTokens());
+        $this->assertTrue($logger->hasErrorContaining('cannot open'));
+    }
+
+    /**
+     * trakt-067 (S-trakt-045): the substitution case. A row stamped by a past
+     * encrypted adoption whose token fields now hold legacy-SHAPED plaintext
+     * — a settings-column writer swapped the ciphertext out. The stamp says
+     * this row was never pre-encryption, so the plain-looking legs are
+     * refused and the substitution is named, not passed through as the
+     * account's credential.
+     */
+    public function testProvenanceStampedSubstitutionIsRefusedAndReported(): void
+    {
+        $stored = [
+            TraktSettings::TOKEN_PROVENANCE_KEY => TraktSettings::TOKEN_PROVENANCE_V1,
+            'access_token' => 'substituted-access',
+            'refresh_token' => 'substituted-refresh',
+            'expires_at' => time() + 3600,
+            'username' => 'kim',
+            'enabled' => true,
+        ];
+        $logger = new CapturingLogger();
+        $cipher = new SodiumTokenCipher(str_repeat("\x5c", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, $cipher);
+        $plugin->configure($stored);
+
+        $settings = $this->rawSettings($plugin);
+        $this->assertNull($settings->accessToken, 'unmarked legs under an encrypted claim are refused');
+        $this->assertFalse($settings->hasTokens());
+        $this->assertTrue($logger->hasErrorContaining('substitution was refused'));
+
+        $spa = $plugin->getSettingsForSpa();
+        $this->assertTrue($spa['token_encrypted']);
+        $this->assertSame(TraktSettings::STORAGE_FORM_ENCRYPTED_UNKNOWN, $spa['token_storage_form']);
+    }
+
+    /**
+     * trakt-067 (S-trakt-045) companion law: the first encrypted persist is
+     * what stamps the row, and the stamp rides every later save — so the
+     * provenance claim outlives each individual credential generation.
+     */
+    public function testEncryptedPersistStampsProvenanceIntoStorage(): void
+    {
+        $cipher = new SodiumTokenCipher(str_repeat("\x22", SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $repo = new RecordingSettingsRepository();
+        $settings = new TraktSettings(
+            accessToken: 'stamp-access',
+            refreshToken: 'stamp-refresh',
+            expiresAt: time() + 3600,
+            username: 'erin',
+        );
+
+        $plugin = new TraktPlugin($settings, new NullLogger(), null, $repo, $cipher);
+        $plugin->configure(array_merge($settings->toArray(), ['enabled' => true]));
+        $plugin->setAccessToken('rotated-access');
+
+        $this->assertCount(1, $repo->saved);
+        $this->assertSame(
+            TraktSettings::TOKEN_PROVENANCE_V1,
+            $repo->saved[0][TraktSettings::TOKEN_PROVENANCE_KEY],
+            'the adoption write carries the provenance stamp',
+        );
+    }
+
+    /**
+     * trakt-049 (S-trakt-045), PG-126 twin: a foreign-envelope row boots
+     * SILENT at configure() — the cipher-less first pass is the normal shape
+     * — and the alarm fires once cipher resolution has actually failed at
+     * onEnable(), exactly like the sealed-pair law it mirrors.
+     */
+    public function testForeignEnvelopeBootIsSilentAtConfigureAndLoudAfterResolutionFails(): void
+    {
+        $stored = [
+            'enabled' => true,
+            'access_token' => 'v2:Zm9yZWlnbi1hY2Nlc3MtYmxvYg',
+            'refresh_token' => 'v2:Zm9yZWlnbi1yZWZyZXNoLWJsb2',
+            'expires_at' => time() + 3600,
+            'username' => 'hana',
+        ];
+        $logger = new CapturingLogger();
+
+        $plugin = new TraktPlugin(new TraktSettings(), $logger, new FakeTraktApi(), null, null);
+        $plugin->configure($stored);
+
+        $this->assertFalse(
+            $logger->hasErrorContaining('no token cipher'),
+            'the configure() pass is the normal boot shape: the drop is silent there',
+        );
+
+        $plugin->onEnable(new StubContainer([
+            \Psr\Log\LoggerInterface::class => $logger,
+        ]));
+
+        $this->assertTrue(
+            $logger->hasErrorContaining('no token cipher'),
+            'a row claiming encryption with no cipher to honour it is loud once resolution has failed',
+        );
+    }
 }
 
 /**
